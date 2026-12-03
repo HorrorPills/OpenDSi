@@ -383,6 +383,10 @@ static void autorun_one(const char *line)
         extern u32 gba_spin_old8;
         gba_spin_old8 = 1;
     }
+    else if (!strcmp(line, "NOIRQHLE")) {                // A/B: the interpreter runs the BIOS IRQ stub (before v93)
+        extern u32 gba_noirqhle;
+        gba_noirqhle = 1;
+    }
     else if (!strcmp(line, "XLBADKEEP")) {               // A/B: refusals of RAM code are permanent (before v92)
         extern u32 gba_xlbadkeep;
         gba_xlbadkeep = 1;

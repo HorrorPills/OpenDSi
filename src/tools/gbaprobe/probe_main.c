@@ -480,6 +480,7 @@ int main(int argc, char **argv)
         if (getenv("EVNOCACHE")) gba_evcache_off = 1;    // next event always computed in full
         extern u32 gba_spin_notimer;
         if (getenv("NOTSKIP")) gba_spin_notimer = 1;     // timer delay loops: every pass
+        if (getenv("NOIRQHLE")) { extern u32 gba_noirqhle; gba_noirqhle = 1; }   // the interpreter runs the BIOS IRQ stub (old)
         if (getenv("NOVBLSKIP")) { extern u32 gba_spin_novbl; gba_spin_novbl = 1; }   // VBlank polling: general skip only
         if (getenv("M4A")) { g.jit_arm = m4a_jit; g.xl_thr = 2; }
         if (getenv("EVCHECK")) gba_evcache_check = 1;    // cached next event compared with the full computation

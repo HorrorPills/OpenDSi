@@ -1531,6 +1531,68 @@ GBA_HOTREL static u32 jit_resume(gba_t *g, u32 *pc, bool thumb, u32 left)
     return jn;
 }
 
+// v93: the BIOS IRQ stub (gba_bios.c: 0x18 b 0x128; 0x128 stmfd sp!, {r0-r3, r12, lr};
+// mov r0, #0x04000000; add lr, pc, #0; ldr pc, [r0, #-4]; 0x138 ldmfd sp!, {r0-r3, r12, lr};
+// subs pc, lr, #4) in C, one instruction per step: the same state, counts and event points
+// as exec_arm + the ARM loop tail (r15, ins_pending, fetch / refill costs, the event check
+// after a taken branch, stop at brk or the instruction limit). Scenes with an IRQ per
+// scanline spent most interpreter time here (FE8: 424 k of 553 k interpreted instructions).
+u32 gba_noirqhle;                        // A/B: the interpreter runs the stub (before v93)
+GBA_NW __attribute__((noinline)) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32 left)
+{
+    static const u8 rl[6] = { 0, 1, 2, 3, 12, 14 };
+    u32 pc = *ppc, n = 0;
+    for (;;) {
+        u32 npc = pc + 4;
+        g->r[15] = pc + 8;
+        switch (pc) {
+        case 0x18: npc = 0x128; break;
+        case 0x128: {
+            u32 start = g->r[13] - 24, a = start;
+            g->r[13] = start;
+            for (int i = 0; i < 6; i++) { pipe_guard(g, pc, a, 4, false); wr32(g, a, g->r[rl[i]]); a += 4; }
+            GBA_CYC(g, t_data(g, start, 6, true, 0, pc));
+            break;
+        }
+        case 0x12C: g->r[0] = 0x04000000; break;
+        case 0x130: g->r[14] = 0x138; break;
+        case 0x134: {
+            u32 a = 0x03FFFFFC, v = rot_read32(g, pc, a);
+            g->r[15] = v;
+            GBA_CYC(g, t_data(g, a, 1, true, 1, pc));
+            npc = v & ~3u;
+            break;
+        }
+        case 0x138: {
+            u32 start = g->r[13], a = start;
+            g->r[13] = start + 24;
+            for (int i = 0; i < 6; i++) { g->r[rl[i]] = rd32(g, pc, a); a += 4; }
+            GBA_CYC(g, t_data(g, start, 6, true, 1, pc));
+            break;
+        }
+        case 0x13C: {
+            u32 r = g->r[14] - 4;
+            g->r[15] = r;
+            set_cpsr(g, g->spsr);                            // exception return
+            g->bios_last = 0xE55EC002;
+            npc = (g->cpsr & F_T) ? r & ~1u : r & ~3u;
+            break;
+        }
+        default: *ppc = pc; return n;
+        }
+        g->ins_pending++;
+        bool taken = !(npc == pc + 4 && !(g->cpsr & F_T));
+        u32 fc = t_fetch(g, pc + 8, true);
+        if (taken) fc += t_branch(g, npc, g->cpsr & F_T);
+        if (fc > 1) GBA_CYC(g, fc - 1);
+        if (taken && g->tick_pending + g->ins_pending >= g->next_event) loop_sync(g);
+        pc = npc; n++;
+        if (g->brk || !--left) break;
+    }
+    *ppc = pc;
+    return n;
+}
+
 GBA_HOT void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
 {
     u32 pc = g->r[15];
@@ -1595,6 +1657,16 @@ GBA_HOT void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
         // state here equals a block entry (no pending refill, no N flag);
         // not with stale pipeline opcodes (pipe_n) or between the two halves
         // of a Thumb BL. Same budget rule as the taken-branch hook.
+        // v93: the BIOS IRQ stub without the interpreter (entry: 0x18..0x134, return: 0x138, 0x13c).
+        if (!thumb && !trace && pc < 0x140 && pc >= 0x18 && !g->pipe_n && !gba_noirqhle &&
+            (pc == 0x18 || (pc >= 0x128 && !(pc & 3))) && (g->cpsr & 0x1F) == M_IRQ) {
+            u32 hn = bios_irq_hle(g, &pc, left);
+            if (hn) {
+                gba_fold(g);
+                if (g->brk || hn >= left || (g->cpsr & F_T)) continue;   // loop top: limits, IRQ, new state
+                left -= hn;
+            }
+        }
         if (jit && !woke) {
             u32 jn = jit_resume(g, &pc, thumb, left);
             if (jn) {
