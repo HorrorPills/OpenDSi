@@ -387,6 +387,14 @@ static void autorun_one(const char *line)
         extern u32 gba_noirqhle;
         gba_noirqhle = 1;
     }
+    else if (!strcmp(line, "XLNOLDPC")) {                // A/B: ARM LDR pc untranslated (before v95)
+        extern u32 gba_xlnoldpc;
+        gba_xlnoldpc = 1;
+    }
+    else if (!strcmp(line, "XLNOBXPC")) {                // A/B: Thumb BX pc untranslated (before v94)
+        extern u32 gba_xlnobxpc;
+        gba_xlnobxpc = 1;
+    }
     else if (!strcmp(line, "XLBADKEEP")) {               // A/B: refusals of RAM code are permanent (before v92)
         extern u32 gba_xlbadkeep;
         gba_xlbadkeep = 1;
