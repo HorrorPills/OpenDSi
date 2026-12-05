@@ -967,7 +967,7 @@ static void emit_rstub(bool load, bool pf)
     // and table readers in IWRAM code, e.g. Golden Sun's mixer ldm r3!, {r10}):
     // WS0 (0x08/0x09), the whole range in one loaded 64 KB page; cost as
     // t_data: N + (words - 1) * S + 1. Else miss (the interpreter loads pages).
-    u32 brom = 0, bm4 = 0, bm5 = 0, brh = 0;
+    u32 brom = 0, bm4 = 0, bm5 = 0, bm6 = 0, brh = 0;
     bool romld = load && !gba_xlnoromldm && tg->tn32[8] == tg->tn32[9] && tg->ts32[8] == tg->ts32[9]
                  && tg->ts32[8] < 256 && tg->tn32[8] >= tg->ts32[8] && tg->tn32[8] - tg->ts32[8] + 1 < 256;
     if (romld) {
@@ -984,6 +984,14 @@ static void emit_rstub(bool load, bool pf)
         E(0xE0800001);                  // add r0, r0, r1
         E(0xE3500801);                  // cmp r0, #0x10000
         bm4 = cn; E(0);                 // bhi miss1                (crosses the page end)
+        if (tg->rom_size & 0xFFFF) {    // last page partly filled: past the ROM end = open bus (interpreter)
+            E(0xE1A0038B);              // mov r0, r11, lsl #7
+            E(0xE08103A0);              // add r0, r1, r0, lsr #7   (end offset in the ROM)
+            ldr_g(1, OFF_ROMSIZE);      // ldr r1, [r12, #rom_size]
+            E(0xE1500001);              // cmp r0, r1
+            bm6 = cn; E(0);             // bhi miss1
+            E(0xE59E1000);              // ldr r1, [lr]             (bytes)
+        }
         E(0xE1A0038B);                  // mov r0, r11, lsl #7
         E(0xE1A00BA0);                  // mov r0, r0, lsr #23      (page)
         E(0xE08C0100);                  // add r0, r12, r0, lsl #2
@@ -1097,7 +1105,7 @@ static void emit_rstub(bool load, bool pf)
     cb[bm1] = b_word(0xE, bm1, miss1);
     if (bsmc) cb[bsmc] = b_word(0x8, bsmc, miss1);
     cb[bm2] = b_word(0x8, bm2, miss1);
-    if (romld) { cb[bm4] = b_word(0x8, bm4, miss1); cb[bm5] = b_word(0x0, bm5, miss1); cb[brh] = b_word(0xE, brh, hit); }
+    if (romld) { cb[bm4] = b_word(0x8, bm4, miss1); cb[bm5] = b_word(0x0, bm5, miss1); if (bm6) cb[bm6] = b_word(0x8, bm6, miss1); cb[brh] = b_word(0xE, brh, hit); }
     cb[bm3] = b_word(0x8, bm3, miss1);
     cb[bh] = b_word(0xE, bh, hit);
 }
@@ -1112,6 +1120,13 @@ typedef struct {
     u32 pcv;                            // value of r15 as an operand
     u8 kind, extra, n, rd;              // rd: K_CONST destination
 } rec_t;
+
+// v95: ARM LDR pc (word load, no writeback, unconditional): a block end with
+// a dynamic exit. One test for scan(), the epilogue choice and the emitter.
+static inline bool is_ldr_pc(const rec_t *r)
+{
+    return r->kind == K_LDST && ((r->op >> 12) & 15) == 15 && (r->op & (1 << 20));
+}
 
 static rec_t rec[AMAX];
 static u8 hmap[16];                     // GBA reg -> host reg or NOMAP
@@ -2293,7 +2308,7 @@ GBA_NW static int scan(const gba_t *g, u32 start, bool thumb, bool rom, const vo
         nr++;
         i += r->n;
         bool term = (k == K_B && (r->op >> 28) == 0xE) || k == K_BL || k == K_BX || (k == K_ABX && (r->op >> 28) == 0xE) || k == K_AMSR ||
-                    (!thumb && k == K_LDST && ((r->op >> 12) & 15) == 15 && (r->op & (1 << 20))) ||
+                    (!thumb && is_ldr_pc(r)) ||
                     (k == K_POP && ((r->op >> 24) & 1));
         // Past a block end only to reach code an EARLIER branch jumps to: an
         // unconditional branch's own target does not count (the words after
@@ -2615,7 +2630,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
         }
         bool dyn = false;
         for (int i = 0; i < nr; i++)
-            if (rec[i].kind == K_ABX || (rec[i].kind == K_LDST && ((rec[i].op >> 12) & 15) == 15 && (rec[i].op & (1 << 20)))) dyn = true;   // v95: LDR pc
+            if (rec[i].kind == K_ABX || (!thumb && is_ldr_pc(&rec[i]))) dyn = true;   // v95: LDR pc
         if (dyn) {                      // dynamic exit epilogue: r11 = target (raw), then atx_dyn
             epi_dyn_at = cn;
             for (int r = 0; r < 15; r++) if (hmap[r] != NOMAP) str_g(0xE, hmap[r], r * 4);
@@ -2775,7 +2790,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             if (k == 1 || k == 3 || k == 5) store = true;
             tseg(0);
             emit_mem(rc, rc->kind == K_HALF);
-            if (!thumb && rc->kind == K_LDST && ((op >> 12) & 15) == 15 && (op & (1 << 20))) {
+            if (!thumb && is_ldr_pc(rc)) {
                 // v95: LDR pc: the word went to g->r[15] (rd 15 is never mapped); then as MOV pc, Rm
                 // (K_ABX): own fetch, refill by the dynamic exit, ARM state, pc + 4 = sequential.
                 tpost(rc->n, false);
@@ -3602,8 +3617,6 @@ GBA_NW __attribute__((noinline)) static int xv_miss(ablock_t *b, const u32 *src,
     return 0;
 }
 
-// Block for key (pc | thumb), translated when hot; NULL if none can run.
-__attribute__((section(".itcm.text.jita"), target("arm"), noinline))
 // v92: generations of the first two pages of a RAM key (a refusal is valid for them).
 static u16 bad_gen(u32 key)
 {
@@ -3611,6 +3624,8 @@ static u16 bad_gen(u32 key)
     return (u16)(rpage_gen(p) + rpage_gen(q));
 }
 
+// Block for key (pc | thumb), translated when hot; NULL if none can run.
+__attribute__((section(".itcm.text.jita"), target("arm"), noinline))
 static ablock_t *get_block(gba_t *g, u32 key, bool hot)
 {
     ablock_t *set = aset(key), *b;
@@ -3642,13 +3657,14 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
         b->runs = 0; b->insns = 0; b->natc = 0;
 #endif
     }
+    bool retry = false;
     if (!b->code) {
         // v92: a refusal of RAM code expires when its pages were written
         // since (code overlays: Golden Sun swaps IWRAM routines; 0300285c
         // stayed "bad" from an earlier overlay, 38 chain ends per frame).
         if (b->bad && b->bad != 9 && rm_ok && !gba_xlbadkeep && ((key >> 24) == 2 || (key >> 24) == 3) &&
             b->smc < 8 && bad_gen(key) != b->nwords) {           // at most 8 retries per key (data in the same page)
-            b->bad = 0; b->hits = 0; b->smc++;
+            b->bad = 0; b->hits = 0; b->smc++; retry = true;
             g->xl_hot[xl_slot(key)] = 0;
         }
         if (b->bad || (!hot && ++b->hits < XL_HOT)) return NULL;
@@ -3700,13 +3716,18 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
     u32 cold = cpuGetTiming() - t0;
     jita_stats.xl_us += cold / (BUS_CLOCK / 1000000);
 #endif
-    if (!ok) {
+    if (!ok && retry) {
+        // A retried refusal that still fails: refused again, no arena reset
+        // (a reset clears smc, the retry cap, and flushes every block).
+        b->bad = 1; b->code = NULL;
+    } else if (!ok) {
         arena_reset();
         b = aset(key);
         b->key = key; b->hits = XL_HOT;
         if (!xtranslate(g, key & ~XL_CAREFUL, b, false)) { b->bad = 1; b->code = NULL; }
     }
     xl_careful = false;
+    if (retry && b->code) b->smc = 0;                            // smc counts real code changes only
     if (b->code && (key & XL_CAREFUL)) { b->careful = 1; b->lent = NULL; }   // never a link target
     if (!b->code && b->bad && b->bad != 9 && rm_ok && ((key >> 24) == 2 || (key >> 24) == 3))
         b->nwords = bad_gen(key);                                // v92: the page generations of this refusal
