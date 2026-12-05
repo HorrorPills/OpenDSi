@@ -228,6 +228,12 @@ static const char *key_script;
 #ifdef GBA_CACHESIM
 extern int gba_csim_on; void gba_cachesim_report(u32 frames); static u32 csim_from, csim_frames;
 #endif
+static u32 snd_hash[2] = { 2166136261u, 2166136261u }, snd_cnt[2];   // SNDHASH: played FIFO samples per channel
+static void on_sample_h(void *ctx, int ch, s8 v)
+{
+    (void)ctx; snd_hash[ch & 1] = (snd_hash[ch & 1] ^ (u8)v) * 16777619u; snd_cnt[ch & 1]++;
+    static FILE *df; if (!df && getenv("SNDDUMP")) df = fopen(getenv("SNDDUMP"), "wb"); if (df && !(ch & 1)) fputc((u8)v, df);
+}
 static void on_frame(void *ctx, u32 frame)
 {
     gba_iorh_on = ioh_hi && frame >= ioh_lo && frame < ioh_hi;
@@ -455,6 +461,7 @@ int main(int argc, char **argv)
         g.on_insn = on_insn;
     }
     if (getenv("IOHIST")) { ioh_lo = (u32)atoi(getenv("IOHIST")); ioh_hi = (u32)atoi(strchr(getenv("IOHIST"), ',') + 1); }
+    if (getenv("SNDHASH")) g.on_sample = on_sample_h;
     if (getenv("PROFILE")) {
         prof_from = (u32)atoi(getenv("PROFILE"));
         prof_hist = calloc(2u << 24, 4);
@@ -518,6 +525,7 @@ int main(int argc, char **argv)
     for (u32 o = 0; o < 0x400 && ioh_hi; o += 2)
         if (ioh_n[o]) printf("IOHIST off=%03x reg=%s writes=%u per_frame=%u last_pc=%08x\n", o, io_name(o) ? io_name(o) : "?",
                              ioh_n[o], ioh_n[o] / (ioh_hi - ioh_lo), ioh_pc[o]);
+    if (getenv("SNDHASH")) printf("SNDHASH a=%08x/%u b=%08x/%u\n", snd_hash[0], snd_cnt[0], snd_hash[1], snd_cnt[1]);
     if (getenv("M4A")) printf("M4A_STATS runs=%llu instructions=%llu\n", m4a_runs, m4a_ins);
     dslow_report();
     if (getenv("SAVDUMP")) {                    // SAVDUMP=path: save memory at the end (test logs in SRAM)
