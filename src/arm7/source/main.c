@@ -61,7 +61,11 @@ static void vblank_handler(void)
     d->vbl = 2;
     // DSWiFi needs this each frame: it moves data between ARM7 and ARM9.
     // Without it a scan reports 0 networks (found by bisect, 2026-11-25).
-    Wifi_Update();
+    // Not while this IRQ interrupts an SD command (libnds runs the storage
+    // FIFO handler with IME on): DSi stop 2026-12-05, Mother 3 gba_scan:
+    // SD in = out + 1, V = 2 (Wifi_Update never returned). Next frame then.
+    if (d->sd_in == d->sd_out)
+        Wifi_Update();
     d->vbl = 3;
     odsi_mbox_t *m = ODSI_MBOX;
     m->arm7_heartbeat++;
