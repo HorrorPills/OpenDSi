@@ -30,6 +30,7 @@ rred|rred.gba|8600|FK|
 frlgplus|frlgplus.gba|8600|FK|
 aw2|Advance Wars 2 - Black Hole Rising (USA).gba|3600|K|
 gs2|Golden Sun - The Lost Age (USA, Europe).gba|3600|K|
+gs2p|Golden Sun - The Lost Age (USA, Europe).gba|3600|GK|
 fe8|Fire Emblem - The Sacred Stones (USA, Australia).gba|3600|K|
 fe6|Fire Emblem - The Binding Blade (T).gba|3600|K|
 mother3|mother3.gba|3600|K|
@@ -59,7 +60,7 @@ run_game() {
     local line; line=$(printf '%s\n' "$GAMES" | grep "^$1|") || { echo "unknown game id $1"; return; }
     IFS='|' read -r id rom frames keys _ <<< "$line"
     local ref; ref=$(ref "$id")
-    case "$keys" in K) keys="$K";; FK) keys="$FK";; NONE) keys="A@99999:1";; esac
+    case "$keys" in K) keys="$K";; GK) keys="START@300/90*4:4,A@330/45*8:4,B@690/45*3:4,A@900/30*100:4";; FK) keys="$FK";; NONE) keys="A@99999:1";; esac
     echo "== ${LABEL}_$id $(date +%H:%M)"
     local out; out=$(EXTRA="${EXTRA-}" KEYS="$keys" FRAMES="$frames" ROM="$rom" NDS="$NDS" src/tools/lzbench.sh "${LABEL}_$id" "$ref" 2>&1 | tail -2)
     echo "$out" | head -1
@@ -76,7 +77,7 @@ for set in "$@"; do
         echo "$out" | head -1
         d=$(echo "$out" | tail -1); [ -f "$d/after/TRAP.LOG" ] && python3 src/tools/stressphases.py "$d/after/TRAP.LOG" "   phases"
         ;;
-    slow) for g in aw2 gs2 fe8 fe6 mother3; do run_game $g; done ;;
+    slow) for g in aw2 gs2p fe8 fe6 mother3; do run_game $g; done ;;
     fast) for g in emerald ruby sapphire mfusion hmfomt gaia ghostgry; do run_game $g; done ;;
     hacks) for g in unbound monomyth rred frlgplus; do run_game $g; done ;;
     homebrew) for g in aov beatbeast blindjump apotris meteorain skyland galquest; do run_game $g; done ;;

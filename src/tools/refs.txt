@@ -4,7 +4,6 @@ monomyth 12000 4be536ea
 rred 8600 1f97b87f
 frlgplus 8600 dc51387f
 aw2 3600 354c94ce
-gs2 3600 3e6d6215
 fe8 3600 ad459377
 fe6 3600 10661d2f
 mother3 3600 be84a606
@@ -46,3 +45,5 @@ emu_blindjmp_600 600 c905d617
 emu_galquest_600 600 34752c32
 emu_mother3_600 600 94a2b00d
 seaglass 12000 8121a678
+gs2 3600 3e6d6215
+gs2p 3600 c5458ff5

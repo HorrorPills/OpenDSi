@@ -183,3 +183,69 @@ video memory (palette/OAM/VRAM), then the time-split leftovers.
 Release build, all tests EXACT vs the fast-model refs.txt, Lazarus >= 60
 fps average, and no game in the slow set slower than on v70c. Then `main`
 fast-forwards to `magic`.
+
+## Code review (2026-12-02, v87-v89): how the code behaves, what is wrong, what to do
+
+### How it behaves (measured, DSi)
+- Three tiers: translated blocks (native ARM9), a C dispatcher (get_block + xlate_enter), an
+  interpreter (run_thumb / run_arm). The game's own translated code is 11-31 % of DSi time.
+- Inside blocks: 15-50 DSi cycles per GBA instruction (GS2 DEV: 14.8-52.9 per block). The
+  ARM9 could do ~3. The gap is memory stubs (a call per load/store), cycle counts, flag save
+  and restore in stubs, and calls into C for I/O (~800+ cycles per access).
+- Code size: GS2 = 1,987 blocks, 51,369 guest instructions, 272,867 host words:
+  5.3 host words per guest instruction. The I-cache is 8 KB (2,048 words).
+- A tier change is expensive: an unlinked block entry costs ~500 cycles; an interpreter
+  round trip more. GS2 (DEV): dispatcher + interpreter time > native time.
+
+### Critique
+1. Coverage gaps are amplified. One instruction the translator refuses = exit, dispatcher,
+   a second block entry that misses at once ("n0"), interpreter, hook, dispatcher. Found
+   2026-12-02 by reading the per-block statistics: LDM/POP from ROM (Golden Sun's mixer:
+   190 failed entries per frame), the lone BL low half 0xF800 (every Golden Sun indirect
+   call), SWI as a block's first instruction (AW2/FE8 swi wrappers), BX pc veneers, short
+   straight-line Thumb blocks in RAM (reason 8), I/O registers without a fast path.
+   Nobody looked for these as a class; each speed step so far tuned the paths that exist.
+2. Memory access is checked at run time even when the address is known at translate time
+   (globals through the literal pool: ldr rX, =addr; ldr rY, [rX]).
+3. I/O goes through one generic C path (decode the host instruction, gba_sync, event
+   distance) for every register.
+4. Sound is emulated at the lowest level: the game's software mixer runs as GBA code
+   (GS2: 37 % of native instructions; m4a games: ~10-12 % of DSi time), then its samples
+   go through FIFO DMA events (GS2: ~78 events per frame, each breaks native flow).
+5. Benchmarks were not checked on screen: the GS2 run sat in the password menu.
+
+### Solutions, in order of gain per risk
+A. Coverage sweep: DONE v88 LDM/POP from ROM, v89 lone BL low half, v90 no second entry
+   after a miss, v91 conditional ARM BX/MOV pc, v92 refusals of RAM code expire (overlays).
+   NEXT (TEST_LOG 'Open coverage gaps'): ARM LDR pc jump tables, add pc forms, MRS in release,
+   SWI inside blocks, Thumb bx pc, reason-8 RAM blocks. (old text: v88 LDM/POP from ROM (GS2 +13 %), v89 lone BL low half; next: no
+   second entry after a miss (go straight to the interpreter), SWI inside blocks (call the
+   HLE), BX pc, reason-8 RAM blocks. Tool: a per-game "why native code was left" table.
+B. Constant-address propagation: track registers that hold translate-time constants
+   (literal loads, mov/add of constants). Accesses through them need no region check:
+   IWRAM/EWRAM = host address as a literal, 1-2 host instructions; I/O = a direct call to
+   that register's handler. Exact (same result, same cost), smaller code.
+C. Per-register I/O handlers in ITCM asm for the top registers (IME/IE/IF, DISPSTAT,
+   VCOUNT, timers), as done for KEYINPUT (M2b).
+D. Sound events: process FIFO refills lazily (at the next sync) instead of as events
+   (model change, deterministic; needs new references).
+E. Sound mixer HLE to the 16 DS hardware channels (no software mixing at all). Largest
+   single gain for m4a games and romhacks, but it changes what "exact" means (the mix
+   buffer is not computed). Decision for the user; measure the mixer share first.
+F. Bench hygiene: every scripted run gets a screenshot check on the Mac (SNAP) before its
+   reference is made.
+
+### BREAKTHROUGH TARGET (2026-12-02 night): the IRQ fast path
+Measured (TEST_LOG "IRQ PATH"): the scenes that fall to 17-28 fps (FE8, FE6, AW2, stress
+hbl-irq) take an IRQ per scanline. Per IRQ the DSi runs: BIOS entry + exit in the
+interpreter (424 k of 553 k interpreted instructions in FE8's slow scene), CPU mode switches,
+IE/IF/IME accesses through the generic I/O path, and 2-3 chain ends. ~228 IRQs per frame.
+Plan (exact: same state and cycles as the interpreted BIOS code, so references do not change):
+1. IRQ entry in C: mode switch, push {r0-r3, r12, lr} on the IRQ stack, lr = BIOS return
+   address, pc = [0x03007FFC], + the constant cycle cost of the BIOS instructions it replaces.
+2. IRQ exit in C when pc reaches the BIOS return address: pop, restore CPSR from SPSR, + cost.
+3. IntrWait / VBlankIntrWait / Halt loops of the BIOS the same way (no interpreted BIOS code).
+4. The user handler: keep it native end to end (IE/IF/IME handlers in asm, MSR mode switch
+   without leaving the dispatcher), then link "IRQ return -> interrupted block".
+5. Bench: stress hbl-irq phase (23 fps now), FE8 frames 660-900, AW2 frames 1740-1920.
+Then: coverage items (LDR pc jump tables, pop {.., pc}, swi wrappers, bx pc), item B.

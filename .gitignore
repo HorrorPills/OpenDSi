@@ -23,3 +23,7 @@ src/tools/xlbench/xlate_host.c
 # Private console dumps (BIOS, firmware, NAND): never commit
 DSI_HARWARE_DUMPS/
 DSI_HARDWARE_DUMPS/
+
+# local only
+src/tools/psgtest/psgtest
+LOGO_GRAPHICS/OpenDSi_reddit.png

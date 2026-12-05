@@ -20,6 +20,7 @@ TESTS=(
 "frlgplus|8600|TEST_ROMS/hacks/frlgplus.gba|$FK"
 "aw2|3600|$T/Advance Wars 2 - Black Hole Rising (USA).gba|$K"
 "gs2|3600|$T/Golden Sun - The Lost Age (USA, Europe).gba|$K"
+"gs2p|3600|$T/Golden Sun - The Lost Age (USA, Europe).gba|START@300/90*4:4,A@330/45*8:4,B@690/45*3:4,A@900/30*100:4"   # no data transfer (B): the prologue scenes (gs2 = the password menu)
 "fe8|3600|$T/Fire Emblem - The Sacred Stones (USA, Australia).gba|$K"
 "fe6|3600|$T/Fire Emblem - The Binding Blade (T).gba|$K"
 "mother3|3600|$E/mother3.gba|$K"

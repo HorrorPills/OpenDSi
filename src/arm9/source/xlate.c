@@ -40,6 +40,13 @@ u32 gba_xlnodt;                         // A/B XLNODT: no shared table for dynam
 u32 gba_xlnoastate;                     // A/B XLNOASTATE: ARM BX / MOV pc / MSR CPSR leave native code (old)
 u32 gba_xlnoromarm;                     // A/B XLNOROMARM: ARM code in ROM stays interpreted (before M1)
 u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through the C I/O helper (before M2b)
+u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
+u32 gba_xlnobxpc;                       // A/B XLNOBXPC: Thumb BX pc ends the block untranslated (before v94)
+u32 gba_xlbadkeep;                      // A/B XLBADKEEP: a refusal of RAM code is permanent (before v92)
+u32 gba_xlnocabx;                       // A/B XLNOCABX: conditional ARM BX / MOV pc end the block untranslated (before v91)
+u32 gba_xlmissretry;                    // A/B XLMISSRETRY: after a miss exit the dispatcher enters a block at the missed instruction (before v90)
+u32 gba_xlnoblsuf;                      // A/B XLNOBLSUF: a lone BL low half ends the block untranslated (before v89)
+u32 gba_xlnoromldm;                     // A/B XLNOROMLDM: range loads (LDM/POP) from ROM miss (before v88)
 u32 gba_xlnoinpp;                       // A/B XLNOINPP: SP PUSH/POP in ROM blocks call the range stub (before M2c)
 u32 gba_xlnocondm;                      // A/B XLNOCONDM: conditional ARM LDM/STM leave native code (old)
 u32 gba_xlnomsrs;                       // A/B XLNOMSRS: MSR SPSR leaves native code (old)
@@ -97,6 +104,13 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlnoromarm 0
 #define gba_xlnokio 0
 #define gba_xlnoinpp 0
+#define gba_xlnoromldm 0
+#define gba_xlnoblsuf 0
+#define gba_xlmissretry 0
+#define gba_xlnocabx 0
+#define gba_xlbadkeep 0
+#define gba_xlnobxpc 0
+#define gba_xlnoldpc 0
 #define gba_xlnomrs 0                  // v59: on (IRQ-heavy games: BlindJump 73 IRQs per frame, libgba IntrMain: 3 MRS per IRQ); v35 DSi Lazarus (2 IRQs per frame): no gain
 #define gba_xlnopend 1                  // release: off (DSi with the tier: 56.1 fps with it, 56.9 without; TEST_LOG "DSi results 2026-11-29")
 #endif
@@ -949,7 +963,42 @@ static void emit_rstub(bool load, bool pf)
     u32 biw = cn; E(0);                 // beq iw
     E(0xE3500002);                      // cmp r0, #2
     u32 bew = cn; E(0);                 // beq ew
+    // v88: range loads from the Game Pak ROM (LDM/POP with a ROM base: sample
+    // and table readers in IWRAM code, e.g. Golden Sun's mixer ldm r3!, {r10}):
+    // WS0 (0x08/0x09), the whole range in one loaded 64 KB page; cost as
+    // t_data: N + (words - 1) * S + 1. Else miss (the interpreter loads pages).
+    u32 brom = 0, bm4 = 0, bm5 = 0, brh = 0;
+    bool romld = load && !gba_xlnoromldm && tg->tn32[8] == tg->tn32[9] && tg->ts32[8] == tg->ts32[9]
+                 && tg->ts32[8] < 256 && tg->tn32[8] >= tg->ts32[8] && tg->tn32[8] - tg->ts32[8] + 1 < 256;
+    if (romld) {
+        E(0xE3500008);                  // cmp r0, #8
+        E(0x13500009);                  // cmpne r0, #9
+        brom = cn; E(0);                // beq rom
+    }
     u32 bm1 = cn; E(0);                 // b miss1
+    if (romld) {
+        cb[brom] = b_word(0x0, brom, cn);
+        E(0xE1A0080B);                  // mov r0, r11, lsl #16
+        E(0xE1A00820);                  // mov r0, r0, lsr #16      (offset in the page)
+        E(0xE59E1000);                  // ldr r1, [lr]             (bytes)
+        E(0xE0800001);                  // add r0, r0, r1
+        E(0xE3500801);                  // cmp r0, #0x10000
+        bm4 = cn; E(0);                 // bhi miss1                (crosses the page end)
+        E(0xE1A0038B);                  // mov r0, r11, lsl #7
+        E(0xE1A00BA0);                  // mov r0, r0, lsr #23      (page)
+        E(0xE08C0100);                  // add r0, r12, r0, lsl #2
+        E(0xE5900000 | OFF_PAGES);      // ldr r0, [r0, #rom_pages]
+        E(0xE3500000);                  // cmp r0, #0
+        bm5 = cn; E(0);                 // beq miss1                (page not loaded)
+        E(0xE1A0B80B);                  // mov r11, r11, lsl #16
+        E(0xE080B82B);                  // add r11, r0, r11, lsr #16 (host address)
+        E(0xE1A00121);                  // mov r0, r1, lsr #2       (words)
+        E(0xE3A01000 | tg->ts32[8]);    // mov r1, #S
+        E(0xE0000091);                  // mul r0, r1, r0
+        E(0xE2800000 | (tg->tn32[8] - tg->ts32[8] + 1));   // add r0, r0, #(N - S + 1)
+        E(0xE08AA800);                  // add r10, r10, r0, lsl #16
+        brh = cn; E(0);                 // b hit
+    }
     u32 iw = cn;
     E(0xE1A0088B);                      // mov r0, r11, lsl #17
     E(0xE1A008A0);                      // mov r0, r0, lsr #17
@@ -1048,6 +1097,7 @@ static void emit_rstub(bool load, bool pf)
     cb[bm1] = b_word(0xE, bm1, miss1);
     if (bsmc) cb[bsmc] = b_word(0x8, bsmc, miss1);
     cb[bm2] = b_word(0x8, bm2, miss1);
+    if (romld) { cb[bm4] = b_word(0x8, bm4, miss1); cb[bm5] = b_word(0x0, bm5, miss1); cb[brh] = b_word(0xE, brh, hit); }
     cb[bm3] = b_word(0x8, bm3, miss1);
     cb[bh] = b_word(0xE, bh, hit);
 }
@@ -1102,10 +1152,11 @@ static int classify(u32 op, bool map)
     // v68: BX Rm, MOV pc, Rm and MSR CPSR end the block natively (state or
     // mode switch: the dispatcher goes on in the new state when no IRQ can be
     // taken; IRQ handlers: libgba / decomp IntrMain, MP2K's bx to Thumb).
-    if ((op & 0x0FFFFFF0) == 0x012FFF10) return (cond == 0xE && rm != 15 && !gba_xlnoastate) ? K_ABX : K_NO;
+    // v91: conditional forms too (Golden Sun's decompressor bit reader: subs r2, r2, #n; movpl pc, lr).
+    if ((op & 0x0FFFFFF0) == 0x012FFF10) return ((cond == 0xE || !gba_xlnocabx) && rm != 15 && !gba_xlnoastate) ? K_ABX : K_NO;
     if (((op & 0x0FF0FFF0) == 0x0120F000 || (op & 0x0FF0F000) == 0x0320F000) && (op & 0x000F0000))
         return (cond == 0xE && ((op & (1 << 25)) || rm != 15) && !gba_xlnoastate) ? K_AMSR : K_NO;
-    if ((op & 0x0FFFFFF0) == 0x01A0F000) return (cond == 0xE && rm != 15 && !gba_xlnoastate) ? K_ABX : K_NO;   // MOV pc, Rm
+    if ((op & 0x0FFFFFF0) == 0x01A0F000) return ((cond == 0xE || !gba_xlnocabx) && rm != 15 && !gba_xlnoastate) ? K_ABX : K_NO;   // MOV pc, Rm
     if (is_dp(op)) {
         u32 opc = (op >> 21) & 15;
         bool test = opc >= 8 && opc <= 11, I = op & (1 << 25), regsh = !I && (op & 0x10);
@@ -1152,6 +1203,10 @@ static int classify(u32 op, bool map)
         bool P = op & (1 << 24), I = op & (1 << 25), W = op & (1 << 21), L = op & (1 << 20);
         bool wb = W || !P;
         if (!P && W) return K_NO;                   // LDRT/STRT
+        // v95: LDR pc, [..] (word load, no writeback, unconditional): long-call veneers
+        // (bx pc; ldr pc, [pc, #-4]; .word f) and ARM jump tables (ldr pc, [pc, rX, lsl #2]).
+        if (rd == 15 && L && !(op & (1 << 22)) && !wb && cond == 0xE && !(I && rm == 15) && !gba_xlnoldpc && !gba_xlnoastate)
+            return K_LDST;
         if (rd == 15 || (rn == 15 && wb) || (I && rm == 15)) return K_NO;
         if (L && wb && (rn == rd || (I && rm == rd))) return K_NO;
         return K_LDST;
@@ -1372,7 +1427,12 @@ static int thumb_rec(const u16 *src, int i, int nsrc, u32 base, bool rom, rec_t 
             case 2: if (hd == 15) { if (hs == 15 || gba_xlnomovpc) return K_NO; k = K_BX; r->rd = (u8)hs; r->aux = 1; a = 0xE0000000; break; }
                     a = DPR(MOV, 0, 0, hd, hs, 0, 0); break;
             default:                                          // BX rm (BLX: ARMv5 only)
-                if ((op & 0x80) || hs == 15) return K_NO;
+                if (op & 0x80) return K_NO;
+                if (hs == 15) {                               // v94: BX pc (Thumb -> ARM veneer: bx pc; nop; ARM code):
+                    if (gba_xlnobxpc || gba_xlnoastate) return K_NO;   // a jump to the known ARM address (pc + 4) & ~3
+                    k = K_BX; r->rd = 14; r->aux = 4; a = 0xE0000000;
+                    break;
+                }
                 k = K_BX; r->rd = (u8)hs; r->aux = 0; a = 0xE0000000;
                 break;
             }
@@ -1456,7 +1516,13 @@ static int thumb_rec(const u16 *src, int i, int nsrc, u32 base, bool rom, rec_t 
         k = K_BL; a = 0xEB000000; r->aux = t; r->n = 2; r->rd = 1;   // lr = (pc + 4) | 1
         break;
     }
-    default: return K_NO;                                     // BL low half alone, undefined
+    case 0x1F:                                                // v89: BL low half alone: pc = lr + off, lr = next | 1
+        // (Golden Sun's indirect calls: mov lr, rX; .hword 0xF800). The interpreter runs it as
+        // one instruction with a branch refill (T_f8), as MOV pc, Rm: a Thumb BX without the state test.
+        if (gba_xlnoblsuf) return K_NO;
+        k = K_BX; r->rd = 14; r->aux = 3 | ((op & 0x7FF) << 9); a = 0xE0000000;
+        break;
+    default: return K_NO;                                     // undefined
     }
     if (k == K_DP || k == K_MUL || k == K_LDST || k == K_HALF) {
         int c = classify(a, map);
@@ -2226,7 +2292,8 @@ GBA_NW static int scan(const gba_t *g, u32 start, bool thumb, bool rom, const vo
         if (k == K_NO) break;
         nr++;
         i += r->n;
-        bool term = (k == K_B && (r->op >> 28) == 0xE) || k == K_BL || k == K_BX || k == K_ABX || k == K_AMSR ||
+        bool term = (k == K_B && (r->op >> 28) == 0xE) || k == K_BL || k == K_BX || (k == K_ABX && (r->op >> 28) == 0xE) || k == K_AMSR ||
+                    (!thumb && k == K_LDST && ((r->op >> 12) & 15) == 15 && (r->op & (1 << 20))) ||
                     (k == K_POP && ((r->op >> 24) & 1));
         // Past a block end only to reach code an EARLIER branch jumps to: an
         // unconditional branch's own target does not count (the words after
@@ -2344,6 +2411,9 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
         nr = scan(g, start, thumb, rom, src, nunits, true);
     } else {
         nr = scan(g, start, thumb, rom, src, nunits, false);
+#ifdef ODSI_DEV
+        if (!nr) { static int shown; if (shown++ < 40) TRAPLOG("XL_BAD5", "key=%08lx op=%08lx nunits=%lu frame=%lu", (unsigned long)start, (unsigned long)((const u32 *)src)[0], (unsigned long)nunits, (unsigned long)g->frames); }
+#endif
         if (!nr) { b->bad = 5; return true; }
         // uses weighted by loop depth: x8 per backward branch in the block
         static u16 wt[AMAX];
@@ -2371,6 +2441,9 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
         u32 last = rec[nr - 1].pc + unit * rec[nr - 1].n;
         nr = scan(g, start, thumb, rom, src, (last - start) / unit, true);
     }
+#ifdef ODSI_DEV
+    if (!nr && thumb) { static int shown6; if (shown6++ < 60) TRAPLOG("XL_BAD6", "key=%08lx op=%04x op2=%04x frame=%lu", (unsigned long)(start | 1), ((const u16 *)src)[0], ((const u16 *)src)[1], (unsigned long)g->frames); }
+#endif
     if (!nr) { b->bad = 6; return true; }
     u32 end = rec[nr - 1].pc + unit * rec[nr - 1].n;
     {   // timing context (gba_timing.h): code region costs
@@ -2541,7 +2614,8 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             E(0xE59EF000);              // ldr pc, [lr]         (through the slot)
         }
         bool dyn = false;
-        for (int i = 0; i < nr; i++) if (rec[i].kind == K_ABX) dyn = true;
+        for (int i = 0; i < nr; i++)
+            if (rec[i].kind == K_ABX || (rec[i].kind == K_LDST && ((rec[i].op >> 12) & 15) == 15 && (rec[i].op & (1 << 20)))) dyn = true;   // v95: LDR pc
         if (dyn) {                      // dynamic exit epilogue: r11 = target (raw), then atx_dyn
             epi_dyn_at = cn;
             for (int r = 0; r < 15; r++) if (hmap[r] != NOMAP) str_g(0xE, hmap[r], r * 4);
@@ -2620,6 +2694,8 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             tpost(rc->n, false);
             tseg(0);
             flush();
+            u32 cskip = 0;
+            if (cond != 0xE) { cskip = cn; E(0); }          // v91: not taken: only the fetch (as a conditional B)
             u32 h = get_reg(op & 15, SA);                   // after the timing code (tseg can use r11)
             if (h != SA) E(0xE1A0B000 | h);                 // mov r11, h
             if ((op & 0x0FFFFFF0) == 0x01A0F000) E(0xE3CBB003);   // MOV pc: bic r11, r11, #3 (ARM)
@@ -2637,7 +2713,8 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             E(0xE3CBB003);                                  // bic r11, r11, #3 (equal: the next pc)
             set_seq();                                      // M3: sequential flow: no event point
             E(epi_branch(0xE));                             // plain exit, no refill
-            fall = false;
+            if (cond != 0xE) cb[cskip] = b_word(inv(cond), cskip, cn);
+            else fall = false;
             continue;
         }
         case K_AMSR: {                  // v68: MSR CPSR: registers and flags into g, gba_msr_cpsr, exit to pc + 4 (tagged)
@@ -2698,6 +2775,26 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             if (k == 1 || k == 3 || k == 5) store = true;
             tseg(0);
             emit_mem(rc, rc->kind == K_HALF);
+            if (!thumb && rc->kind == K_LDST && ((op >> 12) & 15) == 15 && (op & (1 << 20))) {
+                // v95: LDR pc: the word went to g->r[15] (rd 15 is never mapped); then as MOV pc, Rm
+                // (K_ABX): own fetch, refill by the dynamic exit, ARM state, pc + 4 = sequential.
+                tpost(rc->n, false);
+                tseg(0);
+                flush();
+                ldr_g(SA, 15 * 4);                              // ldr r11, [r12, #r15]
+                E(0xE3CBB003);                                  // bic r11, r11, #3
+                ldr_const(0xE, 14, pc + 4);                     // ldr lr, =pc + 4
+                E(0xE02EE00B);                                  // eor lr, lr, r11
+                E(0xE16FEF1E);                                  // clz lr, lr
+                E(0xE1A0E2AE);                                  // lsr lr, lr, #5   (1: equal)
+                E(0xE08FF10E);                                  // add pc, pc, lr, lsl #2  (pc reads + 8)
+                E(0xE1A00000);                                  // nop (always skipped)
+                E(b_word(0xE, cn, epi_dyn_at));                 // b epi_dyn        (other target: refill, state)
+                set_seq();                                      // equal: sequential flow, no event point
+                E(epi_branch(0xE));                             // plain exit, no refill
+                fall = false;
+                continue;
+            }
             data = true;
             break;
         }
@@ -2723,6 +2820,17 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             // Thumb BX rm: target stays Thumb (bit 0 set) -> exit to rm & ~1;
             // ARM target -> leave before the BX (the interpreter switches
             // state). Flags kept: computed jump on (rm & 1), no TST.
+            if (rc->aux == 4) {                 // v94: BX pc: ARM state at (pc + 4) & ~3: the ARM path of a BX, constant target
+                if (!ttx_arm) { ovf = true; continue; }
+                tpost(rc->n, false);
+                tseg(0);
+                flush();
+                ldr_const(0xE, SA, (rc->pc + 4) & ~3u);
+                E(bl_abs(ttx_arm));
+                E(epi_branch(0xE));
+                fall = false;
+                continue;
+            }
             tseg(0);
             u32 h = get_reg(rc->rd, SA);
             u32 armj = ~0u;
@@ -2744,7 +2852,16 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
                 E(0xE080B00E | (h << 16));      // add r11, h, lr
                 h = SA;
             }
+            if ((rc->aux & 0xFF) == 3 && (rc->aux >> 8)) {       // BL low half: lr + off
+                ldr_const(0xE, 14, rc->aux >> 8);
+                E(0xE080B00E | (h << 16));      // add r11, h, lr
+                h = SA;
+            }
             E(0xE3C0B001 | (h << 16));          // bic r11, h, #1
+            if ((rc->aux & 0xFF) == 3) {        // BL low half: lr = next | 1 (after the target was taken from it)
+                if (mapped(14)) ldr_const(0xE, hmap[14], (rc->pc + 2) | 1);
+                else { ldr_const(0xE, 14, (rc->pc + 2) | 1); str_g(0xE, 14, 14 * 4); }
+            }
             trefill_dyn();
             exit_dyn();
             if (armj != ~0u) {                  // v69: ARM target: same counts, then ttx_arm and the epilogue
@@ -2831,7 +2948,8 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
         cb[miss[i].at] = b_word(0xE, miss[i].at, cn);
         if (miss[i].n) E(0xE28AA000 | miss[i].n);
         if (miss[i].x) E(0xE28AA800 | miss[i].x);
-        set_seq();
+        E(0xE3A0E002);                      // mov lr, #2   (v90: sequential + "missed": the dispatcher
+        E(0xE5CCE000 | OFF_XLSEQ);          // strb lr, [r12, #xl_seq]   goes to the interpreter at once)
         exit_to(0xE, miss[i].pc);
     }
     for (int i = 0; i < ntex && !ovf; i++) {                     // M3: taken-branch exits with the event due
@@ -3486,6 +3604,13 @@ GBA_NW __attribute__((noinline)) static int xv_miss(ablock_t *b, const u32 *src,
 
 // Block for key (pc | thumb), translated when hot; NULL if none can run.
 __attribute__((section(".itcm.text.jita"), target("arm"), noinline))
+// v92: generations of the first two pages of a RAM key (a refusal is valid for them).
+static u16 bad_gen(u32 key)
+{
+    u32 p = rpage(key & ~3u), q = p + 1 < GBA_RPAGES ? p + 1 : p;
+    return (u16)(rpage_gen(p) + rpage_gen(q));
+}
+
 static ablock_t *get_block(gba_t *g, u32 key, bool hot)
 {
     ablock_t *set = aset(key), *b;
@@ -3518,6 +3643,14 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
 #endif
     }
     if (!b->code) {
+        // v92: a refusal of RAM code expires when its pages were written
+        // since (code overlays: Golden Sun swaps IWRAM routines; 0300285c
+        // stayed "bad" from an earlier overlay, 38 chain ends per frame).
+        if (b->bad && b->bad != 9 && rm_ok && !gba_xlbadkeep && ((key >> 24) == 2 || (key >> 24) == 3) &&
+            b->smc < 8 && bad_gen(key) != b->nwords) {           // at most 8 retries per key (data in the same page)
+            b->bad = 0; b->hits = 0; b->smc++;
+            g->xl_hot[xl_slot(key)] = 0;
+        }
         if (b->bad || (!hot && ++b->hits < XL_HOT)) return NULL;
     } else {
         if (gba_xltier && tier_base && !b->itcm && !b->smc && ++b->hits >= TIER_HITS) tier_move(g, key, b);
@@ -3575,6 +3708,8 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
     }
     xl_careful = false;
     if (b->code && (key & XL_CAREFUL)) { b->careful = 1; b->lent = NULL; }   // never a link target
+    if (!b->code && b->bad && b->bad != 9 && rm_ok && ((key >> 24) == 2 || (key >> 24) == 3))
+        b->nwords = bad_gen(key);                                // v92: the page generations of this refusal
     return b->code ? b : NULL;
 }
 
@@ -3831,6 +3966,10 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 #endif
         pc = npc;
         if (cstop) { chain++; break; }
+        // v90: the block left at an instruction that missed (memory / I/O the
+        // native path refused). A block entered there would miss again at
+        // its first instruction (n = 0): go to the interpreter now.
+        if (g->xl_seq == 2 && !gba_xlmissretry) { XE(5); chain++; break; }
     }
 #ifdef ODSI_DEV
     if (chain == 64) xe_n[6]++;
