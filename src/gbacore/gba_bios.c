@@ -72,8 +72,15 @@ static void out_byte(out_t *o, u8 b)
     o->have = 0;
 }
 
+// Long BIOS calls (a 24-bit size: up to 16 MB of output, e.g. Froggers
+// Adventures' LZ77 from address 0, 14.9 MB): the frontend's progress hook
+// (DSi: the watchdog beat), called every 16 K steps. Not part of the state.
+void (*gba_long_beat)(void);
+#define LONG_BEAT(t) do { if (gba_long_beat && !(++(t) & 0x3FFF)) gba_long_beat(); } while (0)
+
 static void lz77(gba_t *g, u32 src, u32 dst, bool vram)
 {
+    u32 beat = 0;
     u32 hdr = gba_read32(g, src);
     u32 size = hdr >> 8, done = 0;
     src += 4;
@@ -83,6 +90,7 @@ static void lz77(gba_t *g, u32 src, u32 dst, bool vram)
     // of static memory); it lives in the shared GBA scratch buffer.
     u8 *win = g->scratch;
     while (done < size) {
+        LONG_BEAT(beat);
         u8 flags = gba_read8(g, src++);
         for (int i = 0; i < 8 && done < size; i++, flags <<= 1) {
             if (flags & 0x80) {
@@ -111,8 +119,9 @@ static void diff_unfilter(gba_t *g, u32 src, u32 dst, int unit, bool vram)
     u32 size = gba_read32(g, src) >> 8;
     src += 4;
     out_t o = { g, dst, vram, 0, 0 };
-    u32 prev = 0;
+    u32 prev = 0, beat = 0;
     for (u32 i = 0; i < size; i += (u32)unit) {
+        LONG_BEAT(beat);
         if (unit == 1) {
             prev = (prev + gba_read8(g, src++)) & 0xFF;
             out_byte(&o, (u8)prev);
@@ -131,7 +140,9 @@ static void rle(gba_t *g, u32 src, u32 dst, bool vram)
     u32 size = hdr >> 8, done = 0;
     src += 4;
     out_t o = { g, dst, vram, 0, 0 };
+    u32 beat = 0;
     while (done < size) {
+        LONG_BEAT(beat);
         u8 f = gba_read8(g, src++);
         if (f & 0x80) {
             u32 len = (f & 0x7F) + 3;
@@ -154,7 +165,9 @@ static void huff(gba_t *g, u32 src, u32 dst)
     u32 data = tree + tree_size;
     u32 out = 0, outbits = 0, written = 0;
     u32 node = tree + 1;
+    u32 beat = 0;
     while (written < size) {
+        LONG_BEAT(beat);
         u32 word = gba_read32(g, data);
         data += 4;
         for (int b = 31; b >= 0 && written < size; b--) {

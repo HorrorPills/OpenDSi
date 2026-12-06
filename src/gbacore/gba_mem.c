@@ -602,9 +602,14 @@ GBA_NW static u16 io_read16(gba_t *g, u32 off)
 // instruction doing the read (g->bus_pc): ARM [pc+8]; Thumb [pc+4] in both
 // halves, in BIOS/OAM [pc+4]:[pc+6] (aligned) or [pc+2]:[pc+4], in IWRAM
 // [pc+4]:[pc+2] or [pc+2]:[pc+4] (OldHI/OldLO = [pc+2], the usual case).
+// Only memory that holds data: a pc in unmapped or I/O space would read open
+// bus again (unmapped16 -> open_bus -> code16 ...: endless recursion, the DSi
+// ARM9 hang of Froggers Adventures).
 static u16 code16(gba_t *g, u32 a)
 {
-    if ((a >> 24) == 0) return a < GBA_BIOS_SIZE ? (u16)(g->bios[a & ~1u] | g->bios[(a & ~1u) + 1] << 8) : 0;
+    u32 r = a >> 24;
+    if (r == 0) return a < GBA_BIOS_SIZE ? (u16)(g->bios[a & ~1u] | g->bios[(a & ~1u) + 1] << 8) : 0;
+    if (r == 1 || r == 4 || r >= 0x0E) return 0;
     return gba_read16(g, a);
 }
 

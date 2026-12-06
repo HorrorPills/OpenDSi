@@ -249,6 +249,7 @@ u16 gba_read16(gba_t *g, u32 a);
 u32 gba_read32(gba_t *g, u32 a);
 bool gba_copy_plain(gba_t *g, u32 s, u32 d, u32 count, bool word, bool fixed_src);
 void gba_write8(gba_t *g, u32 a, u8 v);
+extern void (*gba_long_beat)(void);   // gba_bios.c: progress hook of long BIOS calls (frontend watchdog)
 void gba_write16(gba_t *g, u32 a, u16 v);
 void gba_write32(gba_t *g, u32 a, u32 v);
 void gba_tick(gba_t *g, u32 cycles);

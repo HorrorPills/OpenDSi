@@ -140,11 +140,11 @@ bool gba_analyze(const char *path, gba_result_t *r)
     TRAPLOG("GBA_MEMPLAN", "rom_size=%lu rom_cache_max=%lu rom_fits=%d paging_needed=%d",
             (unsigned long)r->size, (unsigned long)rom_cache_max, r->rom_fits, !r->rom_fits);
 
-    if (!r->fixed_ok || !r->complement_ok) {
-        snprintf(r->reason, sizeof(r->reason), "header_check_failed");
-        TRAPLOG("GBA_FAIL", "stage=header reason=%s", r->reason);
-        return false;
-    }
+    // A bad header (no fixed 0x96 byte or a wrong complement check) runs
+    // anyway, as on flash carts and emulators: demos and homebrew built
+    // without gbafix (M-Type). Only logged.
+    if (!r->fixed_ok || !r->complement_ok)
+        TRAPLOG("GBA_HEADER_WARN", "fixed_ok=%d complement_ok=%d (runs anyway)", r->fixed_ok, r->complement_ok);
 
     r->total_ms = tm_ms() - t0;
     snprintf(r->reason, sizeof(r->reason), "analysis_only");

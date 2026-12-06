@@ -11,6 +11,8 @@
 #include "../../common/odsi_shared.h"
 #include "../../gbacore/gba.h"
 #include "crash.h"
+
+static void run_long_beat(void) { crash_main_beat++; }
 #include "gba_run.h"
 #include "gba_video.h"
 #include "gba_audio.h"
@@ -581,6 +583,7 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
         g->rtc = &rtc_state;
     }
     gba_reset(g);
+    gba_long_beat = run_long_beat;      // long BIOS calls keep the watchdog quiet
     // DSi mode: ARM9 at 134 MHz for the run (restored after).
     bool old_clock = isDSiMode() ? setCpuClock(true) : false;
     TRAPLOG("GBA_RUN_BEGIN", "path=%s size=%lu frames=%lu cache_slots=%d cache_kb=%d heap_top=%08lx "

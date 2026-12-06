@@ -307,13 +307,13 @@ static void run_gba_inner(const char *path, bool examine_only, uint32_t frames)
     // 19:53) froze after GBA_ANALYSIS_DONE with the radio still on.
     if (!examine_only && play_wifi_off) net_pause();
     gba_analyze(path, &g);
-    if (examine_only || !g.fixed_ok || !g.complement_ok) {
+    if (examine_only) {
         net_resume();
         snprintf(message, sizeof(message),
                  "GBA %.4s %luKB save=%s\nRAM fit=%s\nCore run: not started\n%s",
                  g.code, (unsigned long)(g.size / 1024), g.save_type,
                  g.rom_fits ? "yes" : "no (paging)",
-                 examine_only ? "Push A to run the core." : "Header check failed.");
+                 "Push A to run the core.");
         return;
     }
     int st = g.save_found ? gba_save_type_from_tag(g.save_tag) : GBA_SAVE_NONE;
