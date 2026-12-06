@@ -57,7 +57,10 @@ static u8 *host_miss(void *ctx, u32 page)
     int s = clock_hand;
     clock_hand = (clock_hand + 1) % PSLOTS;
     if (slot_page[s] >= 0) pg_g->rom_pages[slot_page[s]] = NULL;
-    memcpy(slots[s], backing + ((u64)page << 16), 65536);
+    u64 off = (u64)page << 16, n = off < pg_g->rom_size ? pg_g->rom_size - off : 0;   // last page of an odd-size ROM: part
+    if (n > 65536) n = 65536;
+    memset(slots[s], 0, 65536);
+    memcpy(slots[s], backing + off, n);
     slot_page[s] = (int)page;
     pg_g->rom_pages[page] = slots[s];
     page_misses++;

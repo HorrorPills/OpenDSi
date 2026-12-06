@@ -470,6 +470,10 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnoldpc;
         gba_xlnoldpc = 1;
     }
+    else if (!strcmp(line, "XLNOBUSPC")) {               // A/B: native slow reads do not set bus_pc (before v103)
+        extern u32 gba_xlnobuspc;
+        gba_xlnobuspc = 1;
+    }
     else if (!strcmp(line, "XLNOLDMPC")) {               // A/B: ARM LDM with pc untranslated (before v102)
         extern u32 gba_xlnoldmpc;
         gba_xlnoldmpc = 1;

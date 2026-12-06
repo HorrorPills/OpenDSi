@@ -234,6 +234,10 @@ static inline const u8 *rom_fast(gba_t *g, u32 a, u32 n)
 {
     u32 o = a & 0x01FFFFFF;
     if (o + n > g->rom_size) return NULL;
+    // 32 MB ROM with EEPROM: 0x0DFFFF00-0x0DFFFFFF is the EEPROM (gba_read16
+    // cart_read16), not ROM data, even when that page is loaded (Harry Potter IV:
+    // the flat core read ROM data there, the paged DSi the EEPROM).
+    if (__builtin_expect(o >= 0x1FFFF00, 0) && (a >> 24) == 0x0D && g->save_type == GBA_SAVE_EEPROM) return NULL;
     if (g->rom) return g->rom + o;
     const u8 *p = g->rom_pages[o >> 16];
     return p ? p + (o & 0xFFFF) : NULL;

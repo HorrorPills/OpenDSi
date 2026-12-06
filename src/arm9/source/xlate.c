@@ -41,6 +41,7 @@ u32 gba_xlnoastate;                     // A/B XLNOASTATE: ARM BX / MOV pc / MSR
 u32 gba_xlnoromarm;                     // A/B XLNOROMARM: ARM code in ROM stays interpreted (before M1)
 u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through the C I/O helper (before M2b)
 u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
+u32 gba_xlnobuspc;                      // A/B XLNOBUSPC: native slow reads leave g->bus_pc stale (before v103)
 u32 gba_xlnoldmpc;                      // A/B XLNOLDMPC: ARM LDM with pc ends the block untranslated (before v102)
 u32 gba_xlnobxpc;                       // A/B XLNOBXPC: Thumb BX pc ends the block untranslated (before v94)
 u32 gba_xlbadkeep;                      // A/B XLBADKEEP: a refusal of RAM code is permanent (before v92)
@@ -115,6 +116,7 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlnobxpc 0
 #define gba_xlnoldpc 0
 #define gba_xlnoldmpc 0
+#define gba_xlnobuspc 0
 #define gba_xlnomrs 0                  // v59: on (IRQ-heavy games: BlindJump 73 IRQs per frame, libgba IntrMain: 3 MRS per IRQ); v35 DSi Lazarus (2 IRQs per frame): no gain
 #define gba_xlnopend 1                  // release: off (DSi with the tier: 56.1 fps with it, 56.9 without; TEST_LOG "DSi results 2026-11-29")
 #endif
@@ -439,6 +441,25 @@ GBA_NW __attribute__((target("arm"), optimize("O2"))) static u32 xl_pending(cons
     return p + g->tick_pending + g->ins_pending + g->xl_used;
 }
 
+// v103: the GBA pc of the access from its miss exit ([add r10 n] [add r10 x]
+// mov lr, #2; strb lr, [r12, #xl_seq]; ldr r11, =pc): reads set g->bus_pc as
+// the interpreter's rd8/16/32 do (open bus of a later write-only register
+// read, also by DMA: Kuru Kuru Kururin copies 0x04000000-0x04000056 by DMA3).
+GBA_NW __attribute__((target("arm"), optimize("O2"))) static u32 xl_site_pc(const u32 *site)
+{
+    u32 b = site[0];
+    if ((b & 0xFF000000u) != 0xEA000000u) return 0;
+    const u32 *t = site + 2 + ((s32)(b << 8) >> 8);
+    if ((t[0] & 0xFFFFFF00u) == 0xE28AA000u) t++;
+    if ((t[0] & 0xFFFFFF00u) == 0xE28AA800u) t++;
+    if (t[0] != 0xE3A0E002u) return 0;
+    t += 2;
+    u32 w = t[0];
+    if ((w & 0xFF7FF000u) != 0xE51FB000u) return 0;          // ldr r11, [pc, #+-imm]
+    const u8 *l = (const u8 *)(t + 2) + ((w & (1u << 23)) ? (s32)(w & 0xFFF) : -(s32)(w & 0xFFF));
+    return *(const u32 *)l;
+}
+
 // TM2CNT_H / TM3CNT_H (16-bit), enable changing (start or stop), no
 // cascade (in it or in TM3 counting TM2). Stop: the timer first advances by
 // the cycles up to now (the later tick skips a stopped timer; an IRQ timer's
@@ -597,6 +618,11 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
         if ((s32)g->jit_dyn_lim >> 16 < (s32)(used + XL_IO_MARGIN)) return 0;   // (M3: lim may be negative)
     } else if (r < 5 || r > 7) {
         return 0;
+    }
+    if (!store && !gba_xlnobuspc) {
+        u32 bpc = xl_site_pc(site);
+        if (!bpc) return 0;               // unknown exit layout: the interpreter
+        g->bus_pc = bpc;
     }
     if (store) {
         g->mem_writes++;                 // as the interpreter's wr8/16/32
