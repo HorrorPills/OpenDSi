@@ -470,6 +470,10 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnoldpc;
         gba_xlnoldpc = 1;
     }
+    else if (!strcmp(line, "XLNOVID")) {                 // A/B: palette/VRAM/OAM through the C I/O helper (before v106)
+        extern u32 gba_xlnovid;
+        gba_xlnovid = 1;
+    }
     else if (!strcmp(line, "XLNOOPEN")) {                // A/B: wide SRAM / BIOS / unmapped loads leave native code (before v105)
         extern u32 gba_xlnoopen;
         gba_xlnoopen = 1;

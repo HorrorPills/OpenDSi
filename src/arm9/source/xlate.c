@@ -41,6 +41,7 @@ u32 gba_xlnoastate;                     // A/B XLNOASTATE: ARM BX / MOV pc / MSR
 u32 gba_xlnoromarm;                     // A/B XLNOROMARM: ARM code in ROM stays interpreted (before M1)
 u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through the C I/O helper (before M2b)
 u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
+u32 gba_xlnovid;                         // A/B XLNOVID: palette/VRAM/OAM accesses through the C I/O helper (before v106)
 u32 gba_xlnoopen;                        // A/B XLNOOPEN: wide SRAM loads and BIOS/unmapped loads leave native code (before v105)
 u32 gba_xlnobuspc;                      // A/B XLNOBUSPC: native slow reads leave g->bus_pc stale (before v103)
 u32 gba_xlnoldmpc;                      // A/B XLNOLDMPC: ARM LDM with pc ends the block untranslated (before v102)
@@ -119,6 +120,7 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlnoldmpc 0
 #define gba_xlnobuspc 0
 #define gba_xlnoopen 0
+#define gba_xlnovid 0
 #define gba_xlnomrs 0                  // v59: on (IRQ-heavy games: BlindJump 73 IRQs per frame, libgba IntrMain: 3 MRS per IRQ); v35 DSi Lazarus (2 IRQs per frame): no gain
 #define gba_xlnopend 1                  // release: off (DSi with the tier: 56.1 fps with it, 56.9 without; TEST_LOG "DSi results 2026-11-29")
 #endif
@@ -133,6 +135,10 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define OFF_ROMSIZE ((u32)offsetof(gba_t, rom_size))
 #define OFF_EWRAM ((u32)offsetof(gba_t, ewram))
 #define OFF_IWRAM ((u32)offsetof(gba_t, iwram))
+#define OFF_PAL ((u32)offsetof(gba_t, pal))
+#define OFF_OAM ((u32)offsetof(gba_t, oam))
+#define OFF_VRAMP ((u32)offsetof(gba_t, vram))
+#define OFF_VDIRTY ((u32)offsetof(gba_t, vram_dirty))
 #define OFF_KEYS ((u32)offsetof(gba_t, keys))
 #define OFF_XLSEQ ((u32)offsetof(gba_t, xl_seq))
 #define OFF_IOREADS ((u32)offsetof(gba_t, io_reads))
@@ -161,6 +167,7 @@ _Static_assert(offsetof(gba_t, r) == 0, "r");
 _Static_assert(offsetof(gba_t, rom_pages) < 4096 - 2048, "pages");
 _Static_assert(offsetof(gba_t, jit_dyn_lim) < 4096 && offsetof(gba_t, nzcv) < 4096 && offsetof(gba_t, xl_io) < 4096, "off");
 _Static_assert(offsetof(gba_t, rom_size) < 4096 && offsetof(gba_t, iwram) < 4096 && offsetof(gba_t, ewram) < 4096, "off");
+_Static_assert(offsetof(gba_t, vram) >= 4096 && offsetof(gba_t, vram) < 8192 && offsetof(gba_t, vram_dirty) >= 4096 && offsetof(gba_t, vram_dirty) < 8192 - 8, "video offsets (base + 4096)");
 
 #define SA 11                          // scratch A (address)
 #define SB 14                          // scratch B (lr)
@@ -729,6 +736,18 @@ static void emit_mark(u32 x, u32 h)
     E(0xE7CCC000 | x);                                          // strb r12, [r12, rX]
 }
 
+// add rd, rn, #off for any off (8-bit chunks at even shifts).
+static void add_big(u32 rd, u32 rn, u32 off)
+{
+    if (!off && rd != rn) E(0xE1A00000 | (rd << 12) | rn);
+    while (off) {
+        u32 sh = (u32)__builtin_ctz(off) & ~1u, chunk = off & (0xFFu << sh);
+        off &= ~chunk;
+        E(0xE2800000 | (rn << 16) | (rd << 12) | ((((32 - sh) & 31) / 2) << 8) | (chunk >> sh));
+        rn = rd;
+    }
+}
+
 static void emit_stub(bool load, u32 amask, bool pf)
 {
     u32 fx[8]; int nf = 0;              // miss branches (cond in top bits)
@@ -754,6 +773,14 @@ static void emit_stub(bool load, u32 amask, bool pf)
     u32 biw = cn; E(0);                 // beq iw
     E(0xE3500002);                      // cmp r0, #2
     u32 bew = cn; E(0);                 // beq ew
+    // v106: palette, VRAM, OAM in the stub (were: the C I/O helper per access).
+    // All loads; 16/32-bit stores (8-bit stores: duplicated or ignored by the
+    // hardware: the helper). VRAM stores set the core's 1 KB dirty bit.
+    bool vid = !gba_xlnovid && (load || amask);
+    u32 bvid[3] = { 0, 0, 0 };
+    if (vid) {
+        for (int k = 0; k < 3; k++) { E(0xE3500005 + (u32)k); bvid[k] = cn; E(0); }   // cmp r0, #5/6/7 ; beq pal/vram/oam
+    }
     u32 bhit = 0;
     if (load) {                         // Game Pak WS0 (0x08/0x09) only: other wait states: interpreter
         E(0xE2400008);                  // sub r0, r0, #8
@@ -791,6 +818,7 @@ static void emit_stub(bool load, u32 amask, bool pf)
     stub_time((amask == 3 ? 6 : 3) + I, pf, false);
     u32 hit = cn;
     if (!load) emit_mark(0, 11);        // written-page mark (r0 is free here)
+    u32 jr = cn;                        // v106: video stores join here (XLVERIFY journal, then return)
 #ifdef ODSI_DEV
     if (!load && xv_journal) {          // XLVERIFY: journal the store (host address, old value, width)
         E(0xE52D1004);                  // str r1, [sp, #-4]!
@@ -811,10 +839,50 @@ static void emit_stub(bool load, u32 amask, bool pf)
         E(0xE49D1004);                  // ldr r1, [sp], #4
     }
 #endif
+    u32 ret = cn;
     E(0xE49D0004);                      // ldr r0, [sp], #4
     E(0xE128F000);                      // msr cpsr_f, r0
     E(0xE49D0004);                      // ldr r0, [sp], #4
     E(0xE28EF004);                      // add pc, lr, #4
+    u32 vat[3] = { 0, 0, 0 };
+    if (vid) {
+        for (int k = 0; k < 3; k++) {
+            u32 r = 5 + (u32)k;
+            vat[k] = cn;
+            if (r == 6) {
+                E(0xE1A0078B);          // mov r0, r11, lsl #15
+                E(0xE1A007A0);          // mov r0, r0, lsr #15     (o = a & 0x1FFFF)
+                E(0xE3500B60);          // cmp r0, #0x18000
+                E(0x22400902);          // subhs r0, r0, #0x8000   (mirror of 0x10000-0x17FFF)
+                if (!load) {
+                    E(0xE92D0006);      // stmfd sp!, {r1, r2}
+                    E(0xE1A01520);      // mov r1, r0, lsr #10     (1 KB block)
+                }
+                E(0xE28CBA01);          // add r11, r12, #4096
+                E(0xE59BB000 | (OFF_VRAMP - 4096));   // ldr r11, [r11, #vram - 4096]
+                E(0xE08BB000);          // add r11, r11, r0
+                if (!load) {
+                    E(0xE201001F);      // and r0, r1, #31
+                    E(0xE1A012A1);      // mov r1, r1, lsr #5
+                    E(0xE08C1101);      // add r1, r12, r1, lsl #2
+                    E(0xE2811A01);      // add r1, r1, #4096
+                    E(0xE3A02001);      // mov r2, #1
+                    E(0xE1A00012);      // mov r0, r2, lsl r0
+                    E(0xE5912000 | (OFF_VDIRTY - 4096));  // ldr r2, [r1, #vram_dirty - 4096]
+                    E(0xE1822000);      // orr r2, r2, r0
+                    E(0xE5812000 | (OFF_VDIRTY - 4096));  // str r2, [r1, #vram_dirty - 4096]
+                    E(0xE8BD0006);      // ldmfd sp!, {r1, r2}
+                }
+            } else {
+                E(0xE1A00B0B);          // mov r0, r11, lsl #22
+                E(0xE1A00B20);          // mov r0, r0, lsr #22     (a & 0x3FF)
+                E(0xE08CB000);          // add r11, r12, r0
+                add_big(11, 11, r == 5 ? OFF_PAL : OFF_OAM);
+            }
+            stub_time((amask == 3 ? tg->tn32[r] : tg->tn16[r]) + I, pf, false);
+            E(b_word(0xE, cn, load ? ret : jr));
+        }
+    }
     u32 miss = cn;
     E(0xE49D0004);
     E(0xE128F000);
@@ -822,6 +890,7 @@ static void emit_stub(bool load, u32 amask, bool pf)
     E(0xE1A0F00E);                      // mov pc, lr
     cb[biw] = b_word(0x0, biw, iw);
     cb[bew] = b_word(0x0, bew, ew);
+    if (vid) for (int k = 0; k < 3; k++) cb[bvid[k]] = b_word(0x0, bvid[k], vat[k]);
     if (load) cb[bhit] = b_word(0xE, bhit, hit);
     cb[biwhit] = b_word(0xE, biwhit, hit);
     for (int i = 0; i < nf; i++) {
