@@ -470,6 +470,10 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnoldpc;
         gba_xlnoldpc = 1;
     }
+    else if (!strcmp(line, "XLNOLDMPC")) {               // A/B: ARM LDM with pc untranslated (before v102)
+        extern u32 gba_xlnoldmpc;
+        gba_xlnoldmpc = 1;
+    }
     else if (!strcmp(line, "XLNOBXPC")) {                // A/B: Thumb BX pc untranslated (before v94)
         extern u32 gba_xlnobxpc;
         gba_xlnobxpc = 1;

@@ -41,6 +41,7 @@ u32 gba_xlnoastate;                     // A/B XLNOASTATE: ARM BX / MOV pc / MSR
 u32 gba_xlnoromarm;                     // A/B XLNOROMARM: ARM code in ROM stays interpreted (before M1)
 u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through the C I/O helper (before M2b)
 u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
+u32 gba_xlnoldmpc;                      // A/B XLNOLDMPC: ARM LDM with pc ends the block untranslated (before v102)
 u32 gba_xlnobxpc;                       // A/B XLNOBXPC: Thumb BX pc ends the block untranslated (before v94)
 u32 gba_xlbadkeep;                      // A/B XLBADKEEP: a refusal of RAM code is permanent (before v92)
 u32 gba_xlnodyna;                       // A/B XLNODYNA: ARM dynamic exits always return to xlate_enter (before v100)
@@ -113,6 +114,7 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlbadkeep 0
 #define gba_xlnobxpc 0
 #define gba_xlnoldpc 0
+#define gba_xlnoldmpc 0
 #define gba_xlnomrs 0                  // v59: on (IRQ-heavy games: BlindJump 73 IRQs per frame, libgba IntrMain: 3 MRS per IRQ); v35 DSi Lazarus (2 IRQs per frame): no gain
 #define gba_xlnopend 1                  // release: off (DSi with the tier: 56.1 fps with it, 56.9 without; TEST_LOG "DSi results 2026-11-29")
 #endif
@@ -1126,8 +1128,10 @@ typedef struct {
 // v95: ARM LDR pc (word load; v99: conditional and writeback forms too): a
 // dynamic exit (a block end when unconditional). One test for scan(), the
 // epilogue choice and the emitter.
+// v102: ARM LDM with pc in the list (pop {.., pc} returns) the same way.
 static inline bool is_ldr_pc(const rec_t *r)
 {
+    if (r->kind == K_AMULTI) return (r->op & (1 << 20)) && (r->op & 0x8000);
     return r->kind == K_LDST && ((r->op >> 12) & 15) == 15 && (r->op & (1 << 20));
 }
 
@@ -1239,7 +1243,10 @@ static int classify(u32 op, bool map)
         bool S = op & (1 << 22), W = op & (1 << 21);
         // v63: conditional forms too (tonc-style memcpy32/memset32 loops:
         // ldmge/stmiage, stmiacs, poplt), wrapped in a branch like emit_mem.
-        if ((cond != 0xE && (cond == 0xF || gba_xlnocondm)) || S || !list || (list & 0x8000) || rn == 15 || (W && (list & (1u << rn)))) return K_NO;
+        // v102: LDM with pc (ldmfd sp!, {.., pc}; ldmlefd sp!, {pc}): pc goes to g->r[15], then the
+        // LDR pc tail (ARMv4: no Thumb switch, pc = value & ~3). STM with pc stays refused.
+        bool pcl = (list & 0x8000) && (op & (1 << 20)) && (cond == 0xE || !gba_xlnocabx) && !gba_xlnoldmpc && !gba_xlnoastate;
+        if ((cond != 0xE && (cond == 0xF || gba_xlnocondm)) || S || !list || ((list & 0x8000) && !pcl) || rn == 15 || (W && (list & (1u << rn)))) return K_NO;
         return K_AMULTI;
     }
     return K_NO;
@@ -2180,7 +2187,7 @@ static bool emit_multi(const rec_t *rc)
     return false;
 }
 
-// ARM LDM/STM (no S, no r15, base not in the list when written back):
+// ARM LDM/STM (no S, no r15 except LDM pc (v102: to g->r[15]), base not in the list when written back):
 // one range check, then plain host loads/stores. Same order and addresses
 // as exec_arm: registers ascending at ascending addresses.
 static void emit_arm_multi(const rec_t *rc)
@@ -2196,7 +2203,7 @@ static void emit_arm_multi(const rec_t *rc)
     E(bytes);                                                    // data word for the stub
     add_miss(rc->pc);
     u32 k = 0;
-    for (u32 i = 0; i < 15; i++) {
+    for (u32 i = 0; i < 16; i++) {
         if (!(list & (1u << i))) continue;
         if (L) {
             if (mapped(i)) E(0xE59B0000 | (hmap[i] << 12) | (4 * k));
@@ -2372,6 +2379,7 @@ static u32 rec_w(const rec_t *rc)
     case K_PUSH: case K_POP: case K_LDM: case K_STM: case K_AMULTI:
         w += 6 * (u32)__builtin_popcount(rc->kind == K_AMULTI ? (op & 0xFFFF) : (op & 0x1FF)) + 1;
         if (rc->kind == K_POP && ((op >> 24) & 1)) w += T_RMAX;  // POP {pc}: refill
+        if (rc->kind == K_AMULTI && (op & 0x8000)) w += T_RMAX;  // v102: LDM with pc: refill
         break;
     case K_MUL: case K_MULL: w += 4; break;
     case K_B: case K_BL: {                                      // known target: its own refill
@@ -2806,6 +2814,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             tseg(0);
             emit_mem(rc, rc->kind == K_HALF);
             if (!thumb && is_ldr_pc(rc)) {
+            pc_tail:
                 // v95: LDR pc: the word went to g->r[15] (rd 15 is never mapped); then as MOV pc, Rm
                 // (K_ABX): own fetch, refill by the dynamic exit, ARM state, pc + 4 = sequential.
                 tpost(rc->n, false);
@@ -2847,6 +2856,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
         case K_AMULTI:
             if (!(op & (1 << 20))) store = true;
             emit_arm_multi(rc);
+            if (is_ldr_pc(rc)) goto pc_tail;            // v102: LDM with pc: as LDR pc
             data = true;
             break;
         case K_BX: {
