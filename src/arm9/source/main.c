@@ -470,6 +470,10 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnoldpc;
         gba_xlnoldpc = 1;
     }
+    else if (!strcmp(line, "XLNOOPEN")) {                // A/B: wide SRAM / BIOS / unmapped loads leave native code (before v105)
+        extern u32 gba_xlnoopen;
+        gba_xlnoopen = 1;
+    }
     else if (!strcmp(line, "XLNOBUSPC")) {               // A/B: native slow reads do not set bus_pc (before v103)
         extern u32 gba_xlnobuspc;
         gba_xlnobuspc = 1;

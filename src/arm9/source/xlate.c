@@ -41,6 +41,7 @@ u32 gba_xlnoastate;                     // A/B XLNOASTATE: ARM BX / MOV pc / MSR
 u32 gba_xlnoromarm;                     // A/B XLNOROMARM: ARM code in ROM stays interpreted (before M1)
 u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through the C I/O helper (before M2b)
 u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
+u32 gba_xlnoopen;                        // A/B XLNOOPEN: wide SRAM loads and BIOS/unmapped loads leave native code (before v105)
 u32 gba_xlnobuspc;                      // A/B XLNOBUSPC: native slow reads leave g->bus_pc stale (before v103)
 u32 gba_xlnoldmpc;                      // A/B XLNOLDMPC: ARM LDM with pc ends the block untranslated (before v102)
 u32 gba_xlnobxpc;                       // A/B XLNOBXPC: Thumb BX pc ends the block untranslated (before v94)
@@ -117,6 +118,7 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlnoldpc 0
 #define gba_xlnoldmpc 0
 #define gba_xlnobuspc 0
+#define gba_xlnoopen 0
 #define gba_xlnomrs 0                  // v59: on (IRQ-heavy games: BlindJump 73 IRQs per frame, libgba IntrMain: 3 MRS per IRQ); v35 DSi Lazarus (2 IRQs per frame): no gain
 #define gba_xlnopend 1                  // release: off (DSi with the tier: 56.1 fps with it, 56.9 without; TEST_LOG "DSi results 2026-11-29")
 #endif
@@ -542,6 +544,7 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
     default: return 0;
     }
     if (unmapped && !store) return 0;
+    if ((a & (size - 1)) && (store || (a >> 24) < 0x0E)) return 0;   // v105: unaligned: only SRAM loads here
     if (store && !unmapped) {
         if (rt > 9) {
 #ifdef ODSI_DEV
@@ -611,11 +614,17 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
             return 0;
         }
     } else if (r == 0x0E || r == 0x0F) {
-        if (size != 1) return 0;         // 8-bit bus
+        // 8-bit bus: 16/32-bit stores stay with the interpreter; v105: wider loads
+        // read the byte repeated (gba_read16/32, as the interpreter).
+        if (size != 1 && (store || gba_xlnoopen)) return 0;
         // SRAM can cost more than the block's budget assumed per access: only
         // far from the next event (used: r10 = instructions + extra << 16).
         u32 used = (saved[9] + (saved[9] << 16)) >> 16;
         if ((s32)g->jit_dyn_lim >> 16 < (s32)(used + XL_IO_MARGIN)) return 0;   // (M3: lim may be negative)
+    } else if ((r == 0 || r == 1) && !store && !gba_xlnoopen) {
+        // v105: BIOS (protected: last BIOS fetch) and unmapped 0x01 (open bus
+        // from bus_pc, set below): plain reads with no time in them (Justice
+        // League Chronicles walks a list through such addresses, ~4,000 per frame).
     } else if (r < 5 || r > 7) {
         return 0;
     }
@@ -727,7 +736,10 @@ static void emit_stub(bool load, u32 amask, bool pf)
     E(0xE52D0004);                      // str r0, [sp, #-4]!
     E(0xE10F0000);                      // mrs r0, cpsr
     E(0xE52D0004);                      // str r0, [sp, #-4]!
-    if (amask) { E(0xE31B0000 | amask); fx[nf++] = 0x10000000 | cn; E(0); }   // tst r11, #m ; bne miss
+    // v105: word loads: no alignment check. RAM and ROM pages: the DSi's ARM9
+    // (ARMv5, legacy mode) rotates an unaligned LDR like the GBA's ARM7TDMI;
+    // the I/O helper serves only SRAM ones (the byte repeated: rotation-free).
+    if (amask && !(load && amask == 3 && !gba_xlnoopen)) { E(0xE31B0000 | amask); fx[nf++] = 0x10000000 | cn; E(0); }   // tst r11, #m ; bne miss
     if (!load) {                        // store into the running block's own code: leave before it
         E(0xE59C0000 | OFF_XLLO);       // ldr r0, [r12, #xl_lo]
         E(0xE15B0000);                  // cmp r11, r0
@@ -3539,6 +3551,8 @@ __attribute__((long_call, noinline)) static bool pend_hot(u32 key)
 }
 #ifdef ODSI_DEV
 static u32 smc_full, smc_words, smc_nowg;                        // DEV: full source compares in get_block
+static u32 n0k[64], n0c[64];                                     // DEV: keys of miss exits (GBA_XL_N0)
+static void n0_note(u32 key) { u32 h = (key >> 1) & 63; if (n0k[h] != key && n0c[h] < 4) { n0k[h] = key; n0c[h] = 0; } if (n0k[h] == key) n0c[h]++; }
 static u32 xe_n[10];                                             // DEV: xlate_enter calls, why the chain ended, runs (GBA_JITA_ENTER)
 static u32 lk_n[6];                                              // DEV: slot exits: no target entry, list full, ARM dyn, dyn new, dyn retarget, static
 #endif
@@ -3862,8 +3876,10 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 #ifdef ODSI_DEV
     xe_n[0]++;                                                    // calls
 #define XE(k) xe_n[k]++
+#define N0(k) n0_note(k)
 #else
 #define XE(k) ((void)0)
+#define N0(k) ((void)0)
 #endif
     int chain;
     for (chain = 0; chain < 64; chain++) {
@@ -4049,7 +4065,7 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
         xe_n[7]++;                                               // native runs
         if (g->xl_slot) xe_n[8]++;                               // left through a link slot (target not linked yet)
 #endif
-        if (!n) { XE(5); break; }                                // first instruction missed
+        if (!n) { XE(5); N0(pc | t); break; }                    // first instruction missed
         tn += n; tx += v >> 16;
         if (g->on_trace) g->on_trace(g->ctx, 3, pc | t, n, v >> 16);
 #ifdef ODSI_DEV
@@ -4071,12 +4087,16 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
         // v90: the block left at an instruction that missed (memory / I/O the
         // native path refused). A block entered there would miss again at
         // its first instruction (n = 0): go to the interpreter now.
-        if (g->xl_seq == 2 && !gba_xlmissretry) { XE(5); chain++; break; }
+#ifdef ODSI_DEV
+        if (g->xl_seq == 2 && !gba_xlmissretry) { static int shown; if (xe_n[5] > 100000 && shown++ < 12) TRAPLOG("GBA_XL_MISSAT", "pc=%08lx r0=%08lx r1=%08lx r2=%08lx r3=%08lx r4=%08lx", (unsigned long)pc, (unsigned long)g->r[0], (unsigned long)g->r[1], (unsigned long)g->r[2], (unsigned long)g->r[3], (unsigned long)g->r[4]); }
+#endif
+        if (g->xl_seq == 2 && !gba_xlmissretry) { XE(5); N0(pc | 0x80000000u); chain++; break; }
     }
 #ifdef ODSI_DEV
     if (chain == 64) xe_n[6]++;
 #endif
 #undef XE
+#undef N0
 #ifdef XL_PROF
     if (tn) {
         int k, lo = 0;                                           // exit pc histogram
@@ -4144,6 +4164,7 @@ void jita_log(void)
         iomh[b].n = 0;
     }
     TRAPLOG("GBA_JITA_M4A", "instructions_k=%lu", (unsigned long)(jita_stats.m4a / 1000));
+    for (int i = 0; i < 64; i++) if (n0c[i] > 20000) TRAPLOG("GBA_XL_N0", "key=%08lx n=%lu (bit31: left at a miss)", (unsigned long)n0k[i], (unsigned long)n0c[i]);
     TRAPLOG("GBA_JITA_ENTER", "calls=%lu end_region=%lu end_noblock=%lu end_budget=%lu end_declined=%lu end_n0=%lu end_chain64=%lu runs=%lu slot_exits=%lu",
             (unsigned long)xe_n[0], (unsigned long)xe_n[1], (unsigned long)xe_n[2], (unsigned long)xe_n[3], (unsigned long)xe_n[4],
             (unsigned long)xe_n[5], (unsigned long)xe_n[6], (unsigned long)xe_n[7], (unsigned long)xe_n[8]);

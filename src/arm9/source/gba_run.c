@@ -383,6 +383,9 @@ static void on_frame_body(void *ctx, u32 frame)
                 (unsigned long)odsi_crc32(0, g->ewram, GBA_EWRAM_SIZE), (unsigned long)odsi_crc32(0, g->iwram, GBA_IWRAM_SIZE),
                 (unsigned long)odsi_crc32(0, g->io, sizeof(g->io)), (unsigned long)odsi_crc32(0, g->pal, sizeof(g->pal)),
                 (unsigned long)odsi_crc32(0, g->vram, GBA_VRAM_SIZE), (unsigned long)odsi_crc32(0, g->oam, sizeof(g->oam)));
+        TRAPLOG("GBA_MH2C", "frame=%lu cyc=%llu ins=%llu pend=%lu ipend=%lu pc=%08lx vc=%lu lc=%lu",
+                (unsigned long)frame, (unsigned long long)g->cycles, (unsigned long long)g->instructions,
+                (unsigned long)g->tick_pending, (unsigned long)g->ins_pending, (unsigned long)g->r[15], (unsigned long)g->vcount, (unsigned long)g->line_cycle);
     }
     if (gba_memhash && frame % 60 == 0) {               // MEMHASH: divergence search vs the Mac core
         u32 h = 0;

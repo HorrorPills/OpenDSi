@@ -303,6 +303,8 @@ static void on_frame(void *ctx, u32 frame)
                CR(g->r, 60), CR(&g->cycles, 8), CR(g->ewram, GBA_EWRAM_SIZE), CR(g->iwram, GBA_IWRAM_SIZE),
                CR(g->io, sizeof(g->io)), CR(g->pal, sizeof(g->pal)), CR(g->vram, GBA_VRAM_SIZE), CR(g->oam, sizeof(g->oam)));
 #undef CR
+        printf("MH2C frame=%u cyc=%llu ins=%llu pend=%u ipend=%u pc=%08x vc=%u lc=%u\n", frame, (unsigned long long)g->cycles,
+               (unsigned long long)g->instructions, (unsigned)g->tick_pending, (unsigned)g->ins_pending, g->r[15], (unsigned)g->vcount, (unsigned)g->line_cycle);
     }
     if (linew_on) {                     // HBlank DMA into a display register, active at VBlank
         bool any = false;
