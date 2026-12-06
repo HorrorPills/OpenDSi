@@ -893,6 +893,7 @@ static bool spin_timer(gba_t *g, u32 npc, u64 max_instructions)
 // event (it overwrites rd and the flags). Attack on Voxelburg: 60 % of its
 // instructions are this wait.
 u32 gba_spin_novbl;                     // A/B: VBlank polling loops use the general skip only (old)
+u32 gba_spin_novbl2;                    // A/B (v111): the adds/ands/cmp form uses the general skip only
 u32 gba_vbl_dist(gba_t *g, bool set);   // gba_mem.c
 static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
 {
@@ -900,16 +901,28 @@ static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
     u32 op = rd16(g, npc, npc);
     if ((op & 0xF800) != 0x8800) return false;              // LDRH rd, [rb, #imm]
     u32 rd = op & 7, rb = (op >> 3) & 7;
-    u32 ts = rd16(g, npc, npc + 2), br = rd16(g, npc, npc + 4);
-    if ((ts & 0xFFC0) != 0x4200 || (br != 0xD0FC && br != 0xD1FC)) return false;   // TST; BEQ/BNE to the LDRH
-    u32 t1 = ts & 7, t2 = (ts >> 3) & 7, rm;
-    if (t1 == rd && t2 != rd) rm = t2;
-    else if (t2 == rd && t1 != rd) rm = t1;
-    else return false;
-    if (rd == rb || rm == rb) return false;
+    u32 ts = rd16(g, npc, npc + 2), br = rd16(g, npc, npc + 4), rm, n = 3;
+    if ((ts & 0xFFC0) == 0x4200 && (br == 0xD0FC || br == 0xD1FC)) {   // TST; BEQ/BNE to the LDRH
+        u32 t1 = ts & 7, t2 = (ts >> 3) & 7;
+        if (t1 == rd && t2 != rd) rm = t2;
+        else if (t2 == rd && t1 != rd) rm = t1;
+        else return false;
+    } else if (!gba_spin_novbl2) {
+        // v111: ldrh rd, [rb]; adds rx, rm, #0; ands rx, rd; cmp rx, #0;
+        // beq/bne to the LDRH (agbcc "while (!(REG_DISPSTAT & mask))";
+        // Iridion 3D 08004e8e / 08004e9c): rx is set again each pass.
+        u32 c = rd16(g, npc, npc + 6), b2 = rd16(g, npc, npc + 8), rx = ts & 7;
+        rm = (ts >> 3) & 7;
+        if ((ts & 0xFFC0) != 0x1C00 || br != (0x4000 | rd << 3 | rx) || c != (0x2800 | rx << 8) ||
+            (b2 != 0xD0FA && b2 != 0xD1FA) || rx == rd || rx == rb || rx == rm) return false;
+        br = b2 == 0xD0FA ? 0xD0FC : 0xD1FC;                 // the same loop condition as the TST form
+        n = 5;
+    } else return false;
+    if (rd == rb || rm == rb || rm == rd) return false;
     if (g->r[rb] + ((op >> 6) & 31) * 2 != 0x04000004 || g->r[rm] != 1) return false;
-    bool one = g->spin_pc == npc && g->instructions - g->spin_ins == 3 &&
-               g->epoch - g->spin_epoch == 1 && g->mem_writes == g->spin_writes;
+    bool one = g->spin_pc == npc && g->instructions - g->spin_ins == n &&
+               (n == 3 ? g->epoch - g->spin_epoch == 1 : g->epoch - g->spin_epoch <= 1) &&   // v111 form: its pass may change nothing
+               g->mem_writes == g->spin_writes;
     u32 C = (u32)(g->cycles - g->spin_cycles);
     g->spin_pc = npc;                                        // next pass: measured from here
     g->spin_epoch = g->epoch;
@@ -924,13 +937,13 @@ static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
     u32 ke = (g->next_event - 1 - p) / C - 1;                // one real pass left before the event
     if (ke < k) k = ke;
     u64 room = max_instructions - g->instructions;
-    if ((u64)(k + 1) * 3 >= room) k = room > 6 ? (u32)((room - 1) / 3) - 1 : 0;
+    if ((u64)(k + 1) * n >= room) k = room > 2 * n ? (u32)((room - 1) / n) - 1 : 0;
     if (!k) return true;
     if (g->on_trace) g->on_trace(g->ctx, 2, npc, k, C);
     g->cycles += (u64)k * C;
-    g->instructions += (u64)k * 3;
+    g->instructions += (u64)k * n;
     g->tick_pending += k * C;
-    g->spin_skipped += (u64)k * 3;
+    g->spin_skipped += (u64)k * n;
     g->spin_cycles = g->cycles;
     g->spin_ins = g->instructions;
     g->brk = 1;                                              // 'left' is stale now

@@ -474,6 +474,10 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnostmpc;
         gba_xlnostmpc = 1;
     }
+    else if (!strcmp(line, "SPINNOVBL2")) {              // A/B: the adds/ands/cmp VBlank wait uses the general skip (before v111)
+        extern u32 gba_spin_novbl2;
+        gba_spin_novbl2 = 1;
+    }
     else if (!strcmp(line, "XLNOAPOLL")) {               // A/B: short ARM polling loops translated (before v110)
         extern u32 gba_xlnoapoll;
         gba_xlnoapoll = 1;
