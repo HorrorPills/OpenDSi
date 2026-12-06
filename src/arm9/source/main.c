@@ -470,6 +470,10 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnoldpc;
         gba_xlnoldpc = 1;
     }
+    else if (!strcmp(line, "XLNOSTMPC")) {               // A/B: ARM STM with pc untranslated (before v107)
+        extern u32 gba_xlnostmpc;
+        gba_xlnostmpc = 1;
+    }
     else if (!strcmp(line, "XLNOVID")) {                 // A/B: palette/VRAM/OAM through the C I/O helper (before v106)
         extern u32 gba_xlnovid;
         gba_xlnovid = 1;

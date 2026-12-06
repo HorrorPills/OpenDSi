@@ -41,6 +41,7 @@ u32 gba_xlnoastate;                     // A/B XLNOASTATE: ARM BX / MOV pc / MSR
 u32 gba_xlnoromarm;                     // A/B XLNOROMARM: ARM code in ROM stays interpreted (before M1)
 u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through the C I/O helper (before M2b)
 u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
+u32 gba_xlnostmpc;                       // A/B XLNOSTMPC: ARM STM with pc ends the block untranslated (before v107)
 u32 gba_xlnovid;                         // A/B XLNOVID: palette/VRAM/OAM accesses through the C I/O helper (before v106)
 u32 gba_xlnoopen;                        // A/B XLNOOPEN: wide SRAM loads and BIOS/unmapped loads leave native code (before v105)
 u32 gba_xlnobuspc;                      // A/B XLNOBUSPC: native slow reads leave g->bus_pc stale (before v103)
@@ -121,6 +122,7 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlnobuspc 0
 #define gba_xlnoopen 0
 #define gba_xlnovid 0
+#define gba_xlnostmpc 0
 #define gba_xlnomrs 0                  // v59: on (IRQ-heavy games: BlindJump 73 IRQs per frame, libgba IntrMain: 3 MRS per IRQ); v35 DSi Lazarus (2 IRQs per frame): no gain
 #define gba_xlnopend 1                  // release: off (DSi with the tier: 56.1 fps with it, 56.9 without; TEST_LOG "DSi results 2026-11-29")
 #endif
@@ -1353,7 +1355,9 @@ static int classify(u32 op, bool map)
         // v102: LDM with pc (ldmfd sp!, {.., pc}; ldmlefd sp!, {pc}): pc goes to g->r[15], then the
         // LDR pc tail (ARMv4: no Thumb switch, pc = value & ~3). STM with pc stays refused.
         bool pcl = (list & 0x8000) && (op & (1 << 20)) && (cond == 0xE || !gba_xlnocabx) && !gba_xlnoldmpc && !gba_xlnoastate;
-        if ((cond != 0xE && (cond == 0xF || gba_xlnocondm)) || S || !list || ((list & 0x8000) && !pcl) || rn == 15 || (W && (list & (1u << rn)))) return K_NO;
+        // v107: STM with pc (APCS prologue stmfd sp!, {fp, ip, lr, pc}): stores pc + 12 (ARM7TDMI).
+        bool pcs = (list & 0x8000) && !(op & (1 << 20)) && !gba_xlnostmpc;
+        if ((cond != 0xE && (cond == 0xF || gba_xlnocondm)) || S || !list || ((list & 0x8000) && !pcl && !pcs) || rn == 15 || (W && (list & (1u << rn)))) return K_NO;
         return K_AMULTI;
     }
     return K_NO;
@@ -2315,6 +2319,9 @@ static void emit_arm_multi(const rec_t *rc)
         if (L) {
             if (mapped(i)) E(0xE59B0000 | (hmap[i] << 12) | (4 * k));
             else { E(0xE59B0000 | (SB << 12) | (4 * k)); str_g(0xE, SB, i * 4); }
+        } else if (i == 15) {                                    // v107: STM pc: the instruction + 12
+            ldr_const(0xE, SB, rc->pc + 12);
+            E(0xE58B0000 | (SB << 12) | (4 * k));
         } else {
             u32 h = get_reg(i, SB);
             E(0xE58B0000 | (h << 12) | (4 * k));
