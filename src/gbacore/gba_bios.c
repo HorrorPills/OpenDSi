@@ -290,6 +290,29 @@ bool gba_hle_swi(gba_t *g, u32 n)
         if (f & 0x04) memset(g->pal, 0, sizeof(g->pal));
         if (f & 0x08) { memset(g->vram, 0, GBA_VRAM_SIZE); g->vram_dirty[0] = g->vram_dirty[1] = g->vram_dirty[2] = ~0u; }
         if (f & 0x10) memset(g->oam, 0, sizeof(g->oam));
+        // GBATEK: the call always sets DISPCNT=0080h (forced blank). Bits 5-7
+        // reset the SIO, sound and all other I/O registers (Double Dragon
+        // Advance: IE and the DMA1 sound IRQ from the intro must not stay on).
+        gba_write16(g, 0x04000000, 0x0080);
+        if (f & 0x20) {
+            for (u32 o = 0x120; o < 0x12C; o += 2) gba_write16(g, 0x04000000 + o, 0);
+            gba_write16(g, 0x04000134, 0x8000);             // RCNT: general purpose mode
+        }
+        if (f & 0x40) {
+            for (u32 o = 0x60; o < 0x84; o += 2) gba_write16(g, 0x04000000 + o, 0);
+            gba_write16(g, 0x04000084, 0);                  // master off
+        }
+        if (f & 0x80) {
+            for (u32 o = 0x02; o < 0x58; o += 2)
+                gba_write16(g, 0x04000000 + o, (o == 0x20 || o == 0x26 || o == 0x30 || o == 0x36) ? 0x100 : 0);
+            for (u32 o = 0xB0; o < 0xE0; o += 2) gba_write16(g, 0x04000000 + o, 0);
+            for (u32 o = 0x100; o < 0x110; o += 2) gba_write16(g, 0x04000000 + o, 0);
+            gba_write16(g, 0x04000132, 0);                  // KEYCNT
+            gba_write16(g, 0x04000200, 0);                  // IE
+            gba_write16(g, 0x04000202, 0xFFFF);             // IF: acknowledge all
+            gba_write16(g, 0x04000204, 0);                  // WAITCNT
+            gba_write16(g, 0x04000208, 0);                  // IME
+        }
         return true;
     }
     case 0x02: case 0x03:                                   // Halt, Stop

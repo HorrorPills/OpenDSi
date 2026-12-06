@@ -105,6 +105,9 @@ static void on_io(void *ctx, u32 addr, u32 value, int size, u32 pc)
     if (ioh_hi && p->g->frames >= ioh_lo && p->g->frames < ioh_hi) { ioh_n[off & ~1u]++; ioh_pc[off & ~1u] = pc; }
     if (ioh_hi && p->g->frames == ioh_lo && getenv("IOHLOG"))     // IOHLOG: every write of the first window frame
         printf("IOWW line=%u cyc=%u pc=%08x off=%03x size=%d value=%08x\n", p->g->vcount, p->g->line_cycle, pc, off, size, value);
+    static int iew = -1; if (iew < 0) iew = getenv("IEWLOG") != NULL;   // IEWLOG: every IE/IME and DMA-control write
+    if (iew && (off == 0x200 || off == 0x208 || ((off == 0x0BA || off == 0x0C6 || off == 0x0D2 || off == 0x0DE) && size == 2) || ((off == 0x0B8 || off == 0x0C4 || off == 0x0D0 || off == 0x0DC) && size == 4)))
+        printf("IEW frame=%u pc=%08x off=%03x size=%d value=%08x\n", p->g->frames, pc, off, size, value);
     if (linew_on && off < 0x56 && p->g->vcount < 160) {
         linew_n++;
         linew_reg[off >> 1]++;
@@ -370,9 +373,12 @@ static void on_insn(void *ctx, u32 pc, u32 op, u32 cpsr)
     probe_t *p = ctx;
     if (prof_hist && p->g->frames >= prof_from)
         prof_hist[((cpsr >> 5) & 1) << 24 | (pc >> 24 & 15) << 20 | (pc >> 6 & 0xFFFFF)]++;
+    static int wa = -2; static u32 wv;                  // WATCH=iwram offset: report each change of that word (pc = next instruction)
+    if (wa == -2) wa = getenv("WATCH") ? (int)(strtoul(getenv("WATCH"), NULL, 16) & 0x7FFC) : -1;
+    if (wa >= 0) { u32 v; memcpy(&v, p->g->iwram + wa, 4); if (v != wv) { printf("WATCH frame=%u pc=%08x cpsr=%08x %08x -> %08x\n", p->g->frames, pc, cpsr, wv, v); wv = v; } }
     if (p->g->frames == trace_frame && trace_left) {
         trace_left--;
-        printf("TR pc=%08x op=%08x cpsr=%08x r13=%08x r14=%08x r0=%08x cyc=%llu pfc=%u\n", pc, op, cpsr, p->g->r[13], p->g->r[14], p->g->r[0], (unsigned long long)(p->g->cycles + p->g->ins_pending), p->g->pf_c);
+        printf("TR pc=%08x op=%08x cpsr=%08x r13=%08x r14=%08x r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x cyc=%llu pfc=%u\n", pc, op, cpsr, p->g->r[13], p->g->r[14], p->g->r[0], p->g->r[1], p->g->r[2], p->g->r[3], p->g->r[4], (unsigned long long)(p->g->cycles + p->g->ins_pending), p->g->pf_c);
     }
 }
 
@@ -460,6 +466,7 @@ int main(int argc, char **argv)
         trace_left = getenv("TRACE_N") ? (u32)atoi(getenv("TRACE_N")) : 2000;
         g.on_insn = on_insn;
     }
+    if (getenv("WATCH")) g.on_insn = on_insn;
     if (getenv("IOHIST")) { ioh_lo = (u32)atoi(getenv("IOHIST")); ioh_hi = (u32)atoi(strchr(getenv("IOHIST"), ',') + 1); }
     if (getenv("SNDHASH")) g.on_sample = on_sample_h;
     if (getenv("PROFILE")) {

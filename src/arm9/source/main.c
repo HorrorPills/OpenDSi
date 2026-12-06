@@ -221,9 +221,23 @@ static void batch_result(const char *path, const gba_run_result_t *r)
 {
     FILE *f = fopen(BATCH_OUT, "a");
     if (!f) return;
-    fprintf(f, "%d\t%08lx\t%lu\t%lu\t%lu\t%s\t%08lx\t%lu\t%s\n", batch_idx, (unsigned long)r->state_crc,
+    // profile columns (per mille of the DSi samples): phases interp/native/xl/transl/halt/sync/frame/sd/other,
+    // PC regions itcm (C hot path + stubs) / arena (translated) / main RAM (C) / other
+    extern u32 gbav_phase_hist[16], gbav_pc_itcm[64], gbav_pc_arena, gbav_pc_main, gbav_pc_other;
+    u32 *h = gbav_phase_hist, pt = 0, it = 0;
+    for (int i = 0; i < 9; i++) pt += h[i];
+    for (int i = 0; i < 64; i++) it += gbav_pc_itcm[i];
+    u32 ct = it + gbav_pc_arena + gbav_pc_main + gbav_pc_other;
+    if (!pt) pt = 1;
+    if (!ct) ct = 1;
+    fprintf(f, "%d\t%08lx\t%lu\t%lu\t%lu\t%s\t%08lx\t%lu\t%s\t%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\t%lu,%lu,%lu,%lu\n", batch_idx, (unsigned long)r->state_crc,
             (unsigned long)r->frames, (unsigned long)r->fps_x10, (unsigned long)r->min_fps_x10, r->reason,
-            (unsigned long)r->stop_pc, (unsigned long)r->page_misses, path);
+            (unsigned long)r->stop_pc, (unsigned long)r->page_misses, path,
+            (unsigned long)(h[1] * 1000 / pt), (unsigned long)(h[2] * 1000 / pt), (unsigned long)(h[3] * 1000 / pt),
+            (unsigned long)(h[4] * 1000 / pt), (unsigned long)(h[5] * 1000 / pt), (unsigned long)(h[6] * 1000 / pt),
+            (unsigned long)(h[7] * 1000 / pt), (unsigned long)(h[8] * 1000 / pt), (unsigned long)(h[0] * 1000 / pt),
+            (unsigned long)(it * 1000 / ct), (unsigned long)(gbav_pc_arena * 1000 / ct),
+            (unsigned long)(gbav_pc_main * 1000 / ct), (unsigned long)(gbav_pc_other * 1000 / ct));
     fclose(f);
 }
 static void afterrun_restart(bool ok);
