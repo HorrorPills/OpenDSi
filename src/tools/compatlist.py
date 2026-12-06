@@ -2,7 +2,9 @@
 # Makes COMPATIBILITY.md from DSi library batch results (batch.tsv + the list
 # it ran) and the Mac reference triage (libtriage.py). Later runs win over
 # earlier ones for the same ROM.
-# Usage: src/tools/compatlist.py <triage.tsv> <batch.tsv>:<list.txt> [...] [--fixed name=note ...]
+# Usage: src/tools/compatlist.py <triage.tsv> [--md old.md] <batch.tsv>:<list.txt> [...] [--fixed name=note ...]
+#   --note: one more line for the header (for example the builds tested).
+#   --md: an earlier COMPATIBILITY.md; its rows stand for ROMs with no batch row here.
 #   --fixed: a ROM fixed after its last DSi run (melonDS checked), with a note.
 import os, sys, datetime
 
@@ -14,6 +16,16 @@ if '--fixed' in args:
     for a in args[i + 1:]:
         k, v = a.split('=', 1); fixed[k] = v
     args = args[:i]
+note_txt = ''
+if '--note' in args:
+    i = args.index('--note'); note_txt = args[i + 1]; del args[i:i + 2]
+old = {}
+if '--md' in args:
+    i = args.index('--md')
+    for l in open(args[i + 1]):
+        c = [x.strip() for x in l.split('|')]
+        if len(c) == 8 and c[1] not in ('Game', '---'): old[c[1]] = c[1:7]
+    del args[i:i + 2]
 tri = {l.split('\t')[0]: l.split('\t') for l in open(args[0]).read().splitlines()[1:]}
 best = {}
 for spec in args[1:]:
@@ -37,6 +49,8 @@ for name in sorted(tri, key=str.lower):
     if name in fixed:
         st, sp, avg = 'Works (fixed, DSi run pending)', '-', ''
         note = fixed[name]
+    elif not c and name[:-4] in old and not old[name[:-4]][2].startswith('Works (fixed'):
+        _, _, st, sp, avg, note = old[name[:-4]]
     elif not c:
         st, sp, avg = 'Not tested yet', '-', ''
     elif c[5] != 'frame_limit':
@@ -60,7 +74,7 @@ out = ['# OpenDSi GBA compatibility', '',
        '(START, then A). "Works" means the DSi ends in the same state as the reference',
        'core on the Mac (same state checksum). Speed: average fps / fps of the slowest',
        '60-frame window (60 fps = full speed). The first 30 s are often menus and intros:',
-       'speed in later gameplay can differ.', '',
+       'speed in later gameplay can differ.', ''] + ([note_txt, ''] if note_txt else []) + [
        '## Summary', '', '| Result | ROMs |', '|---|---|']
 out += [f'| {k} | {v} |' for k, v in sorted(cnt.items(), key=lambda x: -x[1])]
 out += ['', '| Speed (ROMs that work) | ROMs |', '|---|---|']
