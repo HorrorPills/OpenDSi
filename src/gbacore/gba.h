@@ -107,6 +107,7 @@ typedef struct gba_s {
     u32 spsr;
     u32 bios_last;         // last BIOS fetch: what a BIOS read returns from outside the BIOS
     u32 bus_pc;            // pc of the instruction doing a slow-path read (open bus)
+    u32 bus_site;          // v109 translator: miss word of the last native slow read (0 = none): bus_pc from it when needed (gba_bus_resolve)
     u32 nzcv;              // GBA NZCV in bits 31-28 (authoritative; cpsr flags are
                            // published at gba_run exit). Lower bits: ignore.
     u32 epoch, mem_writes, io_reads;   // spin-skip guards (near the start: short offsets)
@@ -143,6 +144,7 @@ typedef struct gba_s {
     u8 save_dirty;
     u8 in_dma;
     volatile u8 phase;
+    u8 xl_wsink[2];        // v108: translator stores with no effect (EEPROM / no-save cartridges: 0x0E bytes) land here
     u32 iprof_cause;       // DEV IPROF: last native exit pc (0 = re-entry after a break)
     u32 *iprof;            // DEV: interpreted-instruction histogram (256-byte pc buckets), NULL = off     // what the CPU does now (GBA_PH_*): sampled by DS IRQs (profiling only)             // a DMA transfer is running (dma_run): I/O fast path for display registers
     u32 vram_dirty[3];
@@ -294,6 +296,11 @@ typedef u16 __attribute__((may_alias, aligned(2))) u16a;
 #define GBA_SRAM_SIZE  (128 * 1024)
 // Save chip on the 8-bit bus at 0x0E000000 (0 = default Flash 128 KB).
 enum { GBA_PH_OTHER, GBA_PH_INTERP, GBA_PH_NATIVE, GBA_PH_XL, GBA_PH_TRANSL, GBA_PH_HALT, GBA_PH_SYNC, GBA_PH_FRAME, GBA_PH_SD };
+extern u32 (*gba_bus_resolve)(const u32 *site);   // translator: the GBA pc of a native read's miss word (0: unknown)
+static inline void gba_bus_fix(gba_t *g)          // v109: a native read's bus_pc, before it is used or its code goes
+{
+    if (g->bus_site) { u32 p = gba_bus_resolve((const u32 *)(uintptr_t)g->bus_site); if (p) g->bus_pc = p; g->bus_site = 0; }
+}
 enum { GBA_SAVE_FLASH128 = 0, GBA_SAVE_FLASH64, GBA_SAVE_SRAM, GBA_SAVE_NONE, GBA_SAVE_EEPROM };
 int gba_save_type_from_tag(const char *tag);   // "FLASH1M_V..." etc. -> GBA_SAVE_*
 

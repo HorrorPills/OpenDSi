@@ -474,6 +474,10 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnostmpc;
         gba_xlnostmpc = 1;
     }
+    else if (!strcmp(line, "XLNOSAVEST")) {              // A/B: 8-bit 0x0E stores through the C I/O helper (before v108)
+        extern u32 gba_xlnosavest;
+        gba_xlnosavest = 1;
+    }
     else if (!strcmp(line, "XLNOVID")) {                 // A/B: palette/VRAM/OAM through the C I/O helper (before v106)
         extern u32 gba_xlnovid;
         gba_xlnovid = 1;

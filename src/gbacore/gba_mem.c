@@ -613,8 +613,11 @@ static u16 code16(gba_t *g, u32 a)
     return gba_read16(g, a);
 }
 
+u32 (*gba_bus_resolve)(const u32 *site);
+
 GBA_NW __attribute__((noinline)) static u32 open_bus(gba_t *g)
 {
+    gba_bus_fix(g);
     u32 pc = g->bus_pc;
     if (!(g->cpsr & 0x20)) return code16(g, pc + 8) | (u32)code16(g, pc + 10) << 16;
     u32 r = pc >> 24, lo, hi;

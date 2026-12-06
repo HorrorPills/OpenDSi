@@ -42,6 +42,7 @@ u32 gba_xlnoromarm;                     // A/B XLNOROMARM: ARM code in ROM stays
 u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through the C I/O helper (before M2b)
 u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
 u32 gba_xlnostmpc;                       // A/B XLNOSTMPC: ARM STM with pc ends the block untranslated (before v107)
+u32 gba_xlnosavest;                      // A/B XLNOSAVEST: 8-bit stores to 0x0E through the C I/O helper (before v108)
 u32 gba_xlnovid;                         // A/B XLNOVID: palette/VRAM/OAM accesses through the C I/O helper (before v106)
 u32 gba_xlnoopen;                        // A/B XLNOOPEN: wide SRAM loads and BIOS/unmapped loads leave native code (before v105)
 u32 gba_xlnobuspc;                      // A/B XLNOBUSPC: native slow reads leave g->bus_pc stale (before v103)
@@ -122,6 +123,7 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlnobuspc 0
 #define gba_xlnoopen 0
 #define gba_xlnovid 0
+#define gba_xlnosavest 0
 #define gba_xlnostmpc 0
 #define gba_xlnomrs 0                  // v59: on (IRQ-heavy games: BlindJump 73 IRQs per frame, libgba IntrMain: 3 MRS per IRQ); v35 DSi Lazarus (2 IRQs per frame): no gain
 #define gba_xlnopend 1                  // release: off (DSi with the tier: 56.1 fps with it, 56.9 without; TEST_LOG "DSi results 2026-11-29")
@@ -141,6 +143,17 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define OFF_OAM ((u32)offsetof(gba_t, oam))
 #define OFF_VRAMP ((u32)offsetof(gba_t, vram))
 #define OFF_VDIRTY ((u32)offsetof(gba_t, vram_dirty))
+#define OFF_SAVET ((u32)offsetof(gba_t, save_type))
+#define OFF_BUSSITE ((u32)offsetof(gba_t, bus_site))
+_Static_assert(offsetof(gba_t, bus_site) < 4096, "v109: bus_site");
+#define OFF_SAVED ((u32)offsetof(gba_t, save_dirty))
+#define OFF_SRAMP ((u32)offsetof(gba_t, sram))
+#define OFF_EPOCH ((u32)offsetof(gba_t, epoch))
+#define OFF_WSINK ((u32)offsetof(gba_t, xl_wsink))
+_Static_assert(offsetof(gba_t, save_type) >= 4096 && offsetof(gba_t, save_dirty) >= 4096 && offsetof(gba_t, sram) >= 4096
+               && offsetof(gba_t, xl_wsink) >= 4096 && offsetof(gba_t, xl_wsink) < 8192 && offsetof(gba_t, sram) < 8192
+               && offsetof(gba_t, save_type) < 8192 && offsetof(gba_t, epoch) < 4096 && offsetof(gba_t, mem_writes) < 4096, "v108: save store offsets (base + 4096)");
+_Static_assert(GBA_SAVE_FLASH128 == 0 && GBA_SAVE_FLASH64 == 1 && GBA_SAVE_SRAM == 2 && GBA_SAVE_NONE == 3 && GBA_SAVE_EEPROM == 4, "v108: save types");
 #define OFF_KEYS ((u32)offsetof(gba_t, keys))
 #define OFF_XLSEQ ((u32)offsetof(gba_t, xl_seq))
 #define OFF_IOREADS ((u32)offsetof(gba_t, io_reads))
@@ -456,6 +469,9 @@ GBA_NW __attribute__((target("arm"), optimize("O2"))) static u32 xl_pending(cons
 // mov lr, #2; strb lr, [r12, #xl_seq]; ldr r11, =pc): reads set g->bus_pc as
 // the interpreter's rd8/16/32 do (open bus of a later write-only register
 // read, also by DMA: Kuru Kuru Kururin copies 0x04000000-0x04000056 by DMA3).
+// v109: the helper stores only the site (g->bus_site); gba_bus_fix decodes it
+// when open bus is read or before translated code goes (v103 decoded it at
+// every read: -2.5 to -4.3 fps in helper-heavy games).
 GBA_NW __attribute__((target("arm"), optimize("O2"))) static u32 xl_site_pc(const u32 *site)
 {
     u32 b = site[0];
@@ -470,6 +486,38 @@ GBA_NW __attribute__((target("arm"), optimize("O2"))) static u32 xl_site_pc(cons
     const u8 *l = (const u8 *)(t + 2) + ((w & (1u << 23)) ? (s32)(w & 0xFFF) : -(s32)(w & 0xFFF));
     return *(const u32 *)l;
 }
+
+#ifdef ODSI_DEV
+u32 xl_sgw[5];                          // DEV: v108 save gate: unknown exit, event due, other form, near event, ok
+#define SGW(i) (xl_sgw[i]++)
+#else
+#define SGW(i) ((void)0)
+#endif
+// v108: the checks of xl_io_do for a stub's native 0x0E byte access (no
+// event due at it, far from the next event); loads also set g->bus_pc (as
+// rd8). Returns 0 = the helper / interpreter. r10 = the block's counts.
+GBA_NW __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate(gba_t *g, u32 r10, const u32 *site, bool load)
+{
+#ifdef ODSI_DEV
+    if (g->xvj_ptr) return 0;           // XLVERIFY: as xl_io_do
+#endif
+    u32 sv[10]; sv[9] = r10;
+    u32 p = xl_pending(g, sv, site);
+    if (p == ~0u) { SGW(0); return 0; }
+    if (p >= g->next_event) { SGW(1); return 0; }
+    u32 insn = site[1];                 // the helper's instruction forms (xl_io_do)
+    bool unmapped = (insn & 0xFFFFF000) == 0xE59CE000;
+    if (unmapped) insn = site[2];
+    u32 f = insn & 0xFFFF0FFF;
+    if (load ? (unmapped || (f != 0xE5DB0000 && f != 0xE1DB00D0)) : (f != 0xE5CB0000 || (!unmapped && ((insn >> 12) & 15) > 9))) { SGW(2); return 0; }
+    u32 used = (r10 + (r10 << 16)) >> 16;
+    if ((s32)g->jit_dyn_lim >> 16 < (s32)(used + XL_IO_MARGIN)) { SGW(3); return 0; }
+    SGW(4);
+    if (load && !gba_xlnobuspc) g->bus_site = (u32)(uintptr_t)site;
+    return 1;
+}
+GBA_NW __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate_ld(gba_t *g, u32 r10, const u32 *site) { return xl_save_gate(g, r10, site, true); }
+GBA_NW __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate_st(gba_t *g, u32 r10, const u32 *site) { return xl_save_gate(g, r10, site, false); }
 
 // TM2CNT_H / TM3CNT_H (16-bit), enable changing (start or stop), no
 // cascade (in it or in TM3 counting TM2). Stop: the timer first advances by
@@ -637,11 +685,7 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
     } else if (r < 5 || r > 7) {
         return 0;
     }
-    if (!store && !gba_xlnobuspc) {
-        u32 bpc = xl_site_pc(site);
-        if (!bpc) return 0;               // unknown exit layout: the interpreter
-        g->bus_pc = bpc;
-    }
+    if (!store && !gba_xlnobuspc) g->bus_site = (u32)(uintptr_t)site;   // v109: bus_pc resolved when used (gba_bus_fix)
     if (store) {
         g->mem_writes++;                 // as the interpreter's wr8/16/32
         if (size == 4) gba_write32(g, a, val);
@@ -750,6 +794,75 @@ static void add_big(u32 rd, u32 rn, u32 off)
     }
 }
 
+// Cost of a 0x0E byte access from g->tn16[14] now: a WAITCNT write of only
+// the SRAM bits does not change t_epoch (no stub rebuild). r0 free.
+static void save_time(bool load)
+{
+    E(0xE5DC0000 | (OFF_TN16 + 14));    // ldrb r0, [r12, #tn16 + 14]
+    if (load) E(0xE2800001);            // add r0, r0, #1
+    E(0xE08AA800);                      // add r10, r10, r0, lsl #16
+}
+
+// v108: 8-bit load / store at 0x0E (save region) in the stub, as xl_io_do +
+// save_read8 / save_write8, with the helper's checks (xl_save_gate: no event
+// due at the access, the helper's instruction forms, far from the next event;
+// loads set bus_pc). Cost g->tn16[14] (+ 1 for loads); stores: mem_writes += 2
+// (as wr8 + gba_write8). SRAM: g->sram[a & 0x7FFF] (stores: save_dirty,
+// epoch++). EEPROM / no save: loads read 0xFF (xl_wsink[1]), stores have no
+// effect (xl_wsink[0]). Flash: the helper. Go! Go! Beckham [E] (EEPROM) reads
+// and writes 0x0E000000 ~3,000 times per frame each.
+// Entered from the dispatch (r11 >> 24 == 0x0E); out: branch to ret / jr
+// (r11 = host), or the helper jump (r0 free: odsi_xl_io reads r11).
+static void emit_save_access(bool load, u32 jr_at, u32 ret_at)
+{
+    E(0xE52D1004);                      // str r1, [sp, #-4]!
+    E(0xE92D500E);                      // stmfd sp!, {r1-r3, r12, lr}
+    E(0xE1A0000C);                      // mov r0, r12       (g)
+    E(0xE1A0100A);                      // mov r1, r10       (counts)
+    E(0xE1A0200E);                      // mov r2, lr        (site)
+    E(0xE59F3000);                      // ldr r3, [pc]
+    E(0xEA000000);                      // b over
+    E((u32)(uintptr_t)(load ? xl_save_gate_ld : xl_save_gate_st));
+    E(0xE12FFF33);                      // blx r3
+    E(0xE8BD500E);                      // ldmfd sp!, {r1-r3, r12, lr}
+    E(0xE3500000);                      // cmp r0, #0
+    u32 b1 = cn; E(0);                  // beq helper
+    E(0xE28C1A01);                      // add r1, r12, #4096
+    E(0xE5D10000 | (OFF_SAVET - 4096)); // ldrb r0, [r1, #save_type - 4096]
+    E(0xE3500002);                      // cmp r0, #GBA_SAVE_SRAM
+    u32 b2 = cn; E(0);                  // bcc helper (flash)
+    if (!load) {
+        E(0xE59C0000 | OFF_MW);         // ldr r0, [r12, #mem_writes]
+        E(0xE2800002);                  // add r0, r0, #2   (wr8 and gba_write8 each count it)
+        E(0xE58C0000 | OFF_MW);         // str r0, [r12, #mem_writes]   (flags of cmp kept)
+    }
+    u32 b3 = cn; E(0);                  // beq sram
+    add_big(11, 1, OFF_WSINK + (load ? 1 : 0) - 4096);   // r11 = &g->xl_wsink[0] (stores) / [1] (loads: 0xFF)
+    E(0xE49D1004);                      // ldr r1, [sp], #4
+    save_time(load);
+    E(b_word(0xE, cn, ret_at));         // (no XLVERIFY journal: the sink is not GBA memory)
+    cb[b3] = b_word(0x0, b3, cn);       // sram:
+    if (!load) {
+        E(0xE3A00001);                  // mov r0, #1
+        E(0xE5C10000 | (OFF_SAVED - 4096));   // strb r0, [r1, #save_dirty - 4096]
+    }
+    E(0xE5911000 | (OFF_SRAMP - 4096)); // ldr r1, [r1, #sram - 4096]
+    if (!load) {
+        E(0xE59C0000 | OFF_EPOCH);      // ldr r0, [r12, #epoch]
+        E(0xE2800001);                  // add r0, r0, #1
+        E(0xE58C0000 | OFF_EPOCH);      // str r0, [r12, #epoch]
+    }
+    E(0xE1A0B88B);                      // mov r11, r11, lsl #17
+    E(0xE081B8AB);                      // add r11, r1, r11, lsr #17   (a & 0x7FFF)
+    E(0xE49D1004);                      // ldr r1, [sp], #4
+    save_time(load);
+    E(b_word(0xE, cn, jr_at));
+    cb[b1] = b_word(0x0, b1, cn);
+    cb[b2] = b_word(0x3, b2, cn);
+    E(0xE49D1004);                      // ldr r1, [sp], #4
+    E(0xE59CF000 | OFF_XLIO);           // ldr pc, [r12, #xl_io]
+}
+
 static void emit_stub(bool load, u32 amask, bool pf)
 {
     u32 fx[8]; int nf = 0;              // miss branches (cond in top bits)
@@ -784,7 +897,10 @@ static void emit_stub(bool load, u32 amask, bool pf)
         for (int k = 0; k < 3; k++) { E(0xE3500005 + (u32)k); bvid[k] = cn; E(0); }   // cmp r0, #5/6/7 ; beq pal/vram/oam
     }
     u32 bhit = 0;
+    bool sav = !amask && !gba_xlnosavest && !gba_xlnoio;
+    u32 bsav = 0;
     if (load) {                         // Game Pak WS0 (0x08/0x09) only: other wait states: interpreter
+        if (sav) { E(0xE350000E); bsav = cn; E(0); }   // cmp r0, #0x0E ; beq save (v108)
         E(0xE2400008);                  // sub r0, r0, #8
         E(0xE3500001);                  // cmp r0, #1
         if (gba_xlnoio) { fx[nf++] = 0x80000000 | cn; E(0); }    // bhi miss
@@ -805,6 +921,7 @@ static void emit_stub(bool load, u32 amask, bool pf)
     } else if (gba_xlnoio) {
         fx[nf++] = 0xE0000000 | cn; E(0);                // b miss
     } else {
+        if (sav) { E(0xE350000E); bsav = cn; E(0); }   // cmp r0, #0x0E ; beq save (v108)
         E(0xE59CF000 | OFF_XLIO);       // ldr pc, [r12, #xl_io]
     }
     u32 iw = cn;
@@ -885,6 +1002,7 @@ static void emit_stub(bool load, u32 amask, bool pf)
             E(b_word(0xE, cn, load ? ret : jr));
         }
     }
+    if (sav) { cb[bsav] = b_word(0x0, bsav, cn); emit_save_access(load, load ? ret : jr, ret); }
     u32 miss = cn;
     E(0xE49D0004);
     E(0xE128F000);
@@ -3310,6 +3428,7 @@ static void emit_tx(void)
 
 __attribute__((long_call, noinline)) static void arena_reset(void)
 {
+    if (xg) gba_bus_fix(xg);                                 // v109: before the code of a pending bus_site goes
     nslots = 0;                                              // all code goes: no links
     memset(dtab, 0, sizeof(dtab));
     dtab_a_clear();
@@ -3379,6 +3498,7 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         E(0xE59C0000 | OFF_IOMASK);                          // ldr r0, [r12, #io_mask]
         E(0xE3800004);                                       // orr r0, r0, #4
         E(0xE58C0000 | OFF_IOMASK);                          // str r0, [r12, #io_mask]
+        if (!gba_xlnobuspc) E(0xE58CE000 | OFF_BUSSITE);     // str lr, [r12, #bus_site]   (v109: bus_pc, as the helper)
         E(0xE28AA800 | ((u32)tg->tn16[4] + 1u));             // add r10, r10, #(tn16[4] + 1) << 16
         E(0xE49D0004);                                       // ldr r0, [sp], #4      (saved CPSR)
         E(0xE128F000);                                       // msr cpsr_f, r0
@@ -3571,6 +3691,7 @@ static inline __attribute__((always_inline)) ablock_t *afind(u32 key)
 
 static void slots_evict(const u32 *lo, const u32 *hi)
 {
+    if (xg) gba_bus_fix(xg);                                 // v109: before the code of a pending bus_site goes
     for (u32 i = 0; i < 256; i++) {                                 // shared dynamic-exit table: entries into the range go
         const u32 *t = (const u32 *)(uintptr_t)dtab[2 * i + 1];
         if (t >= lo && t < hi) { dtab[2 * i] = 0; dtab[2 * i + 1] = 0; }
@@ -4240,6 +4361,7 @@ void jita_log(void)
         iomh[b].n = 0;
     }
     TRAPLOG("GBA_JITA_M4A", "instructions_k=%lu", (unsigned long)(jita_stats.m4a / 1000));
+    TRAPLOG("GBA_XL_SAVEGATE", "unknown=%lu due=%lu form=%lu near=%lu ok=%lu", (unsigned long)xl_sgw[0], (unsigned long)xl_sgw[1], (unsigned long)xl_sgw[2], (unsigned long)xl_sgw[3], (unsigned long)xl_sgw[4]);
     for (int i = 0; i < 64; i++) if (n0c[i] > 20000) TRAPLOG("GBA_XL_N0", "key=%08lx n=%lu (bit31: left at a miss)", (unsigned long)n0k[i], (unsigned long)n0c[i]);
     TRAPLOG("GBA_JITA_ENTER", "calls=%lu end_region=%lu end_noblock=%lu end_budget=%lu end_declined=%lu end_n0=%lu end_chain64=%lu runs=%lu slot_exits=%lu",
             (unsigned long)xe_n[0], (unsigned long)xe_n[1], (unsigned long)xe_n[2], (unsigned long)xe_n[3], (unsigned long)xe_n[4],
@@ -4327,6 +4449,8 @@ bool jita_init(gba_t *g)
 #ifndef XLB_HOST
     g->xl_io = (u32)(uintptr_t)odsi_xl_io;
 #endif
+    gba_bus_resolve = xl_site_pc;
+    g->bus_site = 0;
     memset(exit_pc, 0, sizeof(exit_pc)); memset(exit_n, 0, sizeof(exit_n));
     m4a_o = 0;                                                // a new run: no known mixer loop
     jita_m4a_on = 1;

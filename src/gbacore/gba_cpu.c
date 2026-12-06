@@ -91,6 +91,8 @@ void gba_reset(gba_t *g)
     g->cpsr = M_SYS;
     g->nzcv = 0;
     g->keys = 0x03FF;
+    g->bus_site = 0;
+    g->xl_wsink[1] = 0xFF;              // translator: 0x0E byte loads of EEPROM / no-save cartridges read it
     g->bios_last = 0xE129F000;          // BIOS read value after start-up
     // State after the BIOS boot sequence (GBATEK: "BIOS ... initial SP").
     g->bank_r13[bank_of(M_SVC)] = 0x03007FE0;
@@ -264,7 +266,7 @@ GBA_NW static inline u32 rd32(gba_t *g, u32 pc, u32 a)
         break;
     }
     }
-    g->bus_pc = pc;                     // open bus: the instruction doing the read
+    g->bus_pc = pc; g->bus_site = 0;    // open bus: the instruction doing the read
     return gba_read32(g, ua);
 }
 
@@ -282,7 +284,7 @@ GBA_NW static inline u32 rd16(gba_t *g, u32 pc, u32 a)
         break;
     }
     }
-    g->bus_pc = pc;
+    g->bus_pc = pc; g->bus_site = 0;
     return gba_read16(g, ua);
 }
 
@@ -293,7 +295,7 @@ GBA_NW static inline u32 rd8(gba_t *g, u32 pc, u32 a)
     case 0x02: return g->ewram[a & 0x3FFFF];
     case 0x03: return g->iwram[a & 0x7FFF];
     }
-    g->bus_pc = pc;
+    g->bus_pc = pc; g->bus_site = 0;
     return gba_read8(g, a);
 }
 
