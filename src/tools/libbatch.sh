@@ -10,6 +10,8 @@
 #   src/tools/libbatch.sh stop     push batch.stop in a boot window, pull the results
 #   src/tools/libbatch.sh resume   the autorun again (batch.pos on the SD keeps the place)
 # Only one DSi job at a time: stop the listener (stop) before other DSi work.
+# start deletes an old batch.stop (a stop pushed after BATCH_DONE stays on
+# the SD and would end the next batch at its first item).
 cd "$(dirname "$0")/../.."
 OUT=device_logs/library; mkdir -p "$OUT"
 PIDF="$OUT/listener.pid"
@@ -27,7 +29,8 @@ start)
     : > "$OUT/empty.tsv"; printf '0\n' > "$OUT/pos0.txt"
     timeout 400 python3 -u src/tools/opendsi.py --wait 300 ping push:"$NDS":/OpenDSi.nds push:"$NDS":/boot.nds \
         push:"$LIST":/OpenDSi/batch_list.txt push:"$OUT/empty.tsv":/OpenDSi/logs/batch.tsv \
-        push:"$OUT/pos0.txt":/OpenDSi/batch.pos push:"$OUT/autorun.txt":/OpenDSi/autorun.txt reboot \
+        push:"$OUT/pos0.txt":/OpenDSi/batch.pos push:"$OUT/autorun.txt":/OpenDSi/autorun.txt \
+        rm:/OpenDSi/batch.stop reboot \
         > "$OUT/start.log" 2>&1
     tail -2 "$OUT/start.log"
     listener; echo "listener pid $(cat "$PIDF")";;
