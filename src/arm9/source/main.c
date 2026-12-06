@@ -478,6 +478,10 @@ static void autorun_one(const char *line)
         extern u32 gba_spin_novbl2;
         gba_spin_novbl2 = 1;
     }
+    else if (!strcmp(line, "XLNODPPC")) {                // A/B: add/sub pc, pc, #imm untranslated (before v112)
+        extern u32 gba_xlnodppc;
+        gba_xlnodppc = 1;
+    }
     else if (!strcmp(line, "XLNOAPOLL")) {               // A/B: short ARM polling loops translated (before v110)
         extern u32 gba_xlnoapoll;
         gba_xlnoapoll = 1;

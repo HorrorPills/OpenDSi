@@ -42,6 +42,7 @@ u32 gba_xlnoromarm;                     // A/B XLNOROMARM: ARM code in ROM stays
 u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through the C I/O helper (before M2b)
 u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
 u32 gba_xlnostmpc;                       // A/B XLNOSTMPC: ARM STM with pc ends the block untranslated (before v107)
+u32 gba_xlnodppc;                        // A/B XLNODPPC: add/sub pc, pc, #imm untranslated (before v112)
 u32 gba_xlnoapoll;                       // A/B XLNOAPOLL: short ARM polling loops translated (before v110)
 u32 gba_xlnosavest;                      // A/B XLNOSAVEST: 8-bit stores to 0x0E through the C I/O helper (before v108)
 u32 gba_xlnovid;                         // A/B XLNOVID: palette/VRAM/OAM accesses through the C I/O helper (before v106)
@@ -126,6 +127,7 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlnovid 0
 #define gba_xlnosavest 0
 #define gba_xlnoapoll 0
+#define gba_xlnodppc 0
 #define gba_xlnostmpc 0
 #define gba_xlnomrs 0                  // v59: on (IRQ-heavy games: BlindJump 73 IRQs per frame, libgba IntrMain: 3 MRS per IRQ); v35 DSi Lazarus (2 IRQs per frame): no gain
 #define gba_xlnopend 1                  // release: off (DSi with the tier: 56.1 fps with it, 56.9 without; TEST_LOG "DSi results 2026-11-29")
@@ -1523,6 +1525,16 @@ static void count_uses(const rec_t *r, u8 *use)
 // ------------------------------------------------------- ARM front end --
 static int arm_rec(u32 op, u32 pc, rec_t *r, bool map)
 {
+    // v112: add/sub pc, pc, #imm (no S): a pc-relative branch with a known
+    // target (the interpreter: the same taken-branch path as B). DKC3 [E]
+    // jump tables in IWRAM and ROM (03002f14 sub pc, pc, #0x1e0; 080af4c8 ...).
+    if (!gba_xlnodppc && ((op & 0x0FFFF000) == 0x028FF000 || (op & 0x0FFFF000) == 0x024FF000) && (op >> 28) != 0xF) {
+        u32 rot = ((op >> 8) & 15) * 2, imm = op & 0xFF;
+        imm = rot ? (imm >> rot) | (imm << (32 - rot)) : imm;
+        r->pc = pc; r->op = op; r->kind = K_B; r->n = 1; r->pcv = pc + 8; r->extra = 0;
+        r->aux = ((op >> 21) & 15) == 4 ? (pc + 8 + imm) & ~3u : (pc + 8 - imm) & ~3u;
+        return K_B;
+    }
     int k = classify(op, map);
     if (k == K_NO) return K_NO;
     r->pc = pc; r->op = op; r->kind = (u8)k; r->n = 1; r->pcv = pc + 8; r->extra = 0;
