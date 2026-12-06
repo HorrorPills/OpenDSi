@@ -474,6 +474,10 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnostmpc;
         gba_xlnostmpc = 1;
     }
+    else if (!strcmp(line, "XLNOAPOLL")) {               // A/B: short ARM polling loops translated (before v110)
+        extern u32 gba_xlnoapoll;
+        gba_xlnoapoll = 1;
+    }
     else if (!strcmp(line, "XLNOSAVEST")) {              // A/B: 8-bit 0x0E stores through the C I/O helper (before v108)
         extern u32 gba_xlnosavest;
         gba_xlnosavest = 1;

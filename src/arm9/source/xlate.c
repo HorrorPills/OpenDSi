@@ -42,6 +42,7 @@ u32 gba_xlnoromarm;                     // A/B XLNOROMARM: ARM code in ROM stays
 u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through the C I/O helper (before M2b)
 u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
 u32 gba_xlnostmpc;                       // A/B XLNOSTMPC: ARM STM with pc ends the block untranslated (before v107)
+u32 gba_xlnoapoll;                       // A/B XLNOAPOLL: short ARM polling loops translated (before v110)
 u32 gba_xlnosavest;                      // A/B XLNOSAVEST: 8-bit stores to 0x0E through the C I/O helper (before v108)
 u32 gba_xlnovid;                         // A/B XLNOVID: palette/VRAM/OAM accesses through the C I/O helper (before v106)
 u32 gba_xlnoopen;                        // A/B XLNOOPEN: wide SRAM loads and BIOS/unmapped loads leave native code (before v105)
@@ -124,6 +125,7 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlnoopen 0
 #define gba_xlnovid 0
 #define gba_xlnosavest 0
+#define gba_xlnoapoll 0
 #define gba_xlnostmpc 0
 #define gba_xlnomrs 0                  // v59: on (IRQ-heavy games: BlindJump 73 IRQs per frame, libgba IntrMain: 3 MRS per IRQ); v35 DSi Lazarus (2 IRQs per frame): no gain
 #define gba_xlnopend 1                  // release: off (DSi with the tier: 56.1 fps with it, 56.9 without; TEST_LOG "DSi results 2026-11-29")
@@ -1565,7 +1567,7 @@ static bool rom_word(const gba_t *g, u32 a, u32 *out)
 
 // Short backward Thumb loop: counter or store inside = real work (run it
 // natively); else a polling loop (leave it to the interpreter's spin skip).
-static int src_pre;                     // valid halfwords before src[0] (ROM blocks)
+static int src_pre;                     // valid units before src[0] (Thumb: halfwords, ARM: words; loop checks)
 static bool tloop_has_counter(const u16 *src, int from, int to)
 {
     for (int i = from; i < to; i++) {
@@ -2488,7 +2490,8 @@ static int rom_thumb(const gba_t *g, u32 pc, u16 *out, int max)
     return n;
 }
 
-static u32 asrc[AMAX + 2];
+static u32 asrc_buf[8 + AMAX + 2];     // v110: 8 words before the start (ARM polling-loop check)
+#define asrc (asrc_buf + 8)
 // ARM source from ROM pages (stops at a page that is not loaded).
 static int rom_arm(const gba_t *g, u32 pc, u32 *out, int max)
 {
@@ -2547,6 +2550,44 @@ __attribute__((optimize("Os"))) GBA_M4AFAST static int m4a_head(const gba_t *g, 
     return at;
 }
 
+// v110: short backward ARM loop: a store, a self-updating register (counter),
+// a writeback, a call or a PSR write inside = real work (run it natively);
+// else a polling loop, left to the interpreter's spin skip as the Thumb ones
+// (tloop_has_counter). Quieres Ser Millonario [E] 08000204 (ldrh r1, [r0];
+// cmp r1, #159; bne): 7.5 M VCOUNT reads through the C helper in 1800 frames.
+static bool aloop_has_work(const u32 *src, int from, int to)
+{
+    for (int i = from; i < to; i++) {
+        u32 op = src[i], rd = (op >> 12) & 15, rn = (op >> 16) & 15;
+        if ((op >> 28) == 0xF) return true;
+        if ((op & 0x0F000000) == 0x0F000000 || (op & 0x0E000000) == 0x0A000000) return true;   // SWI, B/BL
+        if ((op & 0x0FFFFFF0) == 0x012FFF10 || (op & 0x0FB0F000) == 0x0120F000 || (op & 0x0FB0F000) == 0x0320F000) return true;   // BX, MSR
+        if ((op & 0x0E000000) == 0x08000000) return true;                  // LDM / STM
+        if ((op & 0x0FC000F0) == 0x00000090 || (op & 0x0F8000F0) == 0x00800090 || (op & 0x0FB00FF0) == 0x01000090) return true;   // MUL, MULL, SWP
+        if ((op & 0x0E000090) == 0x00000090 && (op & 0x60)) {                // halfword / signed
+            if (!(op & (1 << 20)) || (op & (1 << 21)) || !(op & (1 << 24))) return true;   // store, writeback
+            continue;
+        }
+        if ((op & 0x0C000000) == 0x04000000) {                               // LDR / STR
+            if (!(op & (1 << 20)) || (op & (1 << 21)) || !(op & (1 << 24))) return true;
+            continue;
+        }
+        if ((op & 0x0C000000) == 0x00000000) {                               // data processing
+            u32 opc = (op >> 21) & 15;
+            if (opc >= 8 && opc <= 11) continue;                              // TST TEQ CMP CMN
+            if (opc == 13 || opc == 15) {                                     // MOV MVN: rd = f(rm)
+                if (!(op & (1 << 25)) && (op & 15) == rd && (op & 0xFF0)) return true;   // shifts itself
+                continue;
+            }
+            if (rn == rd) return true;                                        // rd = rd op x
+            if (!(op & (1 << 25)) && (op & 15) == rd) return true;            // rd = x op rd
+            continue;
+        }
+        return true;                                                          // anything else: work
+    }
+    return false;
+}
+
 GBA_NW static int scan(const gba_t *g, u32 start, bool thumb, bool rom, const void *src, u32 nunits, bool map)
 {
     int nr = 0;
@@ -2558,6 +2599,16 @@ GBA_NW static int scan(const gba_t *g, u32 start, bool thumb, bool rom, const vo
         if (!thumb && !rom && i && m4a_head(g, start + 4 * i)) break;   // the native mixer loop starts here
         if (thumb) k = thumb_rec((const u16 *)src, (int)i, (int)nunits, start, rom, r, map);
         else k = arm_rec(((const u32 *)src)[i], start + 4 * i, r, map);
+        // (the loop head may lie before the block: src_pre words there)
+        if (k == K_B && !thumb && !gba_xlnoapoll && r->aux < r->pc && r->pc - r->aux <= 32
+            && (s32)(r->aux - start) / 4 >= -src_pre
+            && !aloop_has_work((const u32 *)src, (int)((s32)(r->aux - start) / 4), (int)i)) {   // v110: polling loop
+#ifdef ODSI_DEV
+            static int shownp; if (map && shownp++ < 20) TRAPLOG("XL_APOLL", "start=%08lx b=%08lx head=%08lx nr=%d", (unsigned long)start, (unsigned long)r->pc, (unsigned long)r->aux, nr);
+#endif
+            if (r->aux <= start) return 0;   // the block starts in the loop: all of it interpreted (no native entry per pass)
+            break;
+        }
         if (k == K_NO) break;
         nr++;
         i += r->n;
@@ -2642,6 +2693,8 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             nunits = (u32)rom_arm(g, start, asrc, AMAX + 1);
             if (!nunits) return true;                        // page not loaded: try later
             src = asrc; src_pre = 0;
+            while (src_pre < 8 && ((start - 4 * (u32)(src_pre + 1)) >> 24) == (start >> 24) &&
+                   rom_arm(g, start - 4 * (u32)(src_pre + 1), &asrc[-(src_pre + 1)], 1) == 1) src_pre++;
             goto src_done;
         }
         nunits = (u32)rom_thumb(g, start, tsrc, AMAX + 1);
@@ -2659,10 +2712,9 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
         // backward branch out of the block reads it (it only decides native
         // or interpreter; the translation never uses it). Lazarus 030056d5:
         // beq 28 bytes back to a loop with a store, 63 k exits per bench.
-        if (thumb) {
-            u32 off = (start >> 24) == 3 ? (start & 0x7FFF) : (start & 0x3FFFF);
-            src_pre = (int)(off / 2 < XL_PRE ? off / 2 : XL_PRE);
-        }
+        u32 off = (start >> 24) == 3 ? (start & 0x7FFF) : (start & 0x3FFFF);
+        if (thumb) src_pre = (int)(off / 2 < XL_PRE ? off / 2 : XL_PRE);
+        else src_pre = (int)(off / 4 < 8 ? off / 4 : 8);
         nunits = maxb / unit;
         if (nunits > AMAX + 1) nunits = AMAX + 1;
     }
