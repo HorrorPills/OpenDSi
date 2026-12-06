@@ -203,6 +203,70 @@ static void run_gba(const char *path, bool examine_only, uint32_t frames)
 // nothing), the "join during SD access" freeze class; a fresh boot joins on
 // the tested path. autorun.txt is deleted when read: no second run.
 static bool afterrun_reboot;
+
+// Autorun BATCH <frames> <list>: library test, one ROM per boot. The list
+// (one SD path per line) is read at index /OpenDSi/batch.pos; the index is
+// advanced BEFORE the run, so a ROM that hangs (watchdog restart) is skipped
+// and has no result line. Each run appends one line to logs/batch.tsv:
+// index, state_crc, frames, avg fps x10, slowest 60-frame window x10,
+// stop reason, stop pc, page misses, path. autorun.txt is written again
+// before the run (the next boot goes on). Stop: the Mac pushes
+// /OpenDSi/batch.stop in the 4 s window after the Wi-Fi join.
+#define BATCH_POS ODSI_DIR "/batch.pos"
+#define BATCH_OUT ODSI_DIR "/logs/batch.tsv"
+static int batch_idx = -1;
+static char (*autorun_lines)[256];
+static int autorun_n;
+static void batch_result(const char *path, const gba_run_result_t *r)
+{
+    FILE *f = fopen(BATCH_OUT, "a");
+    if (!f) return;
+    fprintf(f, "%d\t%08lx\t%lu\t%lu\t%lu\t%s\t%08lx\t%lu\t%s\n", batch_idx, (unsigned long)r->state_crc,
+            (unsigned long)r->frames, (unsigned long)r->fps_x10, (unsigned long)r->min_fps_x10, r->reason,
+            (unsigned long)r->stop_pc, (unsigned long)r->page_misses, path);
+    fclose(f);
+}
+static void afterrun_restart(bool ok);
+static void batch_step(uint32_t frames, const char *list)
+{
+    for (uint32_t t = tm_ms(); tm_ms() - t < 4000;) {    // stop window: the Mac may push batch.stop
+        cothread_yield_irq(IRQ_VBLANK);
+        net_poll();
+        crash_main_beat++;
+    }
+    struct stat st;
+    if (stat(ODSI_DIR "/batch.stop", &st) == 0) {
+        remove(ODSI_DIR "/batch.stop");
+        BOOTLOG("BATCH_STOP", "by=batch.stop");
+        return;
+    }
+    int pos = 0;
+    FILE *f = fopen(BATCH_POS, "r");
+    if (f) { if (fscanf(f, "%d", &pos) != 1) pos = 0; fclose(f); }
+    char path[256] = "";
+    FILE *l = fopen(list, "r");
+    if (!l) { BOOTLOG("BATCH_DONE", "err=no_list list=%s", list); return; }
+    for (int i = 0; i <= pos && fgets(path, sizeof(path), l); i++)
+        if (i == pos) goto found;
+    fclose(l);
+    remove(BATCH_POS);
+    BOOTLOG("BATCH_DONE", "count=%d", pos);
+    return;
+found:
+    fclose(l);
+    for (size_t k = strlen(path); k && (path[k - 1] == '\n' || path[k - 1] == '\r');) path[--k] = 0;
+    f = fopen(BATCH_POS, "w");
+    if (f) { fprintf(f, "%d\n", pos + 1); fclose(f); }
+    f = fopen(ODSI_DIR "/autorun.txt", "w");                 // the next boot goes on with the next ROM
+    if (f) { for (int k = 0; k < autorun_n; k++) fprintf(f, "%s\n", autorun_lines[k]); fclose(f); }
+    BOOTLOG("BATCH_ITEM", "idx=%d path=%s", pos, path);
+    tm_flush();
+    batch_idx = pos;
+    afterrun_reboot = true;
+    run_gba(path, false, frames);
+    afterrun_restart(false);                                 // header check failed etc.: next ROM
+}
+
 static void afterrun_restart(bool ok)
 {
     BOOTLOG("AFTERRUN", "reboot ok=%d", ok);
@@ -247,6 +311,7 @@ static void run_gba_inner(const char *path, bool examine_only, uint32_t frames)
         draw_top();
         if (play_wifi_off) net_pause();                 // no Wi-Fi next to SD reads (ARM7 freeze class)
         ok = gba_run_probe(path, frames, st, &r);
+        if (batch_idx >= 0) batch_result(path, &r);
         if (afterrun_reboot) afterrun_restart(ok);      // test runs: restart, no radio rejoin (does not return)
         net_resume();
     } else {                                            // play
@@ -398,6 +463,10 @@ static void autorun_one(const char *line)
     else if (!strcmp(line, "XLBADKEEP")) {               // A/B: refusals of RAM code are permanent (before v92)
         extern u32 gba_xlbadkeep;
         gba_xlbadkeep = 1;
+    }
+    else if (!strcmp(line, "XLNODYNA")) {                // A/B: ARM dynamic exits always return to xlate_enter (before v100)
+        extern u32 gba_xlnodyna;
+        gba_xlnodyna = 1;
     }
     else if (!strcmp(line, "XLNOCABX")) {                // A/B: conditional ARM BX / MOV pc untranslated (before v91)
         extern u32 gba_xlnocabx;
@@ -739,6 +808,10 @@ static void autorun_one(const char *line)
         snprintf(ks, sizeof(ks), "%s", line + 5);
         gba_key_script = ks;
     }
+    else if (!strncmp(line, "BATCH ", 6)) {             // BATCH <frames> <list path> (release too)
+        char *sp = strchr(line + 6, ' ');
+        if (sp) batch_step((uint32_t)atoi(line + 6), sp + 1);
+    }
     else if (!strncmp(line, "GBAPROBE ", 9)) {
         // GBAPROBE <frames> <path>
         char *sp = strchr(line + 9, ' ');
@@ -802,6 +875,7 @@ static void autorun(void)
     }
     fclose(f);
     remove(p);
+    autorun_lines = lines; autorun_n = n;
     for (int i = 0; i < n; i++) {
         crash_main_beat++;
         // RUN and CRASH do not return. Keep the rest for the next boot.

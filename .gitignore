@@ -27,3 +27,5 @@ DSI_HARDWARE_DUMPS/
 # local only
 src/tools/psgtest/psgtest
 LOGO_GRAPHICS/OpenDSi_reddit.png
+GBA_NDS_ROMS_FOR_TESTING/
+CRASH_PHOTOS/

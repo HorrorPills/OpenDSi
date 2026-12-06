@@ -43,6 +43,7 @@ u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through t
 u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
 u32 gba_xlnobxpc;                       // A/B XLNOBXPC: Thumb BX pc ends the block untranslated (before v94)
 u32 gba_xlbadkeep;                      // A/B XLBADKEEP: a refusal of RAM code is permanent (before v92)
+u32 gba_xlnodyna;                       // A/B XLNODYNA: ARM dynamic exits always return to xlate_enter (before v100)
 u32 gba_xlnocabx;                       // A/B XLNOCABX: conditional ARM BX / MOV pc end the block untranslated (before v91)
 u32 gba_xlmissretry;                    // A/B XLMISSRETRY: after a miss exit the dispatcher enters a block at the missed instruction (before v90)
 u32 gba_xlnoblsuf;                      // A/B XLNOBLSUF: a lone BL low half ends the block untranslated (before v89)
@@ -108,6 +109,7 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlnoblsuf 0
 #define gba_xlmissretry 0
 #define gba_xlnocabx 0
+#define gba_xlnodyna 0
 #define gba_xlbadkeep 0
 #define gba_xlnobxpc 0
 #define gba_xlnoldpc 0
@@ -1121,8 +1123,9 @@ typedef struct {
     u8 kind, extra, n, rd;              // rd: K_CONST destination
 } rec_t;
 
-// v95: ARM LDR pc (word load, no writeback, unconditional): a block end with
-// a dynamic exit. One test for scan(), the epilogue choice and the emitter.
+// v95: ARM LDR pc (word load; v99: conditional and writeback forms too): a
+// dynamic exit (a block end when unconditional). One test for scan(), the
+// epilogue choice and the emitter.
 static inline bool is_ldr_pc(const rec_t *r)
 {
     return r->kind == K_LDST && ((r->op >> 12) & 15) == 15 && (r->op & (1 << 20));
@@ -1220,7 +1223,10 @@ static int classify(u32 op, bool map)
         if (!P && W) return K_NO;                   // LDRT/STRT
         // v95: LDR pc, [..] (word load, no writeback, unconditional): long-call veneers
         // (bx pc; ldr pc, [pc, #-4]; .word f) and ARM jump tables (ldr pc, [pc, rX, lsl #2]).
-        if (rd == 15 && L && !(op & (1 << 22)) && !wb && cond == 0xE && !(I && rm == 15) && !gba_xlnoldpc && !gba_xlnoastate)
+        // v99: conditional forms (1942: ldrpl pc, [r10, r0, lsl #2], 157 sites) and
+        // writeback with a base other than pc (ldr pc, [sp], #4: a 1-register pop).
+        if (rd == 15 && L && !(op & (1 << 22)) && !(wb && rn == 15) && cond != 0xF && (cond == 0xE || !gba_xlnocabx) &&
+            !(I && rm == 15) && !gba_xlnoldpc && !gba_xlnoastate)
             return K_LDST;
         if (rd == 15 || (rn == 15 && wb) || (I && rm == 15)) return K_NO;
         if (L && wb && (rn == rd || (I && rm == rd))) return K_NO;
@@ -1777,6 +1783,15 @@ static void exit_link(u32 t)
 // eviction (slots_evict) and arena_reset clears what it removes.
 static u32 dtab[2 * 256] __attribute__((aligned(32)));
 static inline void dtab_put(u32 pc, const u32 *lent) { u32 *e = &dtab[(pc >> 1) & 0x1FE]; e[0] = pc; e[1] = (u32)(uintptr_t)lent; }
+// v100: the same for ARM dynamic exits (atx_dyn: BX, MOV pc, LDR pc to ARM
+// code): target pc -> the ARM block's linked entry (budget, due, source
+// pages). 1942's bytecode engine (IWRAM: ldrpl pc, [r10, r0, lsl #2] per
+// opcode) went through xlate_enter on every opcode: dispatcher 51 % of DSi
+// time. Empty entry: pc 1 (never an ARM target). xlate_enter fills it after
+// an ARM dynamic exit (xl_slot = 2); evictions and arena_reset clear it.
+static u32 dtab_a[2 * 256] __attribute__((aligned(32)));
+static inline void dtab_a_put(u32 pc, const u32 *lent) { u32 *e = &dtab_a[2 * ((pc >> 2) & 255)]; e[0] = pc; e[1] = (u32)(uintptr_t)lent; }
+static void dtab_a_clear(void) { for (u32 i = 0; i < 256; i++) { dtab_a[2 * i] = 1; dtab_a[2 * i + 1] = 0; } }
 static void exit_dyn(void)
 {
     if (!T_LINK || gba_xlnodyn) { E(epi_branch(0xE)); return; }
@@ -2308,7 +2323,7 @@ GBA_NW static int scan(const gba_t *g, u32 start, bool thumb, bool rom, const vo
         nr++;
         i += r->n;
         bool term = (k == K_B && (r->op >> 28) == 0xE) || k == K_BL || k == K_BX || (k == K_ABX && (r->op >> 28) == 0xE) || k == K_AMSR ||
-                    (!thumb && is_ldr_pc(r)) ||
+                    (!thumb && is_ldr_pc(r) && (r->op >> 28) == 0xE) ||
                     (k == K_POP && ((r->op >> 24) & 1));
         // Past a block end only to reach code an EARLIER branch jumps to: an
         // unconditional branch's own target does not count (the words after
@@ -2796,6 +2811,8 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
                 tpost(rc->n, false);
                 tseg(0);
                 flush();
+                u32 cskip = 0;
+                if (cond != 0xE) { cskip = cn; E(0); }          // v99: not taken: the fetch only (load skipped in emit_mem)
                 ldr_g(SA, 15 * 4);                              // ldr r11, [r12, #r15]
                 E(0xE3CBB003);                                  // bic r11, r11, #3
                 ldr_const(0xE, 14, pc + 4);                     // ldr lr, =pc + 4
@@ -2807,7 +2824,8 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
                 E(b_word(0xE, cn, epi_dyn_at));                 // b epi_dyn        (other target: refill, state)
                 set_seq();                                      // equal: sequential flow, no event point
                 E(epi_branch(0xE));                             // plain exit, no refill
-                fall = false;
+                if (cond != 0xE) cb[cskip] = b_word(inv(cond), cskip, cn);
+                else fall = false;
                 continue;
             }
             data = true;
@@ -3170,6 +3188,7 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
 {
     nslots = 0;                                              // all code goes: no links
     memset(dtab, 0, sizeof(dtab));
+    dtab_a_clear();
     aused = 0;
     memset(atab, 0, sizeof(ablock_t) << A_HASH_BITS);
     memset(xvar, 0, sizeof(xvar));
@@ -3266,6 +3285,21 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
     E(0xE08AA801);                                           // add r10, r10, r1, lsl #16
     E(0xE3A01000);                                           // mov r1, #0
     E(0xE5CC1000 | OFF_PFC);                                 // strb r1, [r12, #pf_c]
+    if (!gba_xlnodyna && !gba_xlnoalink) {
+        // v100: dtab_a hit: straight to the target's linked entry (r10 kept;
+        // flags are in g, the entry loads them). xl_slot = 2 either way: a
+        // run that leaves (or this miss) lets xlate_enter fill the entry.
+        E(0xE3A00002);                                       // mov r0, #2
+        str_g(0xE, 0, OFF_XLSLOT);                           // str r0, [r12, #xl_slot]
+        E(0xE59F0000);                                       // ldr r0, [pc, #0]  (the word below; no pool here)
+        E(0xEA000000);                                       // b over it
+        E((u32)(uintptr_t)dtab_a);                           // .word dtab_a
+        E(0xE20B1FFF);                                       // and r1, r11, #0x3FC   ((pc >> 2) & 255, x4)
+        E(0xE0800081);                                       // add r0, r0, r1, lsl #1 (8-byte entries)
+        E(0xE5901000);                                       // ldr r1, [r0]           (entry pc)
+        E(0xE151000B);                                       // cmp r1, r11
+        E(0x0590F004);                                       // ldreq pc, [r0, #4]     (hit: linked entry)
+    }
     str_g(0xE, RC, OFF_DN);
     E(0xE1A0000B);                                           // mov r0, r11
     E(0xE8BD8FF0);                                           // pop {r4-r11, pc}
@@ -3416,6 +3450,8 @@ static void slots_evict(const u32 *lo, const u32 *hi)
     for (u32 i = 0; i < 256; i++) {                                 // shared dynamic-exit table: entries into the range go
         const u32 *t = (const u32 *)(uintptr_t)dtab[2 * i + 1];
         if (t >= lo && t < hi) { dtab[2 * i] = 0; dtab[2 * i + 1] = 0; }
+        const u32 *ta = (const u32 *)(uintptr_t)dtab_a[2 * i + 1];
+        if (ta >= lo && ta < hi) { dtab_a[2 * i] = 1; dtab_a[2 * i + 1] = 0; }
     }
     u32 k = 0;
     for (u32 i = 0; i < nslots; i++) {
@@ -3786,6 +3822,7 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 #endif
     u32 *link_slot = NULL, *link_pcw = NULL;
     bool link_arm = false;                                        // v61: link_slot is an ARM slot word
+    bool dyn_arm = false;                                         // v100: the last run left through atx_dyn (ARM target)
 #ifdef ODSI_DEV
     xe_n[0]++;                                                    // calls
 #define XE(k) xe_n[k]++
@@ -3880,6 +3917,13 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 #endif
            )                                                         // link the previous exit to this block
             xl_link(b, pc, t, link_slot, link_pcw, link_arm);
+        if (dyn_arm && !t && b->lent && !b->fixed && pc != m4a_o && pc != m4a_o + 8 && !g->on_trace && !gba_xlnolink
+#ifdef ODSI_DEV
+            && !gba_xlverify
+#endif
+           )
+            dtab_a_put(pc, b->lent);                             // v100: next ARM dynamic exit to pc goes straight in
+        dyn_arm = false;
         link_slot = NULL; link_pcw = NULL; link_arm = false;
         g->xl_slot = 0;
         g->phase = GBA_PH_NATIVE;
@@ -3913,7 +3957,8 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
         u32 t_run = t;                                            // the state the block ran in (XLVERIFY replays it)
 #endif
         if (__builtin_expect(npc & 1, 0)) { npc &= ~1u; cstop = xl_cpsr_changed(g, &t); }   // v68: state / mode switched
-        if (g->xl_slot & 1) {                                         // v61: an ARM slot word (tagged)
+        if (g->xl_slot == 2) dyn_arm = true;                          // v100: atx_dyn (ARM target): fill dtab_a
+        else if (g->xl_slot & 1) {                                    // v61: an ARM slot word (tagged)
             link_slot = (u32 *)(uintptr_t)(g->xl_slot & ~1u);
             link_arm = true;
         } else if (g->xl_slot) {                                      // left through a link slot: its literal

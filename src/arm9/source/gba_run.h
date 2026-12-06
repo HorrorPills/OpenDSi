@@ -13,6 +13,8 @@ typedef struct {
     int stop;
     uint32_t stop_pc;
     uint32_t page_misses;
+    uint32_t state_crc;         // same checksum as GBA_RUN_END / the Mac probe
+    uint32_t min_fps_x10;       // slowest 60-frame window (from frame 120)
     char reason[48];
 } gba_run_result_t;
 

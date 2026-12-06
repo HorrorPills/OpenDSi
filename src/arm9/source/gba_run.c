@@ -31,6 +31,7 @@ typedef struct {
     u32 misses;
     u32 miss_ms;
     u32 t0;
+    u32 win_ms, min_x10;        // 60-frame windows: last end, slowest fps x10
     u32 last_dispcnt;
     u32 dispcnt_logged;
     u32 forced_blank_frames;
@@ -404,6 +405,11 @@ static void on_frame_body(void *ctx, u32 frame)
 #endif
     if (frame % 60 == 0) {
         u32 ms = tm_ms() - r->t0;
+        if (frame >= 120 && ms > r->win_ms) {
+            u32 w = 600000u / (ms - r->win_ms);
+            if (!r->min_x10 || w < r->min_x10) r->min_x10 = w;
+        }
+        r->win_ms = ms;
         TRAPLOG("GBA_FRAME", "frame=%lu real_ms=%lu fps_x10=%lu dispcnt=%04x bldcnt=%04x bldy=%02x "
                 "pc=%08lx instructions=%llu spin_skipped=%llu page_misses=%lu miss_ms=%lu "
                 "render_ms=%lu poll_ms=%lu frame_cb_ms=%lu xl_blocks=%lu xl_ms=%lu",
@@ -741,6 +747,8 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
     out->stop = g->stop;
     out->stop_pc = g->stop_pc;
     out->page_misses = r.misses;
+    out->state_crc = (u32)state_crc(g);
+    out->min_fps_x10 = r.min_x10;
     snprintf(out->reason, sizeof(out->reason), "%s", r.user_stop ? "user_stop" : stop_name(g->stop));
     extern u32 jita_stub_hi;
     { extern void jita_tier_log(void); if (gba_jita_on) jita_tier_log(); }   // NWRAM tier use (release too)
