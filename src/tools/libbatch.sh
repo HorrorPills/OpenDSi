@@ -45,6 +45,7 @@ stop)
     sleep 8     # the DSi reads batch.stop at the end of its 4 s window
     timeout 300 python3 -u src/tools/opendsi.py --wait 200 ping pull:/OpenDSi/logs/batch.tsv:"$OUT/batch.tsv" \
         pull:/OpenDSi/batch.pos:"$OUT/batch.pos" >> "$OUT/stop.log" 2>&1
+    cp "$OUT/batch.tsv" "$OUT/batch_$(date +%Y%m%d_%H%M).tsv"     # keep every pull (a later start empties the SD copy)
     tail -3 "$OUT/stop.log"; wc -l "$OUT/batch.tsv";;
 *) sed -n 2,14p "$0";;
 esac
