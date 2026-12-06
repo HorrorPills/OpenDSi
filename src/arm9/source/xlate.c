@@ -43,7 +43,8 @@ u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through t
 u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
 u32 gba_xlnostmpc;                       // A/B XLNOSTMPC: ARM STM with pc ends the block untranslated (before v107)
 u32 gba_xlnodppc;                        // A/B XLNODPPC: add/sub pc, pc, #imm untranslated (before v112)
-u32 gba_xlnoapoll;                       // A/B XLNOAPOLL: short ARM polling loops translated (before v110)
+u32 gba_xlnoapoll = 1;                   // A/B XLAPOLL (= 0): short ARM polling loops interpreted (v110-v113; DSi: slower, v114 off)
+u32 gba_xlnoaregc;                       // A/B XLNOAREGC: polling loops with a register compare also interpreted (v110-v112)
 u32 gba_xlnosavest;                      // A/B XLNOSAVEST: 8-bit stores to 0x0E through the C I/O helper (before v108)
 u32 gba_xlnovid;                         // A/B XLNOVID: palette/VRAM/OAM accesses through the C I/O helper (before v106)
 u32 gba_xlnoopen;                        // A/B XLNOOPEN: wide SRAM loads and BIOS/unmapped loads leave native code (before v105)
@@ -126,7 +127,8 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlnoopen 0
 #define gba_xlnovid 0
 #define gba_xlnosavest 0
-#define gba_xlnoapoll 0
+#define gba_xlnoapoll 1                // v114: off (DSi v109 -> v110: Millonario 56.0 -> 46.9, Int. Karate 48.5 -> 40.6, M-Type 47.5 -> 40.9)
+#define gba_xlnoaregc 0
 #define gba_xlnodppc 0
 #define gba_xlnostmpc 0
 #define gba_xlnomrs 0                  // v59: on (IRQ-heavy games: BlindJump 73 IRQs per frame, libgba IntrMain: 3 MRS per IRQ); v35 DSi Lazarus (2 IRQs per frame): no gain
@@ -2586,7 +2588,14 @@ static bool aloop_has_work(const u32 *src, int from, int to)
         }
         if ((op & 0x0C000000) == 0x00000000) {                               // data processing
             u32 opc = (op >> 21) & 15;
-            if (opc >= 8 && opc <= 11) continue;                              // TST TEQ CMP CMN
+            if (opc >= 8 && opc <= 11) {                                      // TST TEQ CMP CMN
+                // v113: a register operand = a moving target (Colin McRae Rally 2.0
+                // 02000cb0: cmp r8 (VCOUNT), r7 (line - 1), entered once per line,
+                // ~29 passes): a short wait, cheaper native than an interpreter entry
+                // per line. An immediate (cmp r1, #159: the frame wait) stays here.
+                if (!(op & (1 << 25)) && !gba_xlnoaregc) return true;
+                continue;
+            }
             if (opc == 13 || opc == 15) {                                     // MOV MVN: rd = f(rm)
                 if (!(op & (1 << 25)) && (op & 15) == rd && (op & 0xFF0)) return true;   // shifts itself
                 continue;
