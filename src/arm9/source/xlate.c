@@ -3888,7 +3888,6 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
     str_g(0xE, RC, OFF_DN);
     E(0xE38B0001);                                           // orr r0, r11, #1      (tag: CPSR changed)
     E(0xE8BD8FF0);                                           // pop {r4-r11, pc}
-    e_cap = cap;
 #ifndef XLB_HOST
     {
         // v118: VCOUNT (0x04000006) loads (v120: after the fixed routines, so
@@ -4009,6 +4008,8 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
             IC_InvalidateRange(vr_lit[l], 4);
         }
     }
+    e_cap = cap;                                             // v121: after all fixed code (v120-v121 put the VCOUNT
+                                                             // block and the video helpers past the per-block cap)
     aused = cn;
     ring_lo = aused;
     evict_pos = RING_END;
