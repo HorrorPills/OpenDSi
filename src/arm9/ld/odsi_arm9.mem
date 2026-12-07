@@ -1,0 +1,9 @@
+/* OpenDSi: copy of BlocksDS sys/crts/ds_arm9.mem, modified: region nwram (DSi WRAM-C at 0x03700000) */
+/* SPDX-License-Identifier: MPL-2.0 */
+
+MEMORY {
+	ewram	: ORIGIN = 0x02000000, LENGTH = 4M - 512k
+	dtcm	: ORIGIN = 0x02ff4000, LENGTH = 16K
+	itcm	: ORIGIN = 0x01000000, LENGTH = 32K
+	nwram	: ORIGIN = 0x03700000, LENGTH = 256K   /* DSi WRAM-C (OpenDSi) */
+}
