@@ -43,7 +43,8 @@ u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through t
 u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
 u32 gba_xlnostmpc;                       // A/B XLNOSTMPC: ARM STM with pc ends the block untranslated (before v107)
 u32 gba_xlnodppc;                        // A/B XLNODPPC: add/sub pc, pc, #imm untranslated (before v112)
-u32 gba_xlnoapoll = 1;                   // A/B XLAPOLL (= 0): short ARM polling loops interpreted (v110-v113; DSi: slower, v114 off)
+u32 gba_xlnoapoll;                       // A/B XLNOAPOLL: short ARM polling loops of RAM flags translated (before v115)
+u32 gba_xlapollio;                       // A/B XLAPOLLIO: I/O polling loops also interpreted (v110-v113)
 u32 gba_xlnoaregc;                       // A/B XLNOAREGC: polling loops with a register compare also interpreted (v110-v112)
 u32 gba_xlnosavest;                      // A/B XLNOSAVEST: 8-bit stores to 0x0E through the C I/O helper (before v108)
 u32 gba_xlnovid;                         // A/B XLNOVID: palette/VRAM/OAM accesses through the C I/O helper (before v106)
@@ -127,7 +128,8 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlnoopen 0
 #define gba_xlnovid 0
 #define gba_xlnosavest 0
-#define gba_xlnoapoll 1                // v114: off (DSi v109 -> v110: Millonario 56.0 -> 46.9, Int. Karate 48.5 -> 40.6, M-Type 47.5 -> 40.9)
+#define gba_xlnoapoll 0
+#define gba_xlapollio 0                // v115: I/O polls native (DSi v109 -> v110: Millonario 56.0 -> 46.9, Int. Karate 48.5 -> 40.6, M-Type 47.5 -> 40.9)
 #define gba_xlnoaregc 0
 #define gba_xlnodppc 0
 #define gba_xlnostmpc 0
@@ -2609,6 +2611,92 @@ static bool aloop_has_work(const u32 *src, int from, int to)
     return false;
 }
 
+// v115: the word at a code address (ROM or RAM), for literal pools; false if unknown.
+static bool code_word(const gba_t *g, u32 a, u32 *v)
+{
+    if (a & 3) return false;
+    if ((a >> 24) >= 8) return rom_arm(g, a, v, 1) == 1;
+    u32 maxb;
+    const void *p = src_ptr(g, a, &maxb);
+    if (!p || maxb < 4) return false;
+    *v = *(const u32 *)p;
+    return true;
+}
+
+// v115: the value of register rb at word index 'at' from the code before it
+// (src[from..at), straight-line walk; false = unknown). Forms: mov rb, #imm;
+// ldr rb, [pc, #±imm]; add/sub/orr rb, rb, #imm. Any other write: unknown.
+static bool areg_value(const gba_t *g, const u32 *src, u32 start, int from, int at, u32 rb, u32 *out)
+{
+    bool known = false;
+    u32 v = 0;
+    for (int j = from; j < at; j++) {
+        u32 op = src[j], rd = (op >> 12) & 15, rn = (op >> 16) & 15;
+        if ((op >> 28) == 0xF) { known = false; continue; }
+        bool al = (op >> 28) == 0xE;
+        if ((op & 0x0E000000) == 0x0A000000) {                      // B / BL
+            if ((op & (1 << 24)) && (rb <= 3 || rb == 12 || rb == 14)) known = false;
+            continue;
+        }
+        if ((op & 0x0E000000) == 0x08000000) {                      // LDM / STM
+            if (((op & (1 << 20)) && (op & (1 << rb))) || ((op & (1 << 21)) && rn == rb)) known = false;
+            continue;
+        }
+        if ((op & 0x0C000000) == 0x04000000) {                      // LDR / STR
+            if ((op & (1 << 20)) && rd == rb) {
+                u32 lit;
+                if (al && rn == 15 && !(op & (1 << 25)) && (op & (1 << 24)) && !(op & (1 << 22)) && !(op & (1 << 21)) &&
+                    code_word(g, start + 4 * (u32)j + 8 + ((op & (1 << 23)) ? (op & 0xFFF) : -(op & 0xFFF)), &lit)) { v = lit; known = true; }
+                else known = false;
+            } else if (((op & (1 << 21)) || !(op & (1 << 24))) && rn == rb) known = false;
+            continue;
+        }
+        if ((op & 0x0E000090) == 0x00000090 && (op & 0x60)) {       // halfword / signed
+            if (((op & (1 << 20)) && rd == rb) || (((op & (1 << 21)) || !(op & (1 << 24))) && rn == rb)) known = false;
+            continue;
+        }
+        if ((op & 0x0F0000F0) == 0x00000090 || (op & 0x0F8000F0) == 0x00800090) {   // MUL / MLA / MULL
+            if (((op >> 16) & 15) == rb || rd == rb) known = false;
+            continue;
+        }
+        if ((op & 0x0C000000) == 0x00000000) {                      // data processing
+            u32 opc = (op >> 21) & 15;
+            if (opc >= 8 && opc <= 11) continue;                     // compares
+            if (rd != rb) continue;
+            u32 imm = (op & 0xFF), rot = ((op >> 8) & 15) * 2;
+            imm = rot ? (imm >> rot) | (imm << (32 - rot)) : imm;
+            if (!al || !(op & (1 << 25))) known = false;
+            else if (opc == 13) { v = imm; known = true; }           // MOV
+            else if (rn == rb && known && opc == 4) v += imm;        // ADD
+            else if (rn == rb && known && opc == 2) v -= imm;        // SUB
+            else if (rn == rb && known && opc == 12) v |= imm;       // ORR
+            else known = false;
+            continue;
+        }
+        known = false;                                              // anything else
+    }
+    *out = v;
+    return known;
+}
+
+// v115: does the polling loop src[h..i) read I/O (or memory not known)? A
+// VCOUNT / DISPSTAT poll stays native (the interpreter stops at each line:
+// DSi v110 Millonario 56.0 -> 46.9 fps); a poll of a RAM flag (set by the
+// IRQ handler) goes to the interpreter, which skips to the next event
+// (Digimon Battle Spirit 08011224 ldrb r9, [r8]: DSi v110 58.8 -> 73.2 fps).
+static bool aloop_reads_io(const gba_t *g, const u32 *src, u32 start, int pre, int h, int i)
+{
+    for (int j = h; j < i; j++) {
+        u32 op = src[j], rn = (op >> 16) & 15;
+        bool ld = ((op & 0x0C000000) == 0x04000000 && (op & (1 << 20))) ||
+                  ((op & 0x0E000090) == 0x00000090 && (op & 0x60) && (op & (1 << 20)));
+        if (!ld || rn == 15) continue;
+        u32 v;
+        if (!areg_value(g, src, start, -pre, h, rn, &v) || (v >> 24) == 4 || (v >> 24) >= 8 || (v >> 24) < 2) return true;
+    }
+    return false;
+}
+
 GBA_NW static int scan(const gba_t *g, u32 start, bool thumb, bool rom, const void *src, u32 nunits, bool map)
 {
     int nr = 0;
@@ -2623,7 +2711,8 @@ GBA_NW static int scan(const gba_t *g, u32 start, bool thumb, bool rom, const vo
         // (the loop head may lie before the block: src_pre words there)
         if (k == K_B && !thumb && !gba_xlnoapoll && r->aux < r->pc && r->pc - r->aux <= 32
             && (s32)(r->aux - start) / 4 >= -src_pre
-            && !aloop_has_work((const u32 *)src, (int)((s32)(r->aux - start) / 4), (int)i)) {   // v110: polling loop
+            && !aloop_has_work((const u32 *)src, (int)((s32)(r->aux - start) / 4), (int)i)
+            && (gba_xlapollio || !aloop_reads_io(g, (const u32 *)src, start, src_pre, (int)((s32)(r->aux - start) / 4), (int)i))) {   // v110: polling loop; v115: of RAM only
 #ifdef ODSI_DEV
             static int shownp; if (map && shownp++ < 20) TRAPLOG("XL_APOLL", "start=%08lx b=%08lx head=%08lx nr=%d", (unsigned long)start, (unsigned long)r->pc, (unsigned long)r->aux, nr);
 #endif

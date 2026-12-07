@@ -486,9 +486,9 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnoaregc;
         gba_xlnoaregc = 1;
     }
-    else if (!strcmp(line, "XLAPOLL")) {                 // A/B: short ARM polling loops interpreted (v110-v113)
-        extern u32 gba_xlnoapoll;
-        gba_xlnoapoll = 0;
+    else if (!strcmp(line, "XLAPOLLIO")) {               // A/B: ARM I/O polling loops interpreted too (v110-v113)
+        extern u32 gba_xlapollio;
+        gba_xlapollio = 1;
     }
     else if (!strcmp(line, "XLNOAPOLL")) {               // A/B: short ARM polling loops translated (before v110)
         extern u32 gba_xlnoapoll;
