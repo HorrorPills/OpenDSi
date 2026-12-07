@@ -1,0 +1,31 @@
+backup/
+TEST_ROMS/
+emu/
+*.nds
+!dist/sd/**/*.nds
+build/
+*.elf
+*.map
+*.dump
+.DS_Store
+device_logs/
+secrets/
+src/tools/gbaprobe/gbaprobe
+
+# built from third_party/dswifi_ipv4/build.sh
+third_party/dswifi_ipv4/lib/
+
+# xlbench build outputs
+src/tools/xlbench/xlbench
+src/tools/xlbench/xlbench.dSYM/
+src/tools/xlbench/xlate_host.c
+
+# Private console dumps (BIOS, firmware, NAND): never commit
+DSI_HARWARE_DUMPS/
+DSI_HARDWARE_DUMPS/
+
+# local only
+src/tools/psgtest/psgtest
+LOGO_GRAPHICS/OpenDSi_reddit.png
+GBA_NDS_ROMS_FOR_TESTING/
+CRASH_PHOTOS/

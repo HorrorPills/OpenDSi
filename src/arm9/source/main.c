@@ -1,0 +1,1123 @@
+// OpenDSi main program and console UI. Clean-room code.
+// UI rules: plain text, dark background, no animation, ASD-STE100 labels.
+#include <nds.h>
+#include <fat.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+
+#include "../../common/odsi_shared.h"
+#include "crash.h"
+#include "gba.h"
+#include "gba_run.h"
+#include "../../gbacore/gba.h"
+#include "nds_loader.h"
+#include "net.h"
+#include "telemetry.h"
+
+#define MAX_ENTRIES 512
+#define LIST_ROWS   20
+
+// Directory list: names packed in one heap pool (flag byte 'D'/'F', name,
+// NUL) plus 16-bit offsets. Uses only what the folder needs (was a fixed
+// 512 x 97 byte array, 49.7 KB of BSS).
+static char *dpool;
+static u32 dpool_len, dpool_cap;
+static u16 *doff;
+
+static PrintConsole top, bot;
+
+// One text row on the bottom screen, written straight into the console map
+// (no printf state: safe in the watchdog IRQ, crash.c a7_show).
+void bot_put(int row, const char *s)
+{
+    u16 *map = bot.fontBgMap;
+    if (!map || row < 0 || row > 23) return;
+    for (int x = 0; x < 32 && s[x]; x++) {
+        int c = (unsigned char)s[x];
+        if (c < bot.font.asciiOffset || c >= bot.font.asciiOffset + bot.font.numChars) c = ' ';
+        map[row * 32 + x] = (u16)((bot.fontCurPal << 12) | (c + bot.fontCharOffset - bot.font.asciiOffset));
+    }
+}
+static int n_entries, cursor, scroll;
+static char cwd[256] = "/";
+static char message[160] = "";
+static char pending_run[256] = "";
+
+// ---------------------------------------------------------------- util --
+
+static bool has_ext(const char *n, const char *ext)
+{
+    size_t a = strlen(n), b = strlen(ext);
+    return a > b && !strcasecmp(n + a - b, ext);
+}
+
+static inline const char *ent_name(int i) { return dpool + doff[i] + 1; }
+static inline bool ent_dir(int i) { return dpool[doff[i]] == 'D'; }
+
+static int entry_cmp(const void *a, const void *b)
+{
+    const char *x = dpool + *(const u16 *)a, *y = dpool + *(const u16 *)b;
+    if (*x != *y)
+        return *x == 'D' ? -1 : 1;
+    return strcasecmp(x + 1, y + 1);
+}
+
+static void join(char *out, size_t n, const char *dir, const char *name)
+{
+    snprintf(out, n, "%s%s%s", dir, dir[strlen(dir) - 1] == '/' ? "" : "/", name);
+}
+
+static void set_msg(const char *s)
+{
+    snprintf(message, sizeof(message), "%s", s);
+}
+
+static void read_dir(void)
+{
+    n_entries = 0;
+    dpool_len = 0;
+    cursor = scroll = 0;
+    tm_fs_busy = true;
+    DIR *d = opendir(cwd);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) && n_entries < MAX_ENTRIES) {
+            if (e->d_name[0] == '.')
+                continue;
+            bool dir = e->d_type == DT_DIR;
+            if (!dir && !has_ext(e->d_name, ".nds") && !has_ext(e->d_name, ".gba") &&
+                !has_ext(e->d_name, ".dsi") && !has_ext(e->d_name, ".srl"))
+                continue;
+            size_t len = strlen(e->d_name);
+            if (len > 95) len = 95;
+            if (dpool_len + len + 2 > dpool_cap || dpool_len + len + 2 > 0xFFFF) {
+                u32 cap = dpool_cap ? dpool_cap * 2 : 1024;
+                if (cap > 0x10000) cap = 0x10000;
+                char *np = realloc(dpool, cap);
+                if (!np || dpool_len + len + 2 > cap) break;
+                dpool = np;
+                dpool_cap = cap;
+            }
+            if (!(n_entries & 31)) {
+                u16 *no = realloc(doff, sizeof(u16) * (n_entries + 32));
+                if (!no) break;
+                doff = no;
+            }
+            doff[n_entries++] = (u16)dpool_len;
+            dpool[dpool_len++] = dir ? 'D' : 'F';
+            memcpy(dpool + dpool_len, e->d_name, len);
+            dpool_len += len;
+            dpool[dpool_len++] = 0;
+        }
+        closedir(d);
+    }
+    tm_fs_busy = false;
+    if (n_entries) qsort(doff, n_entries, sizeof(u16), entry_cmp);
+}
+
+// ------------------------------------------------------------- drawing --
+
+static void draw_top(void)
+{
+    consoleSelect(&top);
+    consoleClear();
+    printf("OpenDSi %s\n", ODSI_VERSION);
+    printf("--------------------------------\n");
+    printf("Mode:    %s\n", isDSiMode() ? "DSi" : "DS");
+    printf("SD card: %s\n", tm_sd_ok ? "ready" : "not found");
+    printf("Wi-Fi:   %.22s\n", net_status());
+    printf("Time:    %lu s\n", (unsigned long)(tm_ms() / 1000));
+    printf("\n");
+    printf("A      Start the file\n");
+    printf("B      Go up one folder\n");
+    printf("X      Examine the file\n");
+    printf("Y      Tools\n");
+    printf("L / R  Go up / down one page\n");
+    printf("\n");
+    printf("%.160s\n", message);
+}
+
+static void draw_list(void)
+{
+    consoleSelect(&bot);
+    consoleClear();
+    printf("\x1b[0;0H%.32s\n", cwd);
+    if (n_entries == 0)
+        printf("\nThis folder has no .nds or\n.gba files.\n");
+    if (cursor < scroll)
+        scroll = cursor;
+    if (cursor >= scroll + LIST_ROWS)
+        scroll = cursor - LIST_ROWS + 1;
+    for (int i = scroll; i < n_entries && i < scroll + LIST_ROWS; i++) {
+        printf("%c%c%.29s\n", i == cursor ? '>' : ' ', ent_dir(i) ? '/' : ' ', ent_name(i));
+    }
+    printf("\x1b[23;0H%d/%d", n_entries ? cursor + 1 : 0, n_entries);
+}
+
+static void redraw(void)
+{
+    draw_top();
+    draw_list();
+}
+
+// ------------------------------------------------------------- actions --
+
+// Video: two text consoles. Dark background, light text.
+static void video_init(void)
+{
+    videoSetMode(MODE_0_2D);
+    videoSetModeSub(MODE_0_2D);
+    vramSetBankA(VRAM_A_MAIN_BG);
+    vramSetBankC(VRAM_C_SUB_BG);
+    consoleInit(&top, 3, BgType_Text4bpp, BgSize_T_256x256, 31, 0, true, true);
+    consoleInit(&bot, 3, BgType_Text4bpp, BgSize_T_256x256, 31, 0, false, true);
+    BG_PALETTE[0] = RGB15(2, 2, 3);
+    BG_PALETTE_SUB[0] = RGB15(2, 2, 3);
+}
+
+
+static void run_gba_inner(const char *path, bool examine_only, uint32_t frames);
+static uint32_t play_frames = 0xFFFFFFFF;   // DEV GBAPLAY: frame limit for play mode
+#ifdef ODSI_DEV
+static bool play_wifi_off = false;          // DEV: keep the debug link (WIFIOFF ON to test)
+#else
+static const bool play_wifi_off = true;     // release: radio off while a game runs
+#endif
+
+// SD-heavy work: no Wi-Fi join meanwhile (see net_set_quiet).
+static void run_gba(const char *path, bool examine_only, uint32_t frames)
+{
+    net_set_quiet(true);
+    run_gba_inner(path, examine_only, frames);
+    net_set_quiet(false);
+}
+
+// Autorun AFTERRUN REBOOT (test benches): after a GBAPROBE run the logs are
+// on the SD (gba_run_probe ends the deferred log); then restart instead of
+// net_resume. The ARM7 stopped three times on 2026-11-30 (red bottom screen)
+// in the radio rejoin right after a run (BOOT.LOG: resumed, retry, then
+// nothing), the "join during SD access" freeze class; a fresh boot joins on
+// the tested path. autorun.txt is deleted when read: no second run.
+static bool afterrun_reboot;
+
+// Autorun BATCH <frames> <list>: library test, one ROM per boot. The list
+// (one SD path per line) is read at index /OpenDSi/batch.pos; the index is
+// advanced BEFORE the run, so a ROM that hangs (watchdog restart) is skipped
+// and has no result line. Each run appends one line to logs/batch.tsv:
+// index, state_crc, frames, avg fps x10, slowest 60-frame window x10,
+// stop reason, stop pc, page misses, path. autorun.txt is written again
+// before the run (the next boot goes on). Stop: the Mac pushes
+// /OpenDSi/batch.stop in the 4 s window after the Wi-Fi join.
+#define BATCH_POS ODSI_DIR "/batch.pos"
+#define BATCH_OUT ODSI_DIR "/logs/batch.tsv"
+static int batch_idx = -1;
+static char (*autorun_lines)[256];
+static int autorun_n;
+static void batch_result(const char *path, const gba_run_result_t *r)
+{
+    FILE *f = fopen(BATCH_OUT, "a");
+    if (!f) return;
+    // profile columns (per mille of the DSi samples): phases interp/native/xl/transl/halt/sync/frame/sd/other,
+    // PC regions itcm (C hot path + stubs) / arena (translated) / main RAM (C) / other
+    extern u32 gbav_phase_hist[16], gbav_pc_itcm[64], gbav_pc_arena, gbav_pc_main, gbav_pc_other;
+    u32 *h = gbav_phase_hist, pt = 0, it = 0;
+    for (int i = 0; i < 9; i++) pt += h[i];
+    for (int i = 0; i < 64; i++) it += gbav_pc_itcm[i];
+    u32 ct = it + gbav_pc_arena + gbav_pc_main + gbav_pc_other;
+    if (!pt) pt = 1;
+    if (!ct) ct = 1;
+    fprintf(f, "%d\t%08lx\t%lu\t%lu\t%lu\t%s\t%08lx\t%lu\t%s\t%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\t%lu,%lu,%lu,%lu\n", batch_idx, (unsigned long)r->state_crc,
+            (unsigned long)r->frames, (unsigned long)r->fps_x10, (unsigned long)r->min_fps_x10, r->reason,
+            (unsigned long)r->stop_pc, (unsigned long)r->page_misses, path,
+            (unsigned long)(h[1] * 1000 / pt), (unsigned long)(h[2] * 1000 / pt), (unsigned long)(h[3] * 1000 / pt),
+            (unsigned long)(h[4] * 1000 / pt), (unsigned long)(h[5] * 1000 / pt), (unsigned long)(h[6] * 1000 / pt),
+            (unsigned long)(h[7] * 1000 / pt), (unsigned long)(h[8] * 1000 / pt), (unsigned long)(h[0] * 1000 / pt),
+            (unsigned long)(it * 1000 / ct), (unsigned long)(gbav_pc_arena * 1000 / ct),
+            (unsigned long)(gbav_pc_main * 1000 / ct), (unsigned long)(gbav_pc_other * 1000 / ct));
+    fclose(f);
+}
+static void afterrun_restart(bool ok);
+static void batch_step(uint32_t frames, const char *list)
+{
+    for (uint32_t t = tm_ms(); tm_ms() - t < 4000;) {    // stop window: the Mac may push batch.stop
+        cothread_yield_irq(IRQ_VBLANK);
+        net_poll();
+        crash_main_beat++;
+    }
+    struct stat st;
+    if (stat(ODSI_DIR "/batch.stop", &st) == 0) {
+        remove(ODSI_DIR "/batch.stop");
+        BOOTLOG("BATCH_STOP", "by=batch.stop");
+        return;
+    }
+    int pos = 0;
+    FILE *f = fopen(BATCH_POS, "r");
+    if (f) { if (fscanf(f, "%d", &pos) != 1) pos = 0; fclose(f); }
+    char path[256] = "";
+    FILE *l = fopen(list, "r");
+    if (!l) { BOOTLOG("BATCH_DONE", "err=no_list list=%s", list); return; }
+    for (int i = 0; i <= pos && fgets(path, sizeof(path), l); i++)
+        if (i == pos) goto found;
+    fclose(l);
+    remove(BATCH_POS);
+    BOOTLOG("BATCH_DONE", "count=%d", pos);
+    return;
+found:
+    fclose(l);
+    for (size_t k = strlen(path); k && (path[k - 1] == '\n' || path[k - 1] == '\r');) path[--k] = 0;
+    f = fopen(BATCH_POS, "w");
+    if (f) { fprintf(f, "%d\n", pos + 1); fclose(f); }
+    f = fopen(ODSI_DIR "/autorun.txt", "w");                 // the next boot goes on with the next ROM
+    if (f) { for (int k = 0; k < autorun_n; k++) fprintf(f, "%s\n", autorun_lines[k]); fclose(f); }
+    BOOTLOG("BATCH_ITEM", "idx=%d path=%s", pos, path);
+    tm_flush();
+    batch_idx = pos;
+    afterrun_reboot = true;
+    run_gba(path, false, frames);
+    afterrun_restart(false);                                 // header check failed etc.: next ROM
+}
+
+static void afterrun_restart(bool ok)
+{
+    BOOTLOG("AFTERRUN", "reboot ok=%d", ok);
+    tm_flush();
+    for (int i = 0; i < 4; i++) {
+        systemReboot();
+        for (uint32_t t = tm_ms(); tm_ms() - t < 5000;) {
+            crash_main_beat++;
+            swiWaitForVBlank();
+        }
+        BOOTLOG("AFTERRUN", "reboot_retry try=%d", i + 1);
+        tm_flush();
+    }
+    while (1)
+        swiWaitForVBlank();
+}
+
+static void run_gba_inner(const char *path, bool examine_only, uint32_t frames)
+{
+    set_msg("Examine the GBA file. Wait.");
+    draw_top();
+    gba_result_t g;
+    // Radio off before the analysis reads the SD card: a DSi stop (2026-11-28
+    // 19:53) froze after GBA_ANALYSIS_DONE with the radio still on.
+    if (!examine_only && play_wifi_off) net_pause();
+    gba_analyze(path, &g);
+    if (examine_only) {
+        net_resume();
+        snprintf(message, sizeof(message),
+                 "GBA %.4s %luKB save=%s\nRAM fit=%s\nCore run: not started\n%s",
+                 g.code, (unsigned long)(g.size / 1024), g.save_type,
+                 g.rom_fits ? "yes" : "no (paging)",
+                 "Push A to run the core.");
+        return;
+    }
+    int st = g.save_found ? gba_save_type_from_tag(g.save_tag) : GBA_SAVE_NONE;
+    gba_cart_rtc = g.rtc;
+    gba_run_result_t r;
+    bool ok;
+    if (frames) {                                       // test run (autorun GBAPROBE)
+        set_msg("Run the GBA core. Push B to stop.");
+        draw_top();
+        if (play_wifi_off) net_pause();                 // no Wi-Fi next to SD reads (ARM7 freeze class)
+        ok = gba_run_probe(path, frames, st, &r);
+        if (batch_idx >= 0) batch_result(path, &r);
+        if (afterrun_reboot) afterrun_restart(ok);      // test runs: restart, no radio rejoin (does not return)
+        net_resume();
+    } else {                                            // play
+        set_msg("Exit: hold L+R+START+SELECT.");
+        draw_top();
+        if (play_wifi_off) net_pause();
+        ok = gba_play(path, st, play_frames, &r);
+        // The save and the logs are on the SD now (run_common: save_flush,
+        // tm_defer). With the radio off during the game, restart instead of the
+        // radio rejoin (the ARM7 stops seen 2026-11-30 came in that rejoin).
+        if (play_wifi_off) afterrun_restart(ok);
+        net_resume();
+    }
+    video_init();
+    snprintf(message, sizeof(message),
+             "GBA %.4s core run: %s\nFrames %lu in %lu ms\nSpeed %lu.%lu fps (GBA: 59.7)\nStop: %s",
+             g.code, ok ? "OK" : "STOP", (unsigned long)r.frames, (unsigned long)r.real_ms,
+             (unsigned long)(r.fps_x10 / 10), (unsigned long)(r.fps_x10 % 10), r.reason);
+}
+
+static void run_file(const char *path, bool examine_only)
+{
+    if (has_ext(path, ".gba")) {
+        run_gba(path, examine_only, 0);                 // 0 = play
+        return;
+    }
+    nds_result_t r;
+    set_msg(examine_only ? "Examine the file. Wait." : "Load the file. Wait.");
+    draw_top();
+    bool ok = nds_boot(path, examine_only, &r);
+    if (examine_only && ok) {
+        snprintf(message, sizeof(message),
+                 "%.4s unit=%02x %s\nRead %lu KB in %lu ms.\nThe file is ready to start.",
+                 r.gamecode, r.unitcode, r.retail ? "retail" : "homebrew",
+                 (unsigned long)(r.bytes / 1024), (unsigned long)r.stage_ms);
+        if (r.retail)
+            strncat(message, "\nRetail: no card patch.", sizeof(message) - strlen(message) - 1);
+    } else {
+        snprintf(message, sizeof(message), "Start failed.\nStage: %s\nCause: %s",
+                 r.stage, r.reason);
+    }
+}
+
+static void net_run_request(const char *path)
+{
+    // Called from the net handler. Run after the handler returns.
+    snprintf(pending_run, sizeof(pending_run), "%s", path);
+}
+
+static void tools_menu(void)
+{
+    static const char *items[] = {
+        "Capture screen state",
+        "Test: ARM9 undefined instr.",
+        "Test: ARM9 data abort",
+        "Test: ARM7 exception",
+        "Test: main loop hang",
+        "Close this menu",
+    };
+    const int n = sizeof(items) / sizeof(items[0]);
+    int sel = 0;
+    while (1) {
+        consoleSelect(&bot);
+        consoleClear();
+        printf("Tools\n\n");
+        for (int i = 0; i < n; i++)
+            printf("%c %s\n", i == sel ? '>' : ' ', items[i]);
+        printf("\nA: select   B: close\n");
+        cothread_yield_irq(IRQ_VBLANK);   // lets the Wi-Fi thread run
+        scanKeys();
+        net_poll();
+        crash_poll();
+        int k = keysDown();
+        if (k & KEY_UP) sel = (sel + n - 1) % n;
+        if (k & KEY_DOWN) sel = (sel + 1) % n;
+        if (k & KEY_B) return;
+        if (k & KEY_A) {
+            switch (sel) {
+            case 0: tm_capture_screen_state("user"); set_msg("Screen state is in TRAP.LOG."); return;
+            case 1: crash_test_arm9(0); break;
+            case 2: crash_test_arm9(1); break;
+            case 3: fifoSendValue32(ODSI_FIFO, ODSI_CMD_CRASHTEST);
+                    set_msg("ARM7 test sent. See CRASH.LOG."); return;
+            case 4: crash_test_hang(); break;
+            default: return;
+            }
+        }
+    }
+}
+
+// One-shot command file for tests: /OpenDSi/autorun.txt
+// One command per line, run in order. The file is deleted first, so a crash
+// or a RUN cannot repeat it on the next boot.
+//   RUN <path> | EXAMINE <path> | CRASH <arm9undef|arm9abort|arm7|hang>
+void bench_run(void);
+void bench2_run(void);
+void bench3_run(void);
+void gba_core_bench(void);
+void gba_jit_poc(void);
+extern bool gba_jita_on;
+
+static void volume_set(u32 pct, bool save);
+static void autorun_one(const char *line)
+{
+    BOOTLOG("AUTORUN", "cmd=\"%s\"", line);
+    if (!strncmp(line, "RUN ", 4))
+        run_file(line + 4, false);
+    else if (!strncmp(line, "EXAMINE ", 8))
+        run_file(line + 8, true);
+#ifdef ODSI_DEV
+    else if (!strcmp(line, "BENCH"))
+        bench_run();
+    else if (!strcmp(line, "BENCH2"))
+        bench2_run();
+    else if (!strcmp(line, "BENCH3"))
+        bench3_run();
+    else if (!strcmp(line, "CORE_BENCH"))
+        gba_core_bench();
+    else if (!strcmp(line, "JIT_POC"))
+        gba_jit_poc();
+    else if (!strcmp(line, "WIFIOFF ON"))
+        play_wifi_off = true;
+    else if (!strcmp(line, "WIFIOFF OFF"))
+        play_wifi_off = false;
+    else if (!strcmp(line, "XLNOTIME")) {
+        extern u32 gba_xlnotime;
+        gba_xlnotime = 1;
+    }
+    else if (!strcmp(line, "XLM4AKEEP")) {               // A/B: MP2K checks stay on in runs without that mixer (old)
+        extern u32 gba_xlm4akeep;
+        gba_xlm4akeep = 1;
+    }
+    else if (!strcmp(line, "SPINOLD8")) {                // A/B: spin skip re-detection after memory-only changes as before v86
+        extern u32 gba_spin_old8;
+        gba_spin_old8 = 1;
+    }
+    else if (!strcmp(line, "NOIRQHLE")) {                // A/B: the interpreter runs the BIOS IRQ stub (before v93)
+        extern u32 gba_noirqhle;
+        gba_noirqhle = 1;
+    }
+    else if (!strcmp(line, "XLNOLDPC")) {                // A/B: ARM LDR pc untranslated (before v95)
+        extern u32 gba_xlnoldpc;
+        gba_xlnoldpc = 1;
+    }
+    else if (!strcmp(line, "XLNOSTMPC")) {               // A/B: ARM STM with pc untranslated (before v107)
+        extern u32 gba_xlnostmpc;
+        gba_xlnostmpc = 1;
+    }
+    else if (!strcmp(line, "SPINNOVBL2")) {              // A/B: the adds/ands/cmp VBlank wait uses the general skip (before v111)
+        extern u32 gba_spin_novbl2;
+        gba_spin_novbl2 = 1;
+    }
+    else if (!strcmp(line, "XLNODPPC")) {                // A/B: add/sub pc, pc, #imm untranslated (before v112)
+        extern u32 gba_xlnodppc;
+        gba_xlnodppc = 1;
+    }
+    else if (!strcmp(line, "XLNOVCF")) {                 // A/B: VCOUNT loads through the full I/O helper (before v117)
+        extern u32 gba_xlnovcf;
+        gba_xlnovcf = 1;
+    }
+    else if (!strcmp(line, "XLNODPIPC")) {               // A/B: op pc, Rn, #imm untranslated (before v121)
+        extern u32 gba_xlnodpipc;
+        gba_xlnodpipc = 1;
+    }
+    else if (!strcmp(line, "XLNOVRNG")) {                // A/B: palette/VRAM/OAM range accesses miss (before v121)
+        extern u32 gba_xlnovrng;
+        gba_xlnovrng = 3;
+    }
+    else if (!strcmp(line, "XLNOVRNGL")) { extern u32 gba_xlnovrng; gba_xlnovrng = 1; }   // A/B: loads only
+    else if (!strcmp(line, "XLNOVRNGS")) { extern u32 gba_xlnovrng; gba_xlnovrng = 2; }   // A/B: stores only
+    else if (!strcmp(line, "XLNOAREGC")) {               // A/B: ARM polling loops with a register compare interpreted (v110-v112)
+        extern u32 gba_xlnoaregc;
+        gba_xlnoaregc = 1;
+    }
+    else if (!strcmp(line, "XLAPOLLIO")) {               // A/B: ARM I/O polling loops interpreted too (v110-v113)
+        extern u32 gba_xlapollio;
+        gba_xlapollio = 1;
+    }
+    else if (!strcmp(line, "XLNOAPOLL")) {               // A/B: short ARM polling loops translated (before v110)
+        extern u32 gba_xlnoapoll;
+        gba_xlnoapoll = 1;
+    }
+    else if (!strcmp(line, "XLNOSAVEST")) {              // A/B: 8-bit 0x0E stores through the C I/O helper (before v108)
+        extern u32 gba_xlnosavest;
+        gba_xlnosavest = 1;
+    }
+    else if (!strcmp(line, "XLNOVID")) {                 // A/B: palette/VRAM/OAM through the C I/O helper (before v106)
+        extern u32 gba_xlnovid;
+        gba_xlnovid = 1;
+    }
+    else if (!strcmp(line, "XLNOOPEN")) {                // A/B: wide SRAM / BIOS / unmapped loads leave native code (before v105)
+        extern u32 gba_xlnoopen;
+        gba_xlnoopen = 1;
+    }
+    else if (!strcmp(line, "XLNOBUSPC")) {               // A/B: native slow reads do not set bus_pc (before v103)
+        extern u32 gba_xlnobuspc;
+        gba_xlnobuspc = 1;
+    }
+    else if (!strcmp(line, "XLNOLDMPC")) {               // A/B: ARM LDM with pc untranslated (before v102)
+        extern u32 gba_xlnoldmpc;
+        gba_xlnoldmpc = 1;
+    }
+    else if (!strcmp(line, "XLNOBXPC")) {                // A/B: Thumb BX pc untranslated (before v94)
+        extern u32 gba_xlnobxpc;
+        gba_xlnobxpc = 1;
+    }
+    else if (!strcmp(line, "XLBADKEEP")) {               // A/B: refusals of RAM code are permanent (before v92)
+        extern u32 gba_xlbadkeep;
+        gba_xlbadkeep = 1;
+    }
+    else if (!strcmp(line, "XLNODYNA")) {                // A/B: ARM dynamic exits always return to xlate_enter (before v100)
+        extern u32 gba_xlnodyna;
+        gba_xlnodyna = 1;
+    }
+    else if (!strcmp(line, "XLNOCABX")) {                // A/B: conditional ARM BX / MOV pc untranslated (before v91)
+        extern u32 gba_xlnocabx;
+        gba_xlnocabx = 1;
+    }
+    else if (!strcmp(line, "XLMISSRETRY")) {             // A/B: block entry at a missed instruction (before v90)
+        extern u32 gba_xlmissretry;
+        gba_xlmissretry = 1;
+    }
+    else if (!strcmp(line, "XLNOBLSUF")) {               // A/B: lone BL low half untranslated (before v89)
+        extern u32 gba_xlnoblsuf;
+        gba_xlnoblsuf = 1;
+    }
+    else if (!strcmp(line, "XLNOROMLDM")) {              // A/B: range loads from ROM miss (before v88)
+        extern u32 gba_xlnoromldm;
+        gba_xlnoromldm = 1;
+    }
+    else if (!strcmp(line, "XLNOINPP")) {                // A/B: SP PUSH/POP in ROM blocks call the range stub (before M2c)
+        extern u32 gba_xlnoinpp;
+        gba_xlnoinpp = 1;
+    }
+    else if (!strcmp(line, "XLNOKIO")) {                 // A/B: KEYINPUT loads through the C I/O helper (before M2b)
+        extern u32 gba_xlnokio;
+        gba_xlnokio = 1;
+    }
+    else if (!strcmp(line, "XLNOROMARM")) {              // A/B: ARM code in ROM stays interpreted (before M1)
+        extern u32 gba_xlnoromarm;
+        gba_xlnoromarm = 1;
+    }
+    else if (!strcmp(line, "XLNOASTATE")) {              // A/B: ARM BX / MOV pc / MSR CPSR and Thumb BX to ARM leave native code (old)
+        extern u32 gba_xlnoastate;
+        gba_xlnoastate = 1;
+    }
+    else if (!strcmp(line, "XLNOCONDM")) {               // A/B: conditional ARM LDM/STM leave native code (old)
+        extern u32 gba_xlnocondm;
+        gba_xlnocondm = 1;
+    }
+    else if (!strcmp(line, "XLNOMSRS")) {                // A/B: MSR SPSR leaves native code (old)
+        extern u32 gba_xlnomsrs;
+        gba_xlnomsrs = 1;
+    }
+    else if (!strcmp(line, "XLNOALINK")) {               // A/B: ARM RAM blocks are not linked (old)
+        extern u32 gba_xlnoalink;
+        gba_xlnoalink = 1;
+    }
+    else if (!strcmp(line, "XLNOLOOPSTOP")) {            // A/B: ARM RAM store loops do not end the block (old)
+        extern u32 gba_xlnoloopstop;
+        gba_xlnoloopstop = 1;
+    }
+    else if (!strcmp(line, "XLNOSELFC")) {               // A/B: self-updating registers are not loop counters (old)
+        extern u32 gba_xlnoselfc;
+        gba_xlnoselfc = 1;
+    }
+    else if (!strcmp(line, "XLNOMOVPC")) {               // A/B: Thumb MOV/ADD pc, Rm leave native code (old)
+        extern u32 gba_xlnomovpc;
+        gba_xlnomovpc = 1;
+    }
+    else if (!strcmp(line, "XLNOFWDSTOP")) {             // A/B: old scan rule past unconditional forward branches
+        extern u32 gba_xlnofwdstop;
+        gba_xlnofwdstop = 1;
+    }
+    else if (!strcmp(line, "XLNOVAR")) {                 // A/B: no saved translations of changing blocks (old)
+        extern u32 gba_xlnovar;
+        gba_xlnovar = 1;
+    }
+    else if (!strcmp(line, "XLSMCNATIVE")) {             // A/B: always translate changed code again (old)
+        extern u32 gba_xlsmcnative;
+        gba_xlsmcnative = 1;
+    }
+    else if (!strcmp(line, "XLNOTKN")) {                 // A/B: no per-K credit helpers (old)
+        extern u32 gba_xlnotkn;
+        gba_xlnotkn = 1;
+    }
+    else if (!strcmp(line, "XLMRS")) {                   // A/B: MRS inside ARM blocks (v35)
+        extern u32 gba_xlnomrs;
+        gba_xlnomrs = 0;
+    }
+    else if (!strcmp(line, "XLRAMCHAIN")) {              // A/B: short RAM Thumb blocks that end in a branch
+        extern u32 gba_xlramchain;
+        gba_xlramchain = 1;
+    }
+    else if (!strcmp(line, "HBLINEEND")) {               // A/B: HBlank-DMA scenes stop at every line end (old scheduling)
+        extern u32 gba_hb_lineend;
+        gba_hb_lineend = 1;
+    }
+    else if (!strcmp(line, "HBALL")) {                   // A/B: HBlank-DMA scenes keep events in blanking (old)
+        extern u32 gba_hb_allines;
+        gba_hb_allines = 1;
+    }
+    else if (!strcmp(line, "EVWIDE")) {                  // A/B: every I/O write clears the next-event cache
+        extern u32 gba_evcache_wide;
+        gba_evcache_wide = 1;
+    }
+    else if (!strcmp(line, "EVNOCACHE")) {               // A/B: next event always computed in full
+        extern u32 gba_evcache_off;
+        gba_evcache_off = 1;
+    }
+    else if (!strcmp(line, "SYNCALL")) {                 // test: every HBlank and line end is an event (results must not change)
+        extern u32 gba_sync_all;
+        gba_sync_all = 1;
+    }
+    else if (!strcmp(line, "DMASLOW")) {                 // A/B: DMA without the contiguous copy path
+        extern u32 gba_dma_slow;
+        gba_dma_slow = 1;
+    }
+    else if (!strncmp(line, "ROMSLOTS ", 9)) {           // test: ROM cache limited to n 64 KB pages (page misses)
+        extern u32 gba_romslots;
+        gba_romslots = (u32)atoi(line + 9);
+    }
+    else if (!strcmp(line, "NOTSKIP")) {                 // A/B: timer delay loops run every pass
+        extern u32 gba_spin_notimer;
+        gba_spin_notimer = 1;
+    }
+    else if (!strcmp(line, "XLNORESUME")) {              // A/B: no native resume after a break
+        extern u32 gba_jit_noresume;
+        gba_jit_noresume = 1;
+    }
+    else if (!strcmp(line, "XLSEGALL")) {                // A/B: budget check at every label (old)
+        extern u32 gba_xlsegall;
+        gba_xlsegall = 1;
+    }
+    else if (!strcmp(line, "M4AC")) {                    // A/B: the native mixer in C, not assembly
+        extern u32 gba_m4a_c;
+        gba_m4a_c = 1;
+    }
+    else if (!strcmp(line, "EVNOSPLIT")) {               // A/B: old next-event cache (no HBlank split, FIFO writes sync)
+        extern u32 gba_ev_nosplit;
+        gba_ev_nosplit = 1;
+    }
+    else if (!strcmp(line, "XLTSEGINL")) {               // A/B: prefetch-credit updates inline (off: DSi -2.9 %, I-cache)
+        extern u32 gba_xltseginl;
+        gba_xltseginl = 1;
+    }
+    else if (!strcmp(line, "XLNOTSEGINL")) {             // prefetch-credit updates through the helper calls (default)
+        extern u32 gba_xltseginl;
+        gba_xltseginl = 0;
+    }
+    else if (!strcmp(line, "XLNOWG")) {                  // A/B: RAM blocks compare their source at every entry (old)
+        extern u32 gba_xlnowg;
+        gba_xlnowg = 1;
+    }
+    else if (!strcmp(line, "XLWGCHECK")) {               // test: compare anyway; count blocks the page marks call unchanged but are not
+        extern u32 gba_xlwgcheck;
+        gba_xlwgcheck = 1;
+    }
+    else if (!strncmp(line, "XLSEG ", 6)) {              // A/B: worst-case cycles between budget checks (default 128)
+        extern u32 gba_xlseg;
+        u32 v = (u32)atoi(line + 6);
+        if (v >= 16 && v <= 128) gba_xlseg = v;
+    }
+    else if (!strncmp(line, "XLCAREFULN ", 11)) {        // A/B: careful copy length in instructions (default 32)
+        extern u32 gba_xlcarefuln;
+        u32 v = (u32)atoi(line + 11);
+        if (v >= 2 && v <= 255) gba_xlcarefuln = v;
+    }
+    else if (!strcmp(line, "XLCAREFUL")) {               // A/B: careful copies of declined blocks (off by default: slower)
+        extern u32 gba_xlcareful;
+        gba_xlcareful = 1;
+    }
+    else if (!strcmp(line, "XLNOCAREFUL")) {             // A/B: no careful copies (declined blocks interpreted to the event)
+        extern u32 gba_xlnocareful;
+        gba_xlnocareful = 1;
+    }
+    else if (!strcmp(line, "M4AV1")) {                   // A/B: the native mixer without its m = 1 fast path
+        extern u32 gba_m4a_v1;
+        gba_m4a_v1 = 1;
+    }
+    else if (!strcmp(line, "M4AVERIFY")) {               // test: assembly and C compared every call
+        extern u32 gba_m4a_verify;
+        gba_m4a_verify = 1;
+    }
+    else if (!strcmp(line, "XLNOTIRQ")) {                // A/B: IRQ timer starts/stops leave native code (old)
+        extern u32 gba_xlnotirq;
+        gba_xlnotirq = 1;
+    }
+    else if (!strcmp(line, "XLNOMULPAIR")) {             // A/B: every MUL computes its own m cycles
+        extern u32 gba_xlnomulpair;
+        gba_xlnomulpair = 1;
+    }
+    else if (!strcmp(line, "XLM4A")) {                   // A/B: the native sound mixer loop (off by default: no DSi gain)
+        extern u32 gba_xlm4a;
+        gba_xlm4a = 1;
+    }
+    else if (!strcmp(line, "XLNOPEND")) {                // A/B: chain lookups never displace a translated block (old)
+        extern u32 gba_xlnopend;
+        gba_xlnopend = 1;
+    }
+    else if (!strcmp(line, "XLNODT")) {                  // A/B: no shared table for dynamic exits (old)
+        extern u32 gba_xlnodt;
+        gba_xlnodt = 1;
+    }
+    else if (!strcmp(line, "XLNOIOX")) {                 // A/B: VCOUNT loads and DMA address stores leave native code (old)
+        extern u32 gba_xlnoiox;
+        gba_xlnoiox = 1;
+    }
+    else if (!strcmp(line, "XLTXARENA")) {               // A/B: the shared Thumb entry/exit in the arena, not ITCM (old)
+        extern u32 gba_xltxarena;
+        gba_xltxarena = 1;
+    }
+    else if (!strcmp(line, "XLTIER")) {                  // A/B: hot blocks move to a DSi NWRAM code tier (WRAM-B)
+        extern u32 gba_xltier;
+        gba_xltier = 1;
+    }
+    else if (!strcmp(line, "M4AOLD")) {                  // A/B: with XLM4A, the old wrapper m4a_exec (not gba_m4a_fast)
+        extern u32 gba_m4aold;
+        gba_m4aold = 1;
+    }
+    else if (!strcmp(line, "XLNOM4A")) {                 // A/B: the sound mixer loop translated, not native
+        extern u32 gba_xlnom4a;
+        gba_xlnom4a = 1;
+    }
+    else if (!strcmp(line, "XLNOIO")) {                  // A/B: I/O, video and save accesses leave the block (old)
+        extern u32 gba_xlnoio;
+        gba_xlnoio = 1;
+    }
+    else if (!strcmp(line, "XLOLDCHK")) {                // A/B: budget check with two branches (old)
+        extern u32 gba_xloldchk;
+        gba_xloldchk = 1;
+    }
+    else if (!strcmp(line, "XLSTUBMAIN")) {              // test: memory stubs in main RAM (ITCM-full fallback)
+        extern u32 gba_xlstubmain;
+        gba_xlstubmain = 1;
+    }
+    else if (!strcmp(line, "XLNOFE2")) {                 // A/B: no RAM front-ends (prefetch loads/stores, IWRAM stores)
+        extern u32 gba_xlnofe2;
+        gba_xlnofe2 = 1;
+    }
+    else if (!strcmp(line, "XLTSEG1")) {                 // A/B: one credit helper (no short helpers)
+        extern u32 gba_xltseg1;
+        gba_xltseg1 = 1;
+    }
+    else if (!strcmp(line, "XLNOLDF")) {                 // A/B: no fast load front-ends (guessed region)
+        extern u32 gba_xlnoldf;
+        gba_xlnoldf = 1;
+    }
+    else if (!strcmp(line, "XLMTAB")) {                  // A/B: MUL m cycles by table load (old code)
+        extern u32 gba_xlmtab;
+        gba_xlmtab = 1;
+    }
+    else if (!strcmp(line, "XLNOLOOPW")) {               // A/B: register allocation without loop weights
+        extern u32 gba_xlnoloopw;
+        gba_xlnoloopw = 1;
+    }
+    else if (!strcmp(line, "XLNODYN")) {                 // A/B: no inline cache at dynamic exits
+        extern u32 gba_xlnodyn;
+        gba_xlnodyn = 1;
+    }
+    else if (!strcmp(line, "XLNOLINK")) {
+        extern u32 gba_xlnolink;
+        gba_xlnolink = 1;
+    }
+    else if (!strncmp(line, "XLDUMP ", 7)) {
+        extern u32 gba_xldump;
+        gba_xldump = (u32)strtoul(line + 7, NULL, 16);
+    }
+    else if (!strncmp(line, "XLVERIFY", 8)) {               // XLVERIFY [from_frame]
+        extern u32 gba_xlverify;
+        gba_xlverify = line[8] == ' ' ? (u32)atoi(line + 9) : 1;
+        if (!gba_xlverify) gba_xlverify = 1;
+    }
+    else if (!strcmp(line, "MAINSTACK")) {
+        extern bool gba_main_stack;
+        gba_main_stack = true;
+    }
+    else if (!strncmp(line, "XLHOT ", 6)) {
+        extern u32 gba_xl_thr;
+        gba_xl_thr = (u32)atoi(line + 6);
+    }
+    else if (!strncmp(line, "XLMASK ", 7)) {
+        extern u32 xl_mask;
+        xl_mask = (u32)atoi(line + 7);
+    }
+    else if (!strncmp(line, "IPROF ", 6)) {
+        char *sp = strchr(line + 6, ' ');
+        gba_iprof_lo = (uint32_t)atoi(line + 6);
+        gba_iprof_hi = sp ? (uint32_t)atoi(sp + 1) : gba_iprof_lo + 60;
+        char *sp2 = sp ? strchr(sp + 1, ' ') : NULL;
+        if (sp2) { extern uint32_t gba_iprof_win; gba_iprof_win = (uint32_t)strtoul(sp2 + 1, NULL, 16); }
+    }
+    else if (!strncmp(line, "TRACEW ", 7)) {
+        char *sp = strchr(line + 7, ' ');
+        gba_tr_lo = (uint32_t)atoi(line + 7);
+        gba_tr_hi = sp ? (uint32_t)atoi(sp + 1) : gba_tr_lo;
+    }
+    else if (!strncmp(line, "EWDUMP ", 7)) {
+        extern u32 gba_ewdump;
+        gba_ewdump = (u32)atoi(line + 7);
+    }
+    else if (!strncmp(line, "IWDUMP ", 7))
+        gba_iwdump = (uint32_t)atoi(line + 7);
+    else if (!strncmp(line, "MEMHASH2 ", 9)) {
+        char *sp = strchr(line + 9, ' ');
+        gba_mh_lo = (uint32_t)atoi(line + 9);
+        gba_mh_hi = sp ? (uint32_t)atoi(sp + 1) : gba_mh_lo;
+    }
+    else if (!strcmp(line, "MEMHASH"))
+        gba_memhash = true;
+    else if (!strcmp(line, "NOSAVE"))
+        gba_no_save = true;
+    else if (!strncmp(line, "CRASHAT ", 8)) {            // DEV test: a data abort in the frame callback of GBA frame n
+        extern u32 gba_crash_at;
+        gba_crash_at = (u32)atoi(line + 8);
+    }
+    else if (!strncmp(line, "SHOTS ", 6)) {
+        static char sh[128];
+        snprintf(sh, sizeof(sh), ",%s,", line + 6);
+        gba_shot_frames = sh;
+    }
+    else if (!strncmp(line, "GBAPLAY ", 8)) {         // GBAPLAY <frames> <path>
+        char *sp = strchr(line + 8, ' ');
+        if (sp) {
+            play_frames = (uint32_t)atoi(line + 8);
+            run_gba(sp + 1, false, 0);
+            play_frames = 0xFFFFFFFF;
+        }
+    }
+    else if (!strcmp(line, "JITA OFF"))
+        gba_jita_on = false;
+    else if (!strcmp(line, "JITA ON"))
+        gba_jita_on = true;
+#endif
+    else if (!strcmp(line, "AFTERRUN REBOOT"))          // test runs: restart after GBAPROBE (no radio rejoin); release too
+        afterrun_reboot = true;
+    else if (!strncmp(line, "VOLUME ", 7)) {             // sound volume in percent (saved: /OpenDSi/volume.cfg)
+        volume_set((u32)atoi(line + 7), true);
+    }
+    else if (!strncmp(line, "PCPHASE ", 8)) {           // pc samples only in one phase (GBA_PH_* + 1; release too)
+        extern uint32_t gbav_pc_phase;
+        gbav_pc_phase = (uint32_t)strtoul(line + 8, NULL, 10);
+    }
+    else if (!strncmp(line, "PCWIN ", 6)) {             // sample the pc only in GBA frames [lo, hi) (release builds too)
+        extern uint32_t gbav_pc_lo, gbav_pc_hi;
+        gbav_pc_lo = (uint32_t)strtoul(line + 6, NULL, 10);
+        const char *sp = strchr(line + 6, ' ');
+        gbav_pc_hi = sp ? (uint32_t)strtoul(sp + 1, NULL, 10) : 0;
+    }
+    else if (!strncmp(line, "KEYS ", 5)) {               // scripted buttons (benchmarks; release builds too)
+        static char ks[256];
+        snprintf(ks, sizeof(ks), "%s", line + 5);
+        gba_key_script = ks;
+    }
+    else if (!strncmp(line, "BATCH ", 6)) {             // BATCH <frames> <list path> (release too)
+        char *sp = strchr(line + 6, ' ');
+        if (sp) batch_step((uint32_t)atoi(line + 6), sp + 1);
+    }
+    else if (!strncmp(line, "GBAPROBE ", 9)) {
+        // GBAPROBE <frames> <path>
+        char *sp = strchr(line + 9, ' ');
+        if (sp)
+            run_gba(sp + 1, false, (uint32_t)atoi(line + 9));
+    }
+    else if (!strcmp(line, "CRASH arm9undef"))
+        crash_test_arm9(0);
+    else if (!strcmp(line, "CRASH arm9abort"))
+        crash_test_arm9(1);
+    else if (!strcmp(line, "A7SHOW")) {                // test: the ARM7-stop text rows (drawn, read back from the map)
+        void crash_a7_show_test(void);
+        crash_a7_show_test();
+        for (int row = 18; row < 24; row++) {
+            char s[33];
+            for (int x = 0; x < 32; x++) {
+                int c = (bot.fontBgMap[row * 32 + x] & 0x3FF) - bot.fontCharOffset + bot.font.asciiOffset;
+                s[x] = (c >= 32 && c < 127) ? (char)c : '?';
+            }
+            s[32] = 0;
+            TRAPLOG("A7SHOW", "row=%d text=\"%s\"", row, s);
+        }
+    }
+    else if (!strcmp(line, "CRASH arm7"))
+        fifoSendValue32(ODSI_FIFO, ODSI_CMD_CRASHTEST);
+    else if (!strcmp(line, "CRASH hang"))
+        crash_test_hang();
+    else if (!strcmp(line, "CRASH hangfs"))
+        crash_test_hang_fs();
+    else if (!strcmp(line, "CRASH hardhang"))          // IRQs off: only the ARM7 watchdog can restart
+        crash_test_hard_hang();
+    else if (!strcmp(line, "CRASH wd7probe"))          // ARM7 watchdog trigger test (no real hang)
+        crash_test_wd7_probe();
+    else if (!strncmp(line, "NETWD ", 6)) {            // network watchdog timeout in s (0 = off; test)
+        extern uint32_t net_wd_ms;
+        net_wd_ms = (uint32_t)atoi(line + 6) * 1000u;
+    }
+    char flat[sizeof(message)];
+    snprintf(flat, sizeof(flat), "%s", message);
+    for (char *c = flat; *c; c++)
+        if (*c == '\n')
+            *c = '|';
+    BOOTLOG("AUTORUN_RESULT", "cmd=\"%s\" msg=\"%s\"", line, flat);
+}
+
+static void autorun(void)
+{
+    const char *p = ODSI_DIR "/autorun.txt";
+    FILE *f = fopen(p, "r");
+    if (!f)
+        return;
+    char (*lines)[256] = malloc(16 * 256);         // heap while the autorun runs (was static)
+    if (!lines) { fclose(f); return; }
+    int n = 0;
+    while (n < 16 && fgets(lines[n], sizeof(lines[0]), f)) {
+        size_t k = strlen(lines[n]);
+        while (k && (lines[n][k - 1] == '\n' || lines[n][k - 1] == '\r'))
+            lines[n][--k] = 0;
+        if (k)
+            n++;
+    }
+    fclose(f);
+    remove(p);
+    autorun_lines = lines; autorun_n = n;
+    for (int i = 0; i < n; i++) {
+        crash_main_beat++;
+        // RUN and CRASH do not return. Keep the rest for the next boot.
+        if (!strncmp(lines[i], "RUN ", 4) || !strncmp(lines[i], "CRASH ", 6)) {
+            if (i + 1 < n) {
+                FILE *q = fopen(p, "w");
+                if (q) {
+                    for (int k = i + 1; k < n; k++)
+                        fprintf(q, "%s\n", lines[k]);
+                    fclose(q);
+                }
+            }
+        }
+        autorun_one(lines[i]);
+    }
+    free(lines);
+}
+
+// ---------------------------------------------------------------- main --
+
+// Sound volume (percent of full): /OpenDSi/volume.cfg holds one number.
+// gba_audio.c applies it as the DS master volume when a game's sound starts.
+static void volume_set(u32 pct, bool save)
+{
+    extern u32 gbaa_volume_pct;
+    if (pct > 100) pct = 100;
+    gbaa_volume_pct = pct;
+    if (save && tm_sd_ok) {
+        FILE *f = fopen(ODSI_DIR "/volume.cfg", "w");
+        if (f) { fprintf(f, "%lu\n", (unsigned long)pct); fclose(f); }
+    }
+    BOOTLOG("VOLUME", "pct=%lu saved=%d", (unsigned long)pct, (int)save);
+}
+static void volume_load(void)
+{
+    FILE *f = tm_sd_ok ? fopen(ODSI_DIR "/volume.cfg", "r") : NULL;
+    if (!f) return;
+    unsigned long v = 100;
+    if (fscanf(f, "%lu", &v) == 1) volume_set((u32)v, false);
+    fclose(f);
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    uint32_t t_boot0;
+    extern void nwcode_init(void);
+    nwcode_init();                  // first: the hot GBA code that runs from NWRAM (nwcode.c)
+
+    // The ARM9/ARM7 mailbox (odsi_shared.h) is a fixed address: keep the
+    // heap below it (it would otherwise grow past it: runs use ~12 MB).
+    uint32_t heap_lim0 = (uint32_t)(uintptr_t)getHeapLimit();
+    int heap_rc = 0;
+    if (heap_lim0 > ODSI_MBOX_ADDR)
+        heap_rc = reduceHeapSize(heap_lim0 - ODSI_MBOX_ADDR);
+
+    tm_timer_start();               // T=0 here: the SD init is timed too
+    // Video: two text consoles. Dark background, light text.
+    video_init();
+
+    consoleSelect(&top);
+    printf("OpenDSi %s\nStart the SD card. Wait.\n", ODSI_VERSION);
+
+    crash_init();                   // first: the ARM7 watchdog also covers a stuck SD start
+    crash_wd_pause = true;          // a known blocking call (30 s allowed, normal 21 ms)
+    bool sd = fatInitDefault();
+    crash_wd_pause = false;
+    uint32_t fat_ms = tm_ms();
+    tm_init(sd);
+    volume_load();
+    tm_defer(true);                 // boot lines: one SD write per log
+    t_boot0 = 0;
+    crash_stage = "boot";
+
+    nds_check_last_session();   // must run before the new BOOT line
+    tm_rotate_logs();
+    BOOTLOG("BOOT", "version=%s mode=%s sd=%d sd_init_ms=%lu arm9_scfg_ext=%08lx",
+            ODSI_VERSION, isDSiMode() ? "DSi" : "DS", sd, (unsigned long)fat_ms,
+            (unsigned long)(isDSiMode() ? REG_SCFG_EXT : 0));
+    BOOTLOG("HEAP", "start=%08lx limit_was=%08lx limit=%08lx mailbox=%08lx reduce_rc=%d",
+            (unsigned long)(uintptr_t)getHeapStart(), (unsigned long)heap_lim0,
+            (unsigned long)(uintptr_t)getHeapLimit(), (unsigned long)ODSI_MBOX_ADDR, heap_rc);
+
+    if (sd) {
+        struct stat s;
+        if (stat("/roms", &s) == 0)
+            snprintf(cwd, sizeof(cwd), "/roms");
+    }
+    read_dir();
+    keysSetRepeat(20, 4);
+    crash_stage = "menu";
+    redraw();                       // menu visible before the Wi-Fi init
+    uint32_t menu_ms = tm_ms();
+
+    net_start(net_run_request);
+    BOOTLOG("BOOT_DONE", "boot_ms=%lu menu_ms=%lu", (unsigned long)(tm_ms() - t_boot0),
+            (unsigned long)menu_ms);
+    tm_capture_screen_state("boot");
+    tm_defer(false);                // write the boot lines now
+    // Autorun only if a command file exists. Measured on DSi (2026-11-25):
+    // long SD reads during the Wi-Fi join at boot froze ARM7, so wait for
+    // the join to end first (max 60 s). Without the file: no wait.
+    struct stat ast;
+    if (sd && stat(ODSI_DIR "/autorun.txt", &ast) == 0) {
+        uint32_t t = tm_ms();
+        // Up to 60 s, through join retries (a join that stalls after a reboot
+        // is retried after 12 s; the run turns the radio off, so wait here).
+        extern bool net_off_or_failed(void);
+        while (!net_linked() && !net_off_or_failed() && tm_ms() - t < 60000) {
+            cothread_yield_irq(IRQ_VBLANK);
+            net_poll();
+            crash_main_beat++;
+        }
+        BOOTLOG("AUTORUN_GATE", "wait_ms=%lu linked=%d", (unsigned long)(tm_ms() - t), net_linked());
+        autorun();
+        redraw();
+    }
+    uint32_t last_top = 0;
+    while (1) {
+        cothread_yield_irq(IRQ_VBLANK);   // lets the Wi-Fi thread run
+        crash_poll();
+        net_poll();
+        if (pending_run[0]) {
+            char p[256];
+            snprintf(p, sizeof(p), "%s", pending_run);
+            pending_run[0] = 0;
+            bool examine = false;
+            run_file(p, examine);
+            redraw();
+        }
+
+        scanKeys();
+        uint32_t k = keysDownRepeat();
+        bool dirty = false;
+        if (k & KEY_UP && n_entries) { cursor = (cursor + n_entries - 1) % n_entries; dirty = true; }
+        if (k & KEY_DOWN && n_entries) { cursor = (cursor + 1) % n_entries; dirty = true; }
+        if (k & KEY_L) { cursor = cursor > LIST_ROWS ? cursor - LIST_ROWS : 0; dirty = true; }
+        if (k & KEY_R && n_entries) {
+            cursor = cursor + LIST_ROWS < n_entries ? cursor + LIST_ROWS : n_entries - 1;
+            dirty = true;
+        }
+        if (k & KEY_B && strcmp(cwd, "/")) {
+            char *s = strrchr(cwd, '/');
+            if (s == cwd) cwd[1] = 0; else *s = 0;
+            read_dir();
+            dirty = true;
+        }
+        if ((k & (KEY_A | KEY_X)) && n_entries) {
+            char path[256];
+            join(path, sizeof(path), cwd, ent_name(cursor));
+            if (ent_dir(cursor)) {
+                if (k & KEY_A) {
+                    snprintf(cwd, sizeof(cwd), "%s", path);
+                    read_dir();
+                }
+            } else {
+                run_file(path, (k & KEY_X) != 0);
+            }
+            dirty = true;
+        }
+        if (k & KEY_Y) {
+            tools_menu();
+            dirty = true;
+        }
+        if (dirty) {
+            redraw();
+            last_top = tm_ms();
+        } else if (tm_ms() - last_top > 1000) {
+            draw_top();
+            last_top = tm_ms();
+        }
+    }
+}
