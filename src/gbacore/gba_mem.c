@@ -156,7 +156,7 @@ GBA_HOT static void dma_run(gba_t *g, int n)
         g->dma_cnt[n] = IO16(g, 0xB8 + 12 * n) & dma_count_mask[n];
         if (dctl == 3 && !fifo) {
             u32 dad = *(const u32a *)&g->io[0xB4 + 12 * n];
-            g->dma_dst[n] = dad;
+            g->dma_dst[n] = dad & (n == 3 ? 0x0FFFFFFF : 0x07FFFFFF);   // v123: masked as at the enable edge
         }
     } else {
         IO16(g, 0xBA + 12 * n) &= 0x7FFF;                   // disable
@@ -1216,7 +1216,13 @@ GBA_NW GBA_WARM void gba_write8(gba_t *g, u32 a, u8 v)   // main RAM: RAM byte w
             g->io[off] &= ~v;
             return;
         }
-        u16 cur = io_read16(g, off & ~1u);
+        if (off == 0x300) {                                 // v123: POSTFLG byte (not HALTCNT: no halt)
+            g->io[0x300] = v;
+            io_notify(g, a, v, 1);
+            return;
+        }
+        // v123: timer reload bytes merge with the reload, not the running counter.
+        u16 cur = (off >= 0x100 && off < 0x110 && !(off & 2)) ? (u16)g->tm_reload[(off - 0x100) >> 2] : io_read16(g, off & ~1u);
         u16 nv = (off & 1) ? (cur & 0x00FF) | (v << 8) : (cur & 0xFF00) | v;
         io_write16(g, off & ~1u, nv);
         io_notify(g, a, v, 1);

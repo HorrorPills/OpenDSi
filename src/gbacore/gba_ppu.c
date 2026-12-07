@@ -136,7 +136,8 @@ static int decode_objs(const gba_t *g, obj_t *list)
 static void obj_line(const gba_t *g, const obj_t *list, int n, int y, u16 *line, u8 *prio)
 {
     bool map1d = IO16(g, 0) & 0x40;
-    u32 obase = (IO16(g, 0) & 7) >= 3 ? 0x14000 : 0x10000;
+    // v123: tile t is at 0x10000 + t * 32 in every mode; bitmap modes (3-5) only lose tiles 0-511 (under 0x14000).
+    u32 obase = 0x10000, olo = (IO16(g, 0) & 7) >= 3 ? 0x14000 : 0x10000;
     const u8 *vram = g->vram;
     for (int k = 0; k < n; k++) {
         const obj_t *o = &list[k];
@@ -162,7 +163,7 @@ static void obj_line(const gba_t *g, const obj_t *list, int n, int y, u16 *line,
                 u32 addr = obase + (t & 0x3FF) * 32;
                 u32 ci = c256 ? vram[(addr + (sy & 7) * 8 + (sx & 7)) % GBA_VRAM_SIZE]
                                  : (vram[(addr + (sy & 7) * 4 + (sx & 7) / 2) % GBA_VRAM_SIZE] >> ((sx & 1) * 4)) & 15;
-                if (ci) PUT(o->ox + bx, pal16(g, pal + ci), p);
+                if (ci && addr >= olo) PUT(o->ox + bx, pal16(g, pal + ci), p);
             }
         } else {
             int sy = y - o->oy;
@@ -174,7 +175,7 @@ static void obj_line(const gba_t *g, const obj_t *list, int n, int y, u16 *line,
                 u32 addr = obase + (t & 0x3FF) * 32;
                 u32 ci = c256 ? vram[(addr + (sy & 7) * 8 + (sx & 7)) % GBA_VRAM_SIZE]
                                  : (vram[(addr + (sy & 7) * 4 + (sx & 7) / 2) % GBA_VRAM_SIZE] >> ((sx & 1) * 4)) & 15;
-                if (ci) PUT(o->ox + bx, pal16(g, pal + ci), p);
+                if (ci && addr >= olo) PUT(o->ox + bx, pal16(g, pal + ci), p);
             }
         }
     }

@@ -159,6 +159,7 @@ static void huff(gba_t *g, u32 src, u32 dst)
 {
     u32 hdr = gba_read32(g, src);
     int bits = hdr & 15;
+    if (bits != 1 && bits != 2 && bits != 4 && bits != 8) return;   // v123: other widths never end the loop
     u32 size = hdr >> 8;
     u32 tree = src + 4;
     u32 tree_size = (gba_read8(g, tree) + 1) * 2;
@@ -193,6 +194,7 @@ static void bit_unpack(gba_t *g, u32 src, u32 dst, u32 info)
 {
     u32 len = gba_read16(g, info);
     int sw = gba_read8(g, info + 2), dw = gba_read8(g, info + 3);
+    if (!sw || sw > 8 || (sw & (sw - 1)) || !dw || dw > 32 || (dw & (dw - 1))) return;   // v123: invalid widths (sw 0: endless)
     u32 off = gba_read32(g, info + 4);
     bool zero_too = off >> 31;
     off &= 0x7FFFFFFF;

@@ -1426,7 +1426,7 @@ static void emit_vrhelp(bool load)
                 for (int m = 0; m < 2; m++) {
                     u32 rb = m ? 1u : 0u;
                     E(0xE1A00520 | rb << 12 | rb);          // mov rb, rb, lsr #10   (1 KB block)
-                    E(0xE202201F | rb << 16);               // and r2, rb, #31
+                    E(0xE200201F | rb << 16);               // and r2, rb, #31  (v123: was Rn = 2/3)
                     E(0xE1A002A0 | rb << 12 | rb);          // mov rb, rb, lsr #5
                     E(0xE08C0100 | rb << 12 | rb);          // add rb, r12, rb, lsl #2
                     E(0xE2800A01 | rb << 16 | rb << 12);    // add rb, rb, #4096
@@ -1906,6 +1906,8 @@ static int thumb_rec(const u16 *src, int i, int nsrc, u32 base, bool rom, rec_t 
         if (XM(8)) return K_NO;
         u32 list = op & 0xFF;
         if (!list) return K_NO;
+        // v123: STMIA with Rb in the list, not the lowest: the interpreter stores the new base.
+        if (!(op & 0x800) && (list & (1u << ((op >> 8) & 7))) && (list & ((1u << ((op >> 8) & 7)) - 1))) return K_NO;
         k = (op & 0x800) ? K_LDM : K_STM;
         a = list | (r8 << 16);
         break;
@@ -2183,6 +2185,8 @@ static void exit_link(u32 t)
 // Entry: Thumb target pc, its linked entry. xlate_enter fills it; every
 // eviction (slots_evict) and arena_reset clears what it removes.
 static u32 dtab[2 * 256] __attribute__((aligned(32)));
+// v123: empty entries hold pc 1 (never a Thumb r11: bit 0 clear); 0 is a real target (bx to 0).
+static void dtab_clear(void) { for (u32 i = 0; i < 256; i++) { dtab[2 * i] = 1; dtab[2 * i + 1] = 0; } }
 static inline void dtab_put(u32 pc, const u32 *lent) { u32 *e = &dtab[(pc >> 1) & 0x1FE]; e[0] = pc; e[1] = (u32)(uintptr_t)lent; }
 // v100: the same for ARM dynamic exits (atx_dyn: BX, MOV pc, LDR pc to ARM
 // code): target pc -> the ARM block's linked entry (budget, due, source
@@ -3583,7 +3587,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             E(0xE15E000B);                               // cmp lr, r11
             leave_b[nleave++] = cn | 0x80000000u; E(0);  // bne leave
         }
-        ldr_const(0xE, SA, start);
+        ldr_const(0xE, SA, start & ~3u);                // v123: word-aligned (a word store at start - 2 overlaps)
         str_g(0xE, SA, OFF_XLLO);
         ldr_const(0xE, SA, end);
         str_g(0xE, SA, OFF_XLHI);
@@ -3614,7 +3618,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
     for (int i = 0; i < nlit && !ovf; i++) {
         u32 at = lit[i].at, pos = cn;
         E(lit[i].val);
-        if ((pos - (at + 2)) * 4 > 4095) ovf = true;
+        if ((pos - (at + 2)) * 4 > 4095) { ovf = true; ovf_cap = true; }   // v123: a size problem (halve, no reset)
         cb[at] |= (pos - (at + 2)) * 4;
     }
     u32 code_words = cn, nsrc = 0;
@@ -3752,7 +3756,7 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
 {
     if (xg) gba_bus_fix(xg);                                 // v109: before the code of a pending bus_site goes
     nslots = 0;                                              // all code goes: no links
-    memset(dtab, 0, sizeof(dtab));
+    dtab_clear();
     dtab_a_clear();
     aused = 0;
     memset(atab, 0, sizeof(ablock_t) << A_HASH_BITS);
@@ -4141,7 +4145,7 @@ static void slots_evict(const u32 *lo, const u32 *hi)
     if (xg) gba_bus_fix(xg);                                 // v109: before the code of a pending bus_site goes
     for (u32 i = 0; i < 256; i++) {                                 // shared dynamic-exit table: entries into the range go
         const u32 *t = (const u32 *)(uintptr_t)dtab[2 * i + 1];
-        if (t >= lo && t < hi) { dtab[2 * i] = 0; dtab[2 * i + 1] = 0; }
+        if (t >= lo && t < hi) { dtab[2 * i] = 1; dtab[2 * i + 1] = 0; }
         const u32 *ta = (const u32 *)(uintptr_t)dtab_a[2 * i + 1];
         if (ta >= lo && ta < hi) { dtab_a[2 * i] = 1; dtab_a[2 * i + 1] = 0; }
     }
@@ -4450,6 +4454,9 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
         // A retried refusal that still fails: refused again, no arena reset
         // (a reset clears smc, the retry cap, and flushes every block).
         b->bad = 1; b->code = NULL;
+    } else if (!ok && ovf_cap) {
+        // v123: too big even halved (caps, literal reach): a reset cannot help.
+        b->bad = 1; b->code = NULL;
     } else if (!ok) {
         arena_reset();
         b = aset(key);
@@ -4624,7 +4631,7 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
         g->xl_slot = 0;
         g->phase = GBA_PH_NATIVE;
         g->pf_live = b->pflive;
-        g->xl_lo = pc; g->xl_hi = b->nsrc ? pc + b->nsrc : pc;     // RAM block: its source range (ROM: empty)
+        g->xl_lo = pc & ~3u; g->xl_hi = b->nsrc ? pc + b->nsrc : pc;     // RAM block: its source range (ROM: empty)
         if (g->on_trace) g->on_trace(g->ctx, 5, pc | t, (u32)(g->cycles + g->ins_pending + tn + tx), 0);   // start cycle
 #ifdef ODSI_DEV
         u32 xv_r[16], xv_nzcv = g->nzcv, xv_cpsr = g->cpsr; u8 xv_pfc = g->pf_c, xv_ns = g->t_nseq;

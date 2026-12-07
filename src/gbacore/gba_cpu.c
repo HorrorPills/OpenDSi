@@ -763,7 +763,8 @@ not_dp:
                     g->r[i] = v;
                 }
             } else {
-                u32 v = (i == 15) ? pc + 12 : (i == rn ? (W && (list & ((1 << rn) - 1)) ? newbase : base) : g->r[i]);
+                // v123: STM^ (user bank): Rn is the user register (g->r after the mode switch).
+                u32 v = (i == 15) ? pc + 12 : (i == rn && !user_bank ? (W && (list & ((1 << rn) - 1)) ? newbase : base) : g->r[i]);
                 pipe_guard(g, pc, a, 4, false);
                 wr32(g, a, v);
             }
@@ -1297,7 +1298,9 @@ GBA_HOT static void run_thumb(gba_t *g, rstate_t *st)
                 bool L = op & (1 << 11);
                 for (int i = 0; i < 8; i++) {
                     if (!(list & (1 << i))) continue;
-                    if (L) r[i] = rd32(g, pc, a); else { pipe_guard(g, pc, a, 4, true); wr32(g, a, r[i]); }
+                    // v123: STMIA with Rb in the list, not the lowest: the written-back base (ARM7TDMI).
+                    u32 sv = (i == rb && (list & ((1 << rb) - 1))) ? a0 + 4u * pop16(list) : r[i];
+                    if (L) r[i] = rd32(g, pc, a); else { pipe_guard(g, pc, a, 4, true); wr32(g, a, sv); }
                     a += 4;
                 }
                 if (!(L && (list & (1 << rb)))) r[rb] = a;
@@ -1628,6 +1631,7 @@ GBA_HOT void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
             stop(g, STOP_FRAMES, pc, 0, "frame or instruction limit reached");
             break;
         }
+        if (g->halted && gba_irq_pending(g)) { g->halted = false; woke = true; }   // v123: IE & IF already set: no sleep
         if (g->halted) {
             if (IO16(g, 0x200) == 0) {
                 stop(g, STOP_HALT_FOREVER, pc, 0, "halt with IE=0: no IRQ can wake the CPU");
