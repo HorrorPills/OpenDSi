@@ -1,0 +1,438 @@
+// OpenDSi GBA core: HLE BIOS. Clean-room code. No BIOS dump is used.
+// Function behavior from the public GBATEK "BIOS Functions" chapter.
+#include <string.h>
+#include "gba.h"
+
+#if defined(ARM9) && defined(__NDS__)
+#pragma GCC optimize("O3", "no-tree-loop-distribute-patterns")  // hot: BIOS calls (CpuSet, LZ77, Div)
+#endif
+
+// IRQ handler at 0x128, reached from the vector at 0x18. Hand-assembled ARM (GBATEK):
+//   stmfd sp!,{r0-r3,r12,lr}; mov r0,#0x04000000; add lr,pc,#0
+//   ldr pc,[r0,#-4]            ; user handler pointer at 0x03FFFFFC
+//   ldmfd sp!,{r0-r3,r12,lr}; subs pc,lr,#4
+static const u32 irq_stub[] = {
+    0xE92D500F, 0xE3A00301, 0xE28FE000, 0xE510F004, 0xE8BD500F, 0xE25EF004,
+};
+
+void gba_bios_init(gba_t *g)
+{
+    memset(g->bios, 0, GBA_BIOS_SIZE);
+    static const u32 vector = 0xEA000042;       // 0x18: b 0x128 (the handler, as on hardware)
+    memcpy(&g->bios[0x18], &vector, 4);
+    memcpy(&g->bios[0x128], irq_stub, sizeof(irq_stub));
+}
+
+#define BIOS_IF(g) (*(u16 *)&(g)->iwram[0x7FF8])     // writers mark page 0x7F00 (gba_rmark)
+
+// ------------------------------------------------------------- helpers ---
+static void cpu_set(gba_t *g, u32 src, u32 dst, u32 ctl, bool fast)
+{
+    u32 count = ctl & 0x1FFFFF;
+    bool fill = ctl & (1 << 24);
+    bool word = fast || (ctl & (1 << 26));
+    if (fast) count = (count + 7) & ~7u;
+    // A source start or end in the BIOS area (0x00000000-0x01FFFFFF, also as
+    // seen through bits 25-27): the BIOS does nothing (GBATEK CpuSet).
+    u32 bytes = fill ? (word ? 4 : 2) : count * (word ? 4 : 2);
+    if (!(src & 0x0E000000) || !((src + bytes - 1) & 0x0E000000)) { GBA_CYC(g, 8); return; }
+    // The BIOS reads with LDM (32-bit: the address bits 0-1 are ignored,
+    // except by the 8-bit SRAM bus, which gba_read32 sees unaligned) or LDRH
+    // (16-bit: an odd address gives the halfword rotated, i.e. its high byte).
+    if ((word || !(src & 1)) &&
+        gba_copy_plain(g, word ? src & ~3u : src & ~1u, word ? dst & ~3u : dst & ~1u, count, word, fill)) {
+        GBA_CYC(g, count * 2);                                  // bulk: same result as the loops below
+        return;
+    }
+    if (word) {                         // (the 8-bit SRAM bus also writes at the exact address)
+        u32 v = gba_read32(g, src);
+        for (u32 i = 0; i < count; i++) {
+            if (!fill) v = gba_read32(g, src + 4 * i);
+            gba_write32(g, dst + 4 * i, v);
+        }
+    } else {
+        u16 v = gba_read16(g, src);
+        if (src & 1) v >>= 8;
+        for (u32 i = 0; i < count; i++) {
+            if (!fill) { v = gba_read16(g, src + 2 * i); if (src & 1) v >>= 8; }
+            gba_write16(g, dst + 2 * i, v);
+        }
+    }
+    GBA_CYC(g, count * 2);
+}
+
+// Output writer: WRAM gets bytes, VRAM needs 16-bit units.
+typedef struct { gba_t *g; u32 dst; bool vram; u16 hold; int have; } out_t;
+static void out_byte(out_t *o, u8 b)
+{
+    if (!o->vram) { gba_write8(o->g, o->dst++, b); return; }
+    if (!o->have) { o->hold = b; o->have = 1; return; }
+    gba_write16(o->g, o->dst, (u16)(o->hold | (b << 8)));
+    o->dst += 2;
+    o->have = 0;
+}
+
+// Long BIOS calls (a 24-bit size: up to 16 MB of output, e.g. Froggers
+// Adventures' LZ77 from address 0, 14.9 MB): the frontend's progress hook
+// (DSi: the watchdog beat), called every 16 K steps. Not part of the state.
+void (*gba_long_beat)(void);
+#define LONG_BEAT(t) do { if (gba_long_beat && !(++(t) & 0x3FFF)) gba_long_beat(); } while (0)
+
+static void lz77(gba_t *g, u32 src, u32 dst, bool vram)
+{
+    u32 beat = 0;
+    u32 hdr = gba_read32(g, src);
+    u32 size = hdr >> 8, done = 0;
+    src += 4;
+    out_t o = { g, dst, vram, 0, 0 };
+    // Keep a copy of output for back-references (VRAM writes are 16-bit).
+    // GBA LZ77: displacement <= 4096, so a 4 KB ring is enough (was 256 KB
+    // of static memory); it lives in the shared GBA scratch buffer.
+    u8 *win = g->scratch;
+    while (done < size) {
+        LONG_BEAT(beat);
+        u8 flags = gba_read8(g, src++);
+        for (int i = 0; i < 8 && done < size; i++, flags <<= 1) {
+            if (flags & 0x80) {
+                u8 b1 = gba_read8(g, src++), b2 = gba_read8(g, src++);
+                u32 len = (b1 >> 4) + 3, disp = (((b1 & 15) << 8) | b2) + 1;
+                for (u32 k = 0; k < len && done < size; k++, done++) {
+                    u8 v = win[(done - disp) & 0xFFF];
+                    win[done & 0xFFF] = v;
+                    out_byte(&o, v);
+                }
+            } else {
+                u8 v = gba_read8(g, src++);
+                win[done & 0xFFF] = v;
+                out_byte(&o, v);
+                done++;
+            }
+        }
+    }
+    GBA_CYC(g, size * 3);
+}
+
+// Difference filters (GBATEK "BIOS Decompression Functions"): the first unit
+// as it is, then each output = previous output + difference.
+static void diff_unfilter(gba_t *g, u32 src, u32 dst, int unit, bool vram)
+{
+    u32 size = gba_read32(g, src) >> 8;
+    src += 4;
+    out_t o = { g, dst, vram, 0, 0 };
+    u32 prev = 0, beat = 0;
+    for (u32 i = 0; i < size; i += (u32)unit) {
+        LONG_BEAT(beat);
+        if (unit == 1) {
+            prev = (prev + gba_read8(g, src++)) & 0xFF;
+            out_byte(&o, (u8)prev);
+        } else {
+            prev = (prev + gba_read16(g, src)) & 0xFFFF;
+            gba_write16(g, dst + i, (u16)prev);
+            src += 2;
+        }
+    }
+    GBA_CYC(g, size * 3);
+}
+
+static void rle(gba_t *g, u32 src, u32 dst, bool vram)
+{
+    u32 hdr = gba_read32(g, src);
+    u32 size = hdr >> 8, done = 0;
+    src += 4;
+    out_t o = { g, dst, vram, 0, 0 };
+    u32 beat = 0;
+    while (done < size) {
+        LONG_BEAT(beat);
+        u8 f = gba_read8(g, src++);
+        if (f & 0x80) {
+            u32 len = (f & 0x7F) + 3;
+            u8 v = gba_read8(g, src++);
+            for (u32 k = 0; k < len && done < size; k++, done++) out_byte(&o, v);
+        } else {
+            u32 len = (f & 0x7F) + 1;
+            for (u32 k = 0; k < len && done < size; k++, done++) out_byte(&o, gba_read8(g, src++));
+        }
+    }
+}
+
+static void huff(gba_t *g, u32 src, u32 dst)
+{
+    u32 hdr = gba_read32(g, src);
+    int bits = hdr & 15;
+    u32 size = hdr >> 8;
+    u32 tree = src + 4;
+    u32 tree_size = (gba_read8(g, tree) + 1) * 2;
+    u32 data = tree + tree_size;
+    u32 out = 0, outbits = 0, written = 0;
+    u32 node = tree + 1;
+    u32 beat = 0;
+    while (written < size) {
+        LONG_BEAT(beat);
+        u32 word = gba_read32(g, data);
+        data += 4;
+        for (int b = 31; b >= 0 && written < size; b--) {
+            u8 nv = gba_read8(g, node);
+            u32 child = (node & ~1u) + ((nv & 0x3F) + 1) * 2;
+            bool right = (word >> b) & 1;
+            bool leaf = right ? (nv & 0x40) : (nv & 0x80);
+            node = child + right;
+            if (leaf) {
+                out |= (u32)gba_read8(g, node) << outbits;
+                outbits += bits;
+                node = tree + 1;
+                if (outbits == 32) {
+                    gba_write32(g, dst, out);
+                    dst += 4; written += 4; out = 0; outbits = 0;
+                }
+            }
+        }
+    }
+}
+
+static void bit_unpack(gba_t *g, u32 src, u32 dst, u32 info)
+{
+    u32 len = gba_read16(g, info);
+    int sw = gba_read8(g, info + 2), dw = gba_read8(g, info + 3);
+    u32 off = gba_read32(g, info + 4);
+    bool zero_too = off >> 31;
+    off &= 0x7FFFFFFF;
+    u32 out = 0; int outbits = 0;
+    for (u32 i = 0; i < len; i++) {
+        u8 b = gba_read8(g, src + i);
+        for (int k = 0; k < 8; k += sw) {
+            u32 v = (b >> k) & ((1u << sw) - 1);
+            if (v || zero_too) v += off;
+            out |= v << outbits;
+            outbits += dw;
+            if (outbits >= 32) {
+                gba_write32(g, dst, out);
+                dst += 4; out = 0; outbits = 0;
+            }
+        }
+    }
+}
+
+// Sine for the 256 BIOS angles (theta & 0xFF00), 1.14 fixed: quarter wave,
+// 65 entries. Same values as lround(sin(x) * 16384) for every angle
+// (checked), so no floating point and no libm.
+static const s16 qsin[65] = { 0,402,804,1205,1606,2006,2404,2801,3196,3590,3981,4370,4756,5139,5520,5897,6270,6639,7005,7366,7723,8076,8423,8765,9102,9434,9760,10080,10394,10702,11003,11297,11585,11866,12140,12406,12665,12916,13160,13395,13623,13842,14053,14256,14449,14635,14811,14978,15137,15286,15426,15557,15679,15791,15893,15986,16069,16143,16207,16261,16305,16340,16364,16379,16384 };
+
+static inline s16 sin256(u32 i)
+{
+    i &= 255;
+    if (i <= 64) return qsin[i];
+    if (i < 128) return qsin[128 - i];
+    if (i <= 192) return (s16)-qsin[i - 128];
+    return (s16)-qsin[256 - i];
+}
+static inline s16 fx_sin(u32 theta) { return sin256(theta >> 8); }
+static inline s16 fx_cos(u32 theta) { return sin256((theta >> 8) + 64); }
+
+// Integer square root: floor(sqrt(x)) for every 32-bit x.
+static u32 isqrt32(u32 x)
+{
+    u32 r = 0, bit = 1u << 30;
+    while (bit > x) bit >>= 2;
+    while (bit) {
+        if (x >= r + bit) { x -= r + bit; r = (r >> 1) + bit; }
+        else r >>= 1;
+        bit >>= 2;
+    }
+    return r;
+}
+
+// ArcTan as described for the BIOS (GBATEK): fixed-point polynomial in
+// 32-bit ARM arithmetic (products wrap, shifts are arithmetic). In: tan in
+// 1.14 (all 32 bits are used). Out: angle, 0x10000 = full turn (signed).
+// The BIOS leaves the square term in r1 and the polynomial in r3.
+static s32 mul32(s32 a, s32 b) { return (s32)((u32)a * (u32)b); }
+static s32 bios_atan_r(s32 i, s32 *r1, s32 *r3)
+{
+    s32 a = -(mul32(i, i) >> 14);
+    s32 b = (mul32(0xA9, a) >> 14) + 0x390;
+    b = (mul32(b, a) >> 14) + 0x91C;
+    b = (mul32(b, a) >> 14) + 0xFB6;
+    b = (mul32(b, a) >> 14) + 0x16AA;
+    b = (mul32(b, a) >> 14) + 0x2081;
+    b = (mul32(b, a) >> 14) + 0x3651;
+    b = (mul32(b, a) >> 14) + 0xA2F9;
+    *r1 = a; *r3 = b;
+    return mul32(i, b) >> 16;
+}
+static s32 atan_r1, atan_r3;             // registers the last bios_atan left
+static s32 bios_atan(s32 i) { return bios_atan_r(i, &atan_r1, &atan_r3); }
+static s32 div32(s32 n, s32 d) { return (n == (s32)0x80000000 && d == -1) ? n : n / d; }
+
+// ArcTan2 (x, y) -> 0..0xFFFF, quadrant logic around bios_atan.
+#define SHL14(v) ((s32)((u32)(v) << 14))
+static u32 bios_atan2(s32 x, s32 y)
+{
+    if (y == 0) return x >= 0 ? 0 : 0x8000;
+    if (x == 0) return y >= 0 ? 0x4000 : 0xC000;
+    s32 r;
+    if (y >= 0) {
+        if (x >= 0) r = x >= y ? bios_atan(div32(SHL14(y), x)) : 0x4000 - bios_atan(div32(SHL14(x), y));
+        else r = -x >= y ? 0x8000 + bios_atan(div32(SHL14(y), x)) : 0x4000 - bios_atan(div32(SHL14(x), y));
+    } else {
+        if (x <= 0) r = -x > -y ? 0x8000 + bios_atan(div32(SHL14(y), x)) : 0xC000 - bios_atan(div32(SHL14(x), y));
+        else r = x >= -y ? 0x10000 + bios_atan(div32(SHL14(y), x)) : 0xC000 - bios_atan(div32(SHL14(x), y));
+    }
+    return (u32)r & 0xFFFF;
+}
+
+// 2^(k/12) for k = 0..12 in 16.16 (semitone steps of one octave).
+static const u32 semi16[13] = { 65536, 69433, 73562, 77936, 82570, 87480, 92682,
+                                98193, 104032, 110218, 116772, 123715, 131072 };
+
+// ---------------------------------------------------------------- main ---
+bool gba_hle_swi(gba_t *g, u32 n)
+{
+    u32 *r = g->r;
+    switch (n) {
+    case 0x00: {                                            // SoftReset
+        u8 ram = g->iwram[0x7FFA];                          // return flag, read before the clear
+        memset(g->iwram + 0x7E00, 0, 0x200);
+        gba_rmark_host(g->ewram, g->iwram + 0x7E00, 0x200);
+        gba_soft_reset(g, ram ? 0x02000000 : 0x08000000);
+        return true;
+    }
+    case 0x01: {                                            // RegisterRamReset
+        u32 f = r[0];
+        if (f & 0x01) { memset(g->ewram, 0, GBA_EWRAM_SIZE); gba_rmark_host(g->ewram, g->ewram, GBA_EWRAM_SIZE); }
+        if (f & 0x02) { memset(g->iwram, 0, GBA_IWRAM_SIZE - 0x200); gba_rmark_host(g->ewram, g->iwram, GBA_IWRAM_SIZE - 0x200); }
+        if (f & 0x04) memset(g->pal, 0, sizeof(g->pal));
+        if (f & 0x08) { memset(g->vram, 0, GBA_VRAM_SIZE); g->vram_dirty[0] = g->vram_dirty[1] = g->vram_dirty[2] = ~0u; }
+        if (f & 0x10) memset(g->oam, 0, sizeof(g->oam));
+        // GBATEK: the call always sets DISPCNT=0080h (forced blank). Bits 5-7
+        // reset the SIO, sound and all other I/O registers (Double Dragon
+        // Advance: IE and the DMA1 sound IRQ from the intro must not stay on).
+        gba_write16(g, 0x04000000, 0x0080);
+        if (f & 0x20) {
+            for (u32 o = 0x120; o < 0x12C; o += 2) gba_write16(g, 0x04000000 + o, 0);
+            gba_write16(g, 0x04000134, 0x8000);             // RCNT: general purpose mode
+        }
+        if (f & 0x40) {
+            for (u32 o = 0x60; o < 0x84; o += 2) gba_write16(g, 0x04000000 + o, 0);
+            gba_write16(g, 0x04000084, 0);                  // master off
+        }
+        if (f & 0x80) {
+            for (u32 o = 0x02; o < 0x58; o += 2)
+                gba_write16(g, 0x04000000 + o, (o == 0x20 || o == 0x26 || o == 0x30 || o == 0x36) ? 0x100 : 0);
+            for (u32 o = 0xB0; o < 0xE0; o += 2) gba_write16(g, 0x04000000 + o, 0);
+            for (u32 o = 0x100; o < 0x110; o += 2) gba_write16(g, 0x04000000 + o, 0);
+            gba_write16(g, 0x04000132, 0);                  // KEYCNT
+            gba_write16(g, 0x04000200, 0);                  // IE
+            gba_write16(g, 0x04000202, 0xFFFF);             // IF: acknowledge all
+            gba_write16(g, 0x04000204, 0);                  // WAITCNT
+            gba_write16(g, 0x04000208, 0);                  // IME
+        }
+        return true;
+    }
+    case 0x02: case 0x03:                                   // Halt, Stop
+        g->halted = true;
+        return true;
+    case 0x04: case 0x05: {                                 // IntrWait, VBlankIntrWait
+        if (n == 0x05) { r[0] = 1; r[1] = 1; }
+        u16 flags = r[1] & 0x3FFF;
+        if (!g->intrwait_active) {
+            g->intrwait_active = true;
+            IO16(g, 0x208) = 1;                             // BIOS sets IME
+            if (r[0]) { BIOS_IF(g) &= ~flags; gba_rmark(0x03007FF8); }
+            g->halted = true;
+            return true;
+        }
+        if (BIOS_IF(g) & flags) {
+            BIOS_IF(g) &= ~flags; gba_rmark(0x03007FF8);
+            g->intrwait_active = false;
+            return true;
+        }
+        g->halted = true;
+        return true;
+    }
+    case 0x06: case 0x07: {                                 // Div, DivArm
+        s32 num = (s32)(n == 6 ? r[0] : r[1]), den = (s32)(n == 6 ? r[1] : r[0]);
+        if (den == 0) { r[0] = num < 0 ? (u32)-1 : 1; r[1] = (u32)num; r[3] = 1; if (n == 6) r[2] = 0xEF060000; return true; }
+        s32 q = div32(num, den), m = (num == (s32)0x80000000 && den == -1) ? 0 : num % den;
+        r[0] = (u32)q; r[1] = (u32)m; r[3] = q < 0 ? 0u - (u32)q : (u32)q;
+        if (n == 6) r[2] = 0xEF060000;                      // the BIOS leaves the SWI opcode in r2
+        GBA_CYC(g, 40);
+        return true;
+    }
+    case 0x08:                                              // Sqrt
+        r[0] = isqrt32(r[0]);
+        return true;
+    case 0x09: {                                            // ArcTan (1.14 in, 0..0xFFFF out)
+        r[0] = (u32)bios_atan((s32)r[0]);
+        r[1] = (u32)atan_r1; r[2] = 0xEF090000; r[3] = (u32)atan_r3;
+        return true;
+    }
+    case 0x0A: {                                            // ArcTan2
+        s32 x = (s32)r[0], y = (s32)r[1];
+        atan_r1 = y;                                        // r1 unchanged unless ArcTan runs
+        r[0] = bios_atan2(x, y);
+        r[1] = (u32)atan_r1; r[2] = 0xEF0A0000; r[3] = 0x170;
+        return true;
+    }
+    case 0x0B: cpu_set(g, r[0], r[1], r[2], false); return true;
+    case 0x0C: cpu_set(g, r[0], r[1], r[2], true); return true;
+    case 0x0D: r[0] = 0xBAAE187F; return true;              // GetBiosChecksum
+    case 0x0E: {                                            // BgAffineSet
+        u32 s = r[0], d = r[1];
+        for (u32 i = 0; i < r[2]; i++, s += 20, d += 16) {
+            s32 ox = (s32)gba_read32(g, s), oy = (s32)gba_read32(g, s + 4);
+            s16 dx = (s16)gba_read16(g, s + 8), dy = (s16)gba_read16(g, s + 10);
+            s16 sx = (s16)gba_read16(g, s + 12), sy = (s16)gba_read16(g, s + 14);
+            u16 th = gba_read16(g, s + 16) & 0xFF00;
+            s32 c = fx_cos(th), sn = fx_sin(th);
+            s16 pa = (s16)((sx * c) >> 14), pb = (s16)(-(sx * sn) >> 14);
+            s16 pc = (s16)((sy * sn) >> 14), pd = (s16)((sy * c) >> 14);
+            gba_write16(g, d, pa); gba_write16(g, d + 2, pb);
+            gba_write16(g, d + 4, pc); gba_write16(g, d + 6, pd);
+            gba_write32(g, d + 8, (u32)(ox - (pa * dx + pb * dy)));
+            gba_write32(g, d + 12, (u32)(oy - (pc * dx + pd * dy)));
+        }
+        return true;
+    }
+    case 0x0F: {                                            // ObjAffineSet
+        u32 s = r[0], d = r[1], stride = r[3];
+        for (u32 i = 0; i < r[2]; i++, s += 8) {
+            s16 sx = (s16)gba_read16(g, s), sy = (s16)gba_read16(g, s + 2);
+            u16 th = gba_read16(g, s + 4) & 0xFF00;
+            s32 c = fx_cos(th), sn = fx_sin(th);
+            gba_write16(g, d, (u16)((sx * c) >> 14)); d += stride;
+            gba_write16(g, d, (u16)(-(sx * sn) >> 14)); d += stride;
+            gba_write16(g, d, (u16)((sy * sn) >> 14)); d += stride;
+            gba_write16(g, d, (u16)((sy * c) >> 14)); d += stride;
+        }
+        return true;
+    }
+    case 0x10: bit_unpack(g, r[0], r[1], r[2]); return true;
+    case 0x11: lz77(g, r[0], r[1], false); return true;
+    case 0x12: lz77(g, r[0], r[1], true); return true;
+    case 0x13: huff(g, r[0], r[1]); return true;
+    case 0x14: rle(g, r[0], r[1], false); return true;
+    case 0x15: rle(g, r[0], r[1], true); return true;
+    case 0x16: diff_unfilter(g, r[0], r[1], 1, false); return true;
+    case 0x17: diff_unfilter(g, r[0], r[1], 1, true); return true;
+    case 0x18: diff_unfilter(g, r[0], r[1], 2, false); return true;
+    case 0x27: g->halted = true; return true;               // CustomHalt (Halt or Stop)
+    case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E:    // BIOS sound driver: not
+    case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:    // implemented. These only
+    case 0x28: case 0x29: case 0x2A:                          // make sound: the game goes on.
+        return true;
+    case 0x19: return true;                                 // SoundBias: no audio yet
+    case 0x1F: {                                            // MidiKey2Freq
+        // freq / 2^((180 - key - fp/256) / 12), integer: octaves + semitone
+        // table with linear steps of 1/256 semitone.
+        u32 freq = gba_read32(g, r[0] + 4);
+        s32 p = 180 * 256 - (s32)r[1] * 256 - (s32)(r[2] & 0xFF);   // 1/256 semitones
+        if (p < 0) p = 0;
+        u32 oct = (u32)p / 3072, rem = (u32)p % 3072, k = rem >> 8, f = rem & 255;
+        u32 m = semi16[k] + (((semi16[k + 1] - semi16[k]) * f) >> 8);   // 2^(rem/3072), 16.16
+        r[0] = oct >= 32 ? 0 : (u32)((((u64)freq << 16) / m) >> oct);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
