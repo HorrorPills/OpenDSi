@@ -901,13 +901,14 @@ static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
     u32 op = rd16(g, npc, npc);
     if ((op & 0xF800) != 0x8800) return false;              // LDRH rd, [rb, #imm]
     u32 rd = op & 7, rb = (op >> 3) & 7;
+    if (g->r[rb] + ((op >> 6) & 31) * 2 != 0x04000004) return false;   // v116: not DISPSTAT: no more reads (Virtual Kasparov 08000932 polls IF)
     u32 ts = rd16(g, npc, npc + 2), br = rd16(g, npc, npc + 4), rm, n = 3;
     if ((ts & 0xFFC0) == 0x4200 && (br == 0xD0FC || br == 0xD1FC)) {   // TST; BEQ/BNE to the LDRH
         u32 t1 = ts & 7, t2 = (ts >> 3) & 7;
         if (t1 == rd && t2 != rd) rm = t2;
         else if (t2 == rd && t1 != rd) rm = t1;
         else return false;
-    } else if (!gba_spin_novbl2) {
+    } else if (!gba_spin_novbl2 && (ts & 0xFFC0) == 0x1C00 && br == (0x4000u | rd << 3 | (ts & 7))) {   // v116: cheap tests first (Kasparov: 2 reads per check)
         // v111: ldrh rd, [rb]; adds rx, rm, #0; ands rx, rd; cmp rx, #0;
         // beq/bne to the LDRH (agbcc "while (!(REG_DISPSTAT & mask))";
         // Iridion 3D 08004e8e / 08004e9c): rx is set again each pass.
