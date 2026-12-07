@@ -1,0 +1,1145 @@
+# OpenDSi Test Log
+
+Device: Nintendo DSi, Unlaunch, DSi mode (`SCFG_EXT9=8307b100`).
+Network: "<home network>", 2.4 GHz channel 3, WPA2 (security=3), RSSI -49 to -52 dBm.
+Mac: 192.168.100.32, link port 7777. DSi: 192.168.100.34.
+Emulator: melonDS 1.1, DS mode, DLDI folder sync, slirp (host 10.64.0.1).
+Raw logs: `device_logs/` (not in git).
+
+All results below come from logs. "Not tested" means not tested.
+
+## 1. Summary
+
+| # | Test | Emulator | DSi hardware |
+|---|---|---|---|
+| 1 | Boot to menu | 76 ms | 47-50 ms (typical), 82 ms (first boot with autorun) |
+| 2 | Homebrew handoff (testapp) | PASS, 36 ms, argv `fat:/...` | PASS, 70 ms, argv `sd:/...`, `TESTAPP OK dsi_mode=1` |
+| 3 | Retail examine: Mario Kart DS (AMCE) | PASS, 1087 KB staged in 258 ms | PASS, 1087 KB staged in 143 ms (7.8 MB/s) |
+| 4 | Retail start: Mario Kart DS | not tested | FAIL (expected): jump done, no return. Cause: no card-read patch |
+| 5 | GBA examine: FireRed (BPRE) | PASS, scan 4.8 s | PASS, scan 3.1 s, FLASH1M_V103 at 0x006FBE54 |
+| 6 | GBA examine: Seaglass (BPEE hack) | PASS, scan 2.8 s | PASS, scan 1.7 s, FLASH1M_V103 at 0x00368F94 |
+| 7 | GBA run (both) | STOP: `execution_core_not_implemented` | STOP: `execution_core_not_implemented` |
+| 8 | ARM9 data abort capture | not possible (melonDS free BIOS) | PASS, exact PC |
+| 9 | ARM9 undefined instruction capture | not possible (melonDS free BIOS) | PASS, exact PC |
+| 10 | ARM9 main-loop hang capture | PASS, exact PC | PASS, exact PC |
+| 11 | ARM7 crash | ARM7 heartbeat HANG detected | not run (cannot recover remotely) |
+| 12 | Wi-Fi scan + join + DHCP | PASS (melonAP, open) | PASS (WPA2): scan 233-986 ms, join+DHCP 5068-5093 ms |
+| 13 | Link: PING / LS / PUT (CRC) / GET | PASS | PASS, 262 KB in 1069 ms (245 KB/s), CRC OK |
+| 14 | Over-the-air update of `/boot.nds` | PASS | PASS (0.1.1 -> 0.2.0 -> 0.2.1) |
+| 15 | Remote REBOOT | not possible in emulator | PASS, back online in 6.6-7.0 s |
+| 16 | Auto-reboot after hang screen | not possible in emulator | PASS, back online in 19.8 s (3 s detect + 10 s count + boot) |
+| 17 | Self-restart (RUN `/OpenDSi.nds`) | PASS, relink 0.5 s | PASS, back online in 5.8 s |
+| 18 | `PREV_SESSION` marker after no-return jump | PASS (0.1.1+) | PASS (0.2.1) |
+| 19 | Static IP (wifi.cfg `ip=`) | PASS, join 62 ms | PASS, join 2960-2968 ms, link at 3.36-3.50 s (DHCP: 5.70 s) |
+| 20 | Bad static IP: fallback to DHCP | PASS: marker file + reboot, next boot DHCP links in 0.5 s | not run (reboot path proven in #15) |
+| 21 | Link stability | - | 20 min linked, no drop (uptime 1228 s) |
+
+## 1b. GBA Core (clean-room interpreter, added 2026-11-25 night)
+
+Mac host probe (`src/tools/gbaprobe`), same core as the DSi build:
+
+| ROM | Frames | Result | Evidence |
+|---|---|---|---|
+| FireRed (BPRE) | 1800 | runs, no stop | copyright, Game Freak, intro, Gengar vs Nidorino (`docs/img/gbacore_host_frames.png`) |
+| Seaglass (BPEE hack) | 1800 | runs, no stop | copyright, logo, grass, bike-rider scene |
+| Seaglass, paged ROM (16 x 64 KB slots) | 900 | identical to unpaged: 29,344,369 instructions | 12,401 page misses |
+
+Core faults found by the probe and fixed:
+1. DISPCNT reset value must be 0x0080 (forced blank). With 0, FireRed never enabled the VBlank IRQ.
+2. IntrWait re-execution applied to every SWI. Seaglass's VBlank handler calls CpuSet while the main thread waits; CpuSet looped forever (instruction trace).
+
+DSi build (melonDS, DS mode, ARM9 67 MHz): the core draws the FireRed copyright screen on the top screen. Speed 0.8 fps (about 160 k GBA instructions/s). The interpreter is a diagnostic tool; play speed needs native execution.
+
+DSi hardware (0.3.3, 2026-11-25 morning), autorun after boot, 300 frames each:
+
+| ROM | Result | Time | Speed | GBA instructions (DSi) | Mac host, same ROM | Page misses |
+|---|---|---|---|---|---|---|
+| FireRed (BPRE) | `frame_limit`, no fault | 167.9 s | **1.7 fps** (about 347 k instr/s) | 58,216,058 | 58,216,058, same stop PC 080008ac | 25 (235 ms) |
+| Seaglass | `frame_limit`, no fault | 44.7 s | **6.7 fps** (more BIOS Halt) | 9,073,901 | 9,073,901, same stop PC 0000001c | 34 (324 ms) |
+
+The DSi run is bit-exact with the Mac run (same instruction count and stop PC). Real DSi speed is about 2x melonDS. A manual FireRed run (RUN over Wi-Fi) reached frame 420 at 1.7 fps with intro graphics (BG + OBJ + blend).
+
+**Device freeze, root cause (corrected).** Runs 0.3.0 (night) and 0.3.2 (morning) froze after `GBA_HEADER`, inside the 16 MB save-tag scan. Evidence:
+- Both runs started the scan at T=250 ms, while the Wi-Fi join was still running (join ends at T=330 ms or later).
+- The same scan with Wi-Fi already linked: no freeze (manual run above).
+- The watchdog escalation reboot did not happen. On DSi the SD reads and the reboot both go through ARM7, so ARM7 stopped.
+- The screen kept the boot status "wifi scan"; the DSi did not answer ICMP ping.
+
+Fix (0.3.3): autorun starts only after the Wi-Fi join ends (`AUTORUN_GATE`, max 30 s). Re-test: the same autorun sequence passed (table above). The blocking `connect()` found in melonDS (fixed in 0.3.2) is a real fault, but not the cause of the device freeze. The exact ARM7 stop point is **not measured** (ARM7 has no telemetry path while it is stopped).
+
+Also fixed in 0.3.3: the `OK reboot` reply was lost (socket closed at once). The DSi now waits 300 ms before the close, and repeats the reboot request if no reboot comes in 5 s.
+
+Emulator artifact (not an OpenDSi fault): in melonDS DS mode, all Wi-Fi transmit stops about 65 s after boot (raw server test, new connections also fail). The real DSi opened a new link at 1228 s uptime.
+
+## 1c. GBA Core Speed on DSi (2026-11-25 day)
+
+All runs: autorun after boot, 300 frames, DSi hardware, ARM9 at 134 MHz. Every row is bit-exact with the host; from 0.3.16 the DSi computes the state CRC itself (FireRed 54246bc8, Seaglass 6472c2a8) (FireRed 58,216,058 instructions, Seaglass 9,073,901; state hash and framebuffer hash unchanged).
+
+| Version | Change | FireRed fps | Seaglass fps |
+|---|---|---|---|
+| 0.3.3 | baseline (per-instruction tick) | 1.7 | 6.7 |
+| 0.3.4 | event scheduling, inline memory paths | 3.1 | 10.6 |
+| 0.3.6 | exact spin-loop skip (81 % of FireRed's instructions are a VBlank wait loop) | 10.4 | 10.6 |
+| 0.3.7 | renderer rewrite into DS VRAM (58 -> 17 ms per frame) | 11.8 | - |
+| 0.3.9 | core struct in DTCM | 12.6 | 14.8 |
+| 0.3.12 | exec_arm in ITCM, no libc/libgcc calls in the hot path | 14.1 | 15.8 |
+| 0.3.15 | inner run loop (checks once per event) | 15.7 | 17.5 |
+| 0.3.16 | hardware NZCV flags (adcs + mrs), pending counters; **state CRC on the DSi = host reference** | 16.1 | 17.9 |
+| 0.3.17 | 256-way Thumb jump table, fetch window, 32-bit loop budget | 17.9 | 19.2 |
+| 0.3.18 | sparse events (FireRed 202,231 -> 598 events; Seaglass 165,395 -> 550 halt steps) | 17.8 | 20.2 |
+| 0.3.19 | ARM decoder inlined, direct group jumps | 18.3 | 20.9 |
+| 0.3.20 | I/O-aware spin skip (a loop without I/O reads skips to the next event) | 22.2 | 20.8 |
+| 0.3.23 | ARM data-processing fast path, direct halfword jump; memory pools (fix: `out_of_memory` on the 3rd GBA run in one session, heap fragmentation) | 22.5 | 21.1 |
+| 0.4.0 (lean build) | computed-goto Thumb dispatch, leaner cycle accounting, threaded tails, lazy spin snapshot, NZCV word, split inner loops; memory and size work (sections 1e/1f) | **28.4** | **26.1** |
+
+Measurements behind the changes (device benchmarks):
+
+| Benchmark | Result |
+|---|---|
+| BENCH state_mix (8 stores + 8 loads) | DTCM 251 ns, main RAM 2159 ns (stores to lines not in the cache go to the bus: ARM946E-S allocates on read only) |
+| BENCH loads (cache hit) | main RAM = DTCM (63 ms per 1 M) |
+| BENCH loads (cache miss, 1 MB stride 32) | 694 ns per miss |
+| BENCH2 MPU (DSi mode) | region 6 = main RAM 16 MB, cachable + bufferable (write-back); no free region |
+| CORE_BENCH synthetic loops | Thumb 174 -> 136, ARM (mixer-like) 174 -> 166 ARM9 cycles per GBA instruction; IRQs on/off: same; calibration loop 7.0 cycles (CPU at full speed) |
+| GDB step count (melonDS), Thumb ADDS | 96 -> 79 ARM9 instructions per GBA instruction (0.3.15 -> 0.3.16) |
+| Clock | ARM9 already at 134 MHz in DSi mode (BlocksDS default) |
+
+**Native-execution proof of concept (JIT_POC, 0.3.24, DSi hardware).** A small translator turns the CORE_BENCH Thumb loop (ADDS imm, ADDS reg, LSLS, EORS, LDR/STR IWRAM, B) into ARM9 code: GBA r0-r7 in host r4-r11, GBA NZCV = host CPSR flags, inline IWRAM path. 1,000,000 GBA instructions:
+
+| Mode | Time | ARM9 cycles per GBA instruction | Result hash |
+|---|---|---|---|
+| Interpreter | 1,196 ms | 160 | b028dfec |
+| Native (translated) | **32 ms** | **4.3** | b028dfec (same registers, flags, IWRAM) |
+
+37x faster with an identical result. Full speed needs <= 11.5 cycles per instruction, so a block translator can reach it. First run failed with UNDEFINED_INSTRUCTION in Thumb state (GCC turned the call through a constant pointer into a direct `bl`); fixed with an indirect `blx`.
+
+**Device freeze, second cause found.** 0.3.8 froze once more: the first Wi-Fi join failed, the autorun started during the retry wait, and the scheduled rejoin ran during the GBA ROM reads (`NET state=rejoin` at T=10786, run start T=9768). Fix 0.3.9: quiet mode (no Wi-Fi join during GBA work) and the autorun waits for the full link. No freeze since (6 device sessions).
+
+**Static-IP fallback misfire (fixed 0.3.10).** After the Mac tool closed, the DSi saw 2 connection resets and 1 timeout and dropped its static IP. A reset proves the IP path works; the fallback now needs no reset and no link in the session.
+
+## 1d. Block Translator v1 (Thumb, 0.4.0, DSi hardware)
+
+`src/arm9/source/jit.c`: GBA Thumb code from ROM -> ARM9 code. GBA r0-r7 in host r4-r11, NZCV in the host CPSR, inline IWRAM/EWRAM/ROM loads and IWRAM/EWRAM stores; any other address leaves the block before the instruction (the interpreter runs it). A block runs only if its longest path ends before the next event. Blocks end before short backward branches, so the interpreter's spin skip still works.
+
+| Run (300 frames) | JIT off (0.3.23) | JIT on (0.4.0) | State CRC with JIT |
+|---|---|---|---|
+| FireRed | 22.5 fps | 20.4 fps | 54246bc8 (= reference) |
+| Seaglass | 21.1 fps | 18.2 fps | 6472c2a8 (= reference) |
+
+Exact, but not faster yet: 3.85 M of FireRed's 9.1 M real instructions run native, 2.85 instructions per block call, and every call is a C round trip. Main block enders (run-time count): BLS backward 845 K (an I/O polling loop: stays in the interpreter), BNE backward 45-54 K, POP 16-26 K, PUSH 8-11 K, BX 2-3 K. Default: JIT off (`JIT ON` in autorun enables it).
+
+Faults found on the way: (1) without spin skip the VBlank wait loop ran natively (47 M instructions): blocks now end before short backward branches and native stores count `mem_writes`; (2) hash collisions re-filled the code arena: table 8 K -> 32 K entries.
+
+0.4.1 (melonDS, state CRC = reference for both games): direct block chaining (static and dynamic targets, budget-checked in native code), shared memory stubs (code size per access 40 -> 12 words), PUSH/POP inline (IWRAM stack, `pop {pc}` chains), counted short loops run natively (polling loops stay in the interpreter), blocks whose first access is I/O fall back after 4 misses. Spin skip bound by what the loop read (VCOUNT only: line ends; DISPSTAT: HBlank + line; other I/O: events). DSi measurement pending (see below).
+
+**Freeze stress test (0.4.0, DSi, 2026-11-25 afternoon): not reproduced.** 16 back-to-back 16 MB ROM scans with 1,501 pings during them, then 3 repeats of the exact freeze flow (reboot, link, autorun GBA runs, host only listening): all clean (about 22 heavy SD sessions). The 0.4.1 freeze log ends at `GBA_HEADER` (start of the scan) with the link up and quiet mode on, so a Wi-Fi join was not the cause there. Status: open, not reproducible on 0.4.0; a race between SD and Wi-Fi traffic on the ARM7 (both on the DSi SDIO controllers) is a hypothesis, not proven.
+
+**DSi freeze during the 0.4.1 test (open).** After the upload of the shared-stub build the DSi stopped answering (no link for > 6 min, no CRASH.LOG entry pulled yet). The same build passes in melonDS with exact CRCs. The Mac tool closed the link during the run (its wait was shorter than the run), so the DSi made TCP reconnect attempts during ROM reads; a DSi-only translator fault is also possible. Next step: power cycle, pull the logs, then decide. Until then no device runs.
+
+## 1e. Memory and Size (2026-11-25)
+
+| Item | Before | After | How |
+|---|---|---|---|
+| ARM9 static BSS | 418.9 KB | **19.8 KB** | LZ77 window 256 KB -> 4 KB (12-bit displacement); directory list packed on the heap (was 49.7 KB fixed); scan buffer, autorun lines, JIT PoC: temporary heap; one 4 KB Wi-Fi transfer buffer (was 2 x 16 KB); LZ77 window + renderer OAM list share one 4 KB GBA scratch buffer (pool, allocated only when a GBA game runs); OAM entry 26 -> 14 bytes |
+| ARM9 code | 262.8 KB | **188.2 KB** | cold code -Os, hot core objects -O3 per object; dev tools only with `make DEV=1`; one CRC-32 (64-byte nibble table); HLE BIOS without floating point (sine: exact 65-entry quarter-wave table, Sqrt: exact integer root, ArcTan/ArcTan2: BIOS fixed-point algorithm from GBATEK, MidiKey2Freq: integer) so libm is gone (-9.7 KB); printf without float (`__l_vfprintf`) and an empty `tzset` (no TZ parser, no scanf) (-12.4 KB); DSWiFi ARM9 rebuilt (same tag v1.25.0-blocks) with IPv4-only lwIP, `third_party/dswifi_ipv4` (-21.5 KB: IPv6, DHCPv6, MLD, ND), and without IGMP, ACD, raw sockets, IP reassembly/fragmentation, broadcast/multicast ping (-6.7 KB), and without DNS (numeric addresses only; -1.3 KB code, -1.2 KB BSS) |
+| ARM7 code | 55.0 KB | **50.5 KB** | no sound / camera FIFO services (not used) |
+| `OpenDSi.nds` | 346.6 KB | **266.2 KB** | (less for Unlaunch to load at each boot) |
+| GBA heap pool | 544 KB | **532 KB** | HLE BIOS 16 KB -> 256 B (other BIOS reads are 0, unchanged), + 4 KB scratch |
+
+All exact: host STATE_HASH and framebuffer hash; melonDS state CRC for FireRed/Seaglass 300 frames. Speed unchanged (melonDS FireRed 36.9 s, Seaglass 60.2 s). IPv4-only Wi-Fi checked in melonDS (DHCP, link 630 ms, PUT of the 267 KB .nds at 215 KB/s with CRC OK, GET byte-identical); WPA2 runs in the unchanged ARM7 library. Kept: the 16 KB DLDI area (our patcher copies our own DLDI driver into DS-mode children; a flashcart driver can need the full size). Measured trap: with `#pragma GCC optimize("O3")` alone under a global `-Os` the core ran 14 % slower; the hot objects now get `-O3` on the command line.
+
+## 1f. Boot Path (2026-11-25)
+
+Faults found in the boot path:
+1. **The menu waited for the Wi-Fi link at every boot** (autorun gate ran even without `autorun.txt`): on the DSi the full link time (3-5 s), in melonDS without a host 30 s. Now the menu is drawn before the Wi-Fi init; the gate runs only when `autorun.txt` exists.
+2. **The last-session check read the whole BOOT.LOG at every boot** (the log only grows: 46 KB on the DSi). Now it reads the last 512 bytes. Logs over 64 KB rotate to `*.OLD` at boot (bounded size).
+3. **Each boot log line was a separate SD open/append/close** (5-7 per boot). Now boot lines collect in a heap buffer and are written once per log after the menu is up; a crash log line flushes them first; the Wi-Fi mirror still sends each line live.
+4. The ms timer now starts before the SD init (`sd_init_ms` in the BOOT line).
+
+melonDS (DS mode): menu visible at **16 ms** from the timer start (SD init 8 ms). **DSi hardware (0.4.0): SD init 21 ms, menu visible at 37-48 ms, BOOT_DONE 58-74 ms** (before: menu after the Wi-Fi link, 3-5 s).
+
+## 1g. Hardware Accuracy (jsmolka gba-tests, 2026-11-25)
+
+Public hardware test ROMs (MIT, github.com/jsmolka/gba-tests), run on the host probe: `src/tools/gbaprobe/hwtests.sh` (r12 = number of the first failed test, 0 = pass).
+
+| Suite | Before | After | Fix |
+|---|---|---|---|
+| thumb | pass | pass | - |
+| memory | pass | pass | - |
+| arm | **fail 234**, then 513 | **pass** | TSTP/TEQP/CMPP/CMNP (Rd = 15, S): CPSR = SPSR, no flush; LDM/STM empty list: only r15, base +/- 0x40 |
+| bios | **fail 1** | **pass** | BIOS read protection: a BIOS read from outside returns the last BIOS fetch (start-up 0xE129F000, SWI 0xE3A02004, IRQ 0xE25EF004, after IRQ 0xE55EC002) |
+| save/flash128 | **fail 5** | **pass** | 8-bit save bus: wider reads repeat the byte, wider stores write the byte lane of the address |
+| save/flash64 | **fail 5** | **pass** | + Flash 64 KB chip ID (Panasonic 32/1B), no bank switch |
+| save/sram | **fail 2** | **pass** | save type from the ROM tag: plain 32 KB SRAM (no Flash commands) |
+| save/none | pass | pass | - |
+| nes (runs code from VRAM) | stopped (bad PC) | runs | code may run from PAL/VRAM/OAM |
+
+FireRed/Seaglass reference (state hash, 300/1800 frames) unchanged by all fixes; melonDS CRC unchanged; speed unchanged.
+
+## 1h. Romhack: Pokemon Lazarus v2.0 (2026-11-25, host probe)
+
+32 MB decomp-based hack, Flash 128 KB save. Played with scripted A presses (`KEYS=` in the probe, new): 12,000 frames.
+
+| Check | Result |
+|---|---|
+| Boot, intro, title screen | correct (frame 1800 title) |
+| Professor intro, naming, overworld, cutscenes, indoor maps, name-tag text boxes | correct |
+| In-game save ("SAVING...") | 14 Flash sectors written, both 64 KB banks |
+| Starter received (Popplio), nickname screen | correct |
+| Paged ROM (DSi mode) vs flat | same state hash (d8046ffc at 12,000 frames) |
+| Host time | 4.8 s for 12,000 frames |
+
+**DSi (0.4.0 + key input, 2026-11-25 14:55):** Lazarus 1800 frames (intro + title, no input): **18.0 fps**, state_crc **e488b4cd = host (EXACT)**; 96.2 M GBA instructions, real 99.5 s, of which render 14.0 s, halt 16.9 s, sync 1.1 s, page misses 0.5 s (50). Save scan 2.1 s (32 MB). FireRed 300 regression: 28.3 fps, CRC 54246bc8 EXACT. Few instructions per frame (53 k vs FireRed 194 k) but slower: the time goes to per-scanline work (render about 7.8 ms per frame, HBlank events while halted), not to the CPU. Next target.
+
+Core change: KEYINPUT now comes from `g->keys` (was fixed "no key"). A stall at "Come, let's get inside." was a probe bug (key script cut at 1024 chars), not a core bug.
+
+## 1i. ARM Translator for IWRAM/EWRAM Code (2026-11-25, DSi hardware)
+
+Profile (host probe, new `PROFILE=`): in decomp hacks the ARM sound mixer in IWRAM is most of the work: Lazarus gameplay 78 % ARM IWRAM (72.5 % in two 64-byte blocks), Seaglass 76 %; Thumb ROM 21-22 %. The Thumb translator (1d) only covered ROM Thumb code, so it could not win. Interpreter cost: about 115 ARM9 cycles per GBA instruction.
+
+`src/arm9/source/jit_arm.c` (DEV, `JITA ON`): ARM blocks from IWRAM/EWRAM, 10 most used GBA registers in host r0-r9, flag-preserving memory stub (IWRAM, EWRAM, ROM pages), native loops with a flag-free budget check (computed jump) at each backward branch, source words compared at each entry (code in RAM can change), blocks chained in C while the budget allows.
+
+| DSi run | Interpreter | v1 | + chaining | CRC |
+|---|---|---|---|---|
+| Lazarus 600 frames | 30.5 fps | 38.1 | **41.5** | 5e6ffe52 exact |
+| Seaglass 300 | 26.1 | 29.1 | **31.4** | 6472c2a8 exact |
+| FireRed 300 | 28.3 | 32.1 | **35.3** | 54246bc8 exact |
+| Lazarus 1800 | 18.0 | - | **32.8** | e488b4cd exact |
+| Seaglass 1800 | - | - | **43.9** | 31eac65b exact |
+| FireRed 1800 | - | - | **43.3** | 28b38309 exact |
+
+Chaining: entries per run 76 -> about 1,200 GBA instructions (Seaglass: 27,613 -> 2,215 runs). Lazarus first 600 frames: native 7.6 M of 8.1 M ARM IWRAM instructions; the rest is Thumb (ROM 5.0 M, IWRAM 2.6 M) = next target (Thumb translator v2 on the same design, return-address stack for BX LR / POP {PC}).
+
+**Release build (always on, 2026-11-25):** stats and `JITA` commands stay DEV-only. .nds 267.3 -> 275.5 KB (+8.2 KB). Run-time RAM while a GBA game runs: code arena 64 KB + block table 24 KB (the 3 test games use about 5 KB of code). DSi: Lazarus 1800 33.0 fps (e488b4cd exact), FireRed 300 35.4 fps (54246bc8 exact); melonDS Seaglass/FireRed 300 exact.
+
+**Link fix (same session).** After a Mac-side timeout the DSi stayed "linked" on a half-open TCP link and never dialed again (log: linked at T=279 s to a Mac session that had already closed). DSi: a link with no byte from the Mac for 90 s is closed (`IDLE_MS`); Mac tool: `wait:` sends PING every 20 s. Verified: 100 s wait with 5 PONGs; silent test host -> DSi closed after 90.0 s and dialed again.
+
+## 1j. Combined ARM + Thumb Translator (2026-11-25, DSi hardware)
+
+`src/arm9/source/xlate.c` replaces `jit.c` (Thumb v1, removed) and `jit_arm.c`: Thumb and ARM front ends make one record per GBA instruction (Thumb op -> equivalent ARM op, or PUSH/POP/LDMIA/STMIA via one range check, BL pair, ROM literal = constant at translation); one back end. Hook: taken branches in both interpreters.
+
+| Step (DSi, all CRCs exact) | Lazarus 600 | FireRed 300 | Seaglass 300 | Finding |
+|---|---|---|---|---|
+| ARM-only translator (1i) | 41.5 | 35.4 | 31.4 | baseline |
+| + Thumb, 64 KB arena | 39.1 | 33.8 | 30.3 | arena flushed 94x (Lazarus 1800) |
+| 256 KB arena, hot = 32 | - | 35.3 | 31.7 | native 18-21 cycles/insn; entry cost 720-1700 cycles per run |
+| Thumb only for blocks with a loop | 40.4 | 32.3 | 31.0 | native 10-11 cycles/insn; hook on every Thumb branch costs 7.6 % (FireRed) |
+| + DTCM hotness filter (untagged) | 39.6 | 30.2 | 32.8 | "never" marks hid the mixer entry (slot sharing) |
+| + 4-bit tag per slot | 41.7 | 35.9 | 32.5 | |
+| + word compare instead of memcmp | **43.4** | **36.1** | **32.7** | entry overhead -55 % |
+
+| + stubs in ITCM (free ITCM tail, no .nds bytes) | 43.5 | 36.0 | - | |
+| + hot blocks promoted into ITCM | 43.6 | 36.0 | 32.6 | identical with/without: promotion removed |
+
+**ITCM overflow bug (found and fixed):** with promotion, Seaglass hung in melonDS. GDB (melonDS stub): data abort in `xtranslate`, address r6 + r0 = 0x01008000 = one word past ITCM. After an overflow the emitter stops, but branch fix-ups still patch cb[cn]; the main arena has 64 words of slack, the ITCM region had none. Fix: 8 words of slack. Lesson: my build filter matched "error" in lower case only and hid an assembler "Error:" once, so a DSi run used an old binary; filters are now case-insensitive.
+
+**Release, 1800 frames (DSi, 2026-11-25 17:30):** Lazarus 37.5 fps (e488b4cd exact), Seaglass 45.6 (31eac65b exact), FireRed 47.3 (28b38309 exact). .nds 279.6 KB.
+
+**Network fixes (same day):** (1) idle link 90 s -> close + redial (half-open TCP); (2) 10 connect timeouts in a row -> join the AP again (seen: "linked" with IP, but no ping answer and "host not reachable").
+
+Why straight-line Thumb is not translated: translated code is in main RAM and the ARM9 I-cache is 8 KB; a block entry costs many line fills, while the interpreter runs from ITCM. Loops amortize this, straight code does not. Remaining native cost is mostly data access (GBA RAM in main RAM, stubs); next ideas: inline IWRAM fast path for predictable bases, direct block linking without C, software return stack for Thumb returns.
+
+## 1k. Play Mode (2026-11-25, DSi hardware)
+
+Before: choosing a .gba ran a fixed number of frames with no input (a test run). Now (`gba_play`): DS buttons -> GBA KEYINPUT every frame (same bit layout), exit = hold L+R+START+SELECT, `<rom>.sav` loaded at start and written when the game has not touched the save chip for 60 frames (only if the CRC changed) and at exit, speed limit 59.73 fps, screen drawn every 2nd frame. Release: Wi-Fi radio off while a game runs (`net_pause` / `net_resume`, no re-init). DEV commands: `KEYS A@1900/40*253:4` (scripted buttons), `GBAPLAY <frames> <rom>`, `WIFIOFF ON`.
+
+| Test (DSi) | Result |
+|---|---|
+| Lazarus, scripted A presses to frame 12,000 (same as the Mac probe run) | game saved: `.sav` 131,072 bytes written in 1.04 s, CRC 76d07e15 = Mac core save memory (exact) |
+| Gameplay speed (frames 10,860-11,040) | 26.3 fps, render 48 % of the time (about 36 ms per drawn frame on gameplay screens; title screen: 8 ms) |
+| Same run, log pull over Wi-Fi during ROM page reads | ARM7 hang (ARM9 waits in swiIntrWait for the ARM7), watchdog rebooted after 10 s. Reproduces the freeze class: SD + Wi-Fi traffic together |
+| Radio off during play (WIFIOFF ON), 600 frames | no hang; radio on after exit, AP joined again in 11 s, Mac link back |
+
+Also fixed: the "10 connect timeouts" recovery called `net_reinit` (reboot + static IP off); now it only joins the AP again. Open: EEPROM save type not emulated yet.
+
+## 1l. Hardware Video: GBA Picture on the DS 2D Engine (2026-11-25, DSi hardware)
+
+`src/arm9/source/gba_video.c`: tile modes 0-2 are drawn by DS engine A (same tile/map/palette/OAM formats and register offsets). Per GBA frame: changed 1 KB VRAM blocks (core dirty bits on every VRAM write), palette, OAM (positions +8/+16), registers (scroll -8/-16, affine reference points, windows normalized per the GBA rule and moved, DISPCNT bit mapping, GBA mode 1/2 -> DS mode 2). Bitmap modes 3-5: software renderer into a DS bitmap BG (bank D). Border: window 0 mask when the game uses no windows; black bars above/below via master brightness switched by a VCount IRQ (lines 16 and 176). DEV: `SHOTS f1,f2` = display capture -> /OpenDSi/shot_NNNNN.bmp.
+
+| DSi (all CRCs exact) | Software renderer | DS hardware |
+|---|---|---|
+| Lazarus 600 | 43.4 | **57.5** |
+| Lazarus 1800 | 37.5 | **49.5** |
+| FireRed 300 | 36.1 | **41.7** |
+| Seaglass 300 | 32.7 | **41.9** |
+| Lazarus play mode, 12,000 frames, scripted A | 26.3 | **50.0** (render 0.26 ms per frame; save CRC 76d07e15 and state d8046ffc exact) |
+
+Screenshots (DSi, display capture): title, intro, overworld, indoor scenes with text boxes and name tags, naming screen: correct. A black band and a black strip in two indoor frames are part of the game (same in the Mac software render). Known limits: per-scanline effects (HBlank DMA, mid-frame register writes) use the register state at frame end; with game windows on, the 8-pixel left/right border can show outside-window layers.
+
+## 1m. Sound: Direct Sound FIFOs -> DS Channels (2026-11-25, DSi hardware)
+
+Core: FIFO A/B (32 bytes each), one byte played per overflow of the selected timer (SOUNDCNT_H bits 10/14), refill by DMA1/2 with special timing (4 words, fixed destination) at 16 bytes or less, FIFO writes at 0x040000A0-A7, reset bits 11/15. This changes the emulated timing, so all reference CRCs changed (Mac flat = Mac paged = DSi):
+
+| Run | Old CRC | New CRC (sound DMA) | DSi |
+|---|---|---|---|
+| FireRed 300 / 1800 | 54246bc8 / 28b38309 | 2fe9d890 / 49d0475b | 2fe9d890 exact, 39.9 fps |
+| Seaglass 300 / 1800 | 6472c2a8 / 31eac65b | 7c666d41 / fe934084 | 7c666d41 exact, 40.2 fps |
+| Lazarus 600 / 1800 | 5e6ffe52 / e488b4cd | 4f65643a / 07aa0186 | both exact, 54.1 / 46.6 fps |
+
+Frontend (`gba_audio.c`): the played bytes go into two looped 4 KB rings; the ARM7 plays them on DS channels 0/1 (new mailbox fields + ODSI_CMD_SND_START/STOP, no libnds sound FIFO module). Play position from the bus clock; the writer stays 1200 samples ahead and re-syncs (short silence) when the game runs slower than real time: Lazarus title 600 frames at 54 fps = 90 re-syncs. Not heard yet (remote test). PSG channels (square/wave/noise) not emulated yet.
+
+**User report (DSi, release): audio dropouts and visual glitches.** Fixes:
+- Audio rate control: the DS playback rate follows the buffer level (70-100 % of the GBA rate, 1/8 of the error per frame, new ODSI_CMD_SND_RATE); ring 8 KB, lead 1800 samples (135 ms). Lazarus gameplay 9000 frames (49 fps): re-syncs 1196 per 900 frames on the old scheme -> 270 (lead 1200) -> **172 in 183 s** (lead 1800). The rest: moments below 70 % speed (more speed is the cure).
+- Video: palette, OAM and registers are staged and applied in the DS VBlank IRQ (the screen never mixes two GBA frames); VRAM tiles are still copied at once. melonDS FireRed 900: picture correct, state 172cdd8c = Mac.
+
+Also: the libnds template rule "L+R+START+SELECT = leave" removed from the ARM7 loop (it was the same as the play-mode exit combo). The Makefile now cleans the ARM9 objects when the build mode (release/DEV) changes.
+
+## 1n. Toward Stable 60 fps: FireRed Gameplay Benchmark (2026-11-25, DSi hardware)
+
+User verdict after playing FireRed (DEV build, Wi-Fi on): audio dropouts and stutter, "unplayable compared to GBARunner2". Live log: 73 % of the time at 60 fps, dips to 32-44 fps, SD page stalls up to 130 ms per second. User decision: no approximate fast mode; exact core, optimized. Goal: stable 60 fps.
+
+`src/tools/frbench.sh`: FireRed, scripted (A through the intro, Oak, naming, then walking in the bedroom), 8600 frames, no speed cap, DEV build; expected CRC 656b1297 (Mac core). ROM cache now sized at start: up to 200 pages (12.5 MB), 1 MB heap reserve.
+
+| Run (DSi, all CRC exact) | avg fps | windows >= 59 fps | min / p10 | note |
+|---|---|---|---|---|
+| baseline (12.5 MB cache) | 66.4 | 85 % | 32.0 / 54.0 | 75 page loads, 712 ms |
+| + interpreter tail: event countdown in a register, r15 only for hi-reg ops, brk on I/O sync | 66.7 | 85 % | 32.1 / 54.3 | tail 24 -> about 19 instructions: no measurable gain |
+| + straight-line Thumb blocks (>= 8 instructions) | 46.0 | 7 % | 27.2 / 39.4 | 107,532 translations, 278 arena flushes, 64.6 s translating |
+
+Breakdown of the 66.7 fps run (128.9 s): native code 17.3 s for 236 M instructions (69 %, 9.8 cycles each); translator entry 5.4 s (667 k runs); translation 2.6 s; event processing incl. frame callback 15.5 s; interpreter about 80 s for 108 M instructions (about 100 cycles each: memory latency, not the dispatch tail).
+
+| + fixed Thumb mapping (shared entry/exit), straight-line on | 49.7 | 18 % | 29.1 / 42.2 | 106,987 translations, 239 flushes: blocks only 170 -> 146 words |
+| + 1 MB arena (ROM cache reserve 2 MB) | 50.4 | 33 % | 29.5 / 41.8 | still 102,130 translations: |
+| + block table 2K -> 8K slots | 67.2 | 75 % | 35.6 / 52.6 | 16,106 translations, 7 flushes: the 2K table collisions caused the churn |
+| + per-run DEV profiling off (XL_PROF) | **76.6** | **89 %** | **41.2 / 59.0** | median 89.7 fps; the profiling itself cost ~13 % |
+
+Finding: native code is 7-10x faster than the interpreter, and straight-line Thumb code would pay off if its code were small. A Thumb block is about 170 ARM words (prologue/epilogue load/store 10 registers per block, literals). Next: fixed Thumb register mapping (GBA r0-r7 -> host r0-r7, SP -> r8, LR -> r9), one shared entry/exit stub, so blocks hold only their body.
+
+## 1o. Frame Lock to the DS Screen (2026-11-25, DSi hardware)
+
+Old play-mode limit: busy wait on a millisecond timestamp (judder from ms rounding and an unsynchronized timer, CPU spinning, catch-up bursts after slow frames). New: one GBA frame per DS VBlank (59.83 Hz; GBA 59.73 Hz). Early frame: sleep in `cothread_yield_irq(IRQ_VBLANK)` (CPU halted, other threads run). Late frame (a VBlank already passed): no wait and no catch-up. Audio rate control may now run up to 1 % faster (absorbs the 0.17 % DS surplus). Picture state is applied in that same VBlank (1l staging): constant one-frame latency.
+
+FireRed play mode with the benchmark script (DEV: `NOSAVE` keeps the player's .sav untouched): 7074 frames slept (82 %), 1526 late (18 %), 151.9 s for 8600 frames (ideal 143.7 s), audio re-syncs 48 in 152 s, state 656b1297 exact.
+
+## 1p. Audio-Driven Pacing: Constant Pitch (2026-11-25, DSi hardware)
+
+User report after 1o: "the audio feels slow motion almost all the time". Cause: the pitch followed the buffer level; after every dip the buffer refilled only through the 0.17 % DS surplus, so the pitch stayed low for long. A speed-following pitch (game speed smoothed over 16 frames, +-2 % buffer trim) still gave true pitch in only 58 % of frames (2591 rate changes).
+
+Now: pitch = GBA rate; the emulator refills the buffer instead: an early frame skips the VBlank wait while the sound buffer is below its target (bounded by the buffer: game time tracks real time). Emergency only: buffer under half the target -> slower; 1.5x over -> 1 % faster.
+
+| FireRed play, scripted, 8600 frames (DSi) | true pitch (within 1 %) | rate changes | re-syncs | waited / late / refill frames | state |
+|---|---|---|---|---|---|
+| buffer-level pitch (1o) | not measured ("slow motion") | 346 | 48 | 7074 / 1526 / - | exact |
+| speed-following pitch | 58 % | 2591 | 44 | 7064 / 1536 / - | exact |
+| **audio-driven pacing** | **97 %** | 270 | 48 | 6575 / 1896 / 129 | exact |
+
+## 1q. Night Session: Exactness Hunt, FIFO Code Ring, Translator Cost (2026-11-25/26)
+
+**Late frames come from translation spikes.** Per-second windows below 59 fps (FireRed bench): 1718 ms of 1986 ms over budget was translation (about 0.5 ms per block), SD 374 ms.
+
+**Translation queue (translate in idle time): removed.** A queue drained before the VBlank looked worse, but that measurement was invalid: straight-line Thumb translation had stayed off after a bisection step. Not pursued further (idle time is short in heavy scenes anyway).
+
+**Exactness hunt (DEV tools, kept):** `MEMHASH` (state hash every 60 frames vs the Mac core), `MEMHASH2 lo hi` (per frame, per region: registers, cycles, EWRAM, IWRAM, I/O, palette, VRAM, OAM), `IWDUMP f` (IWRAM to SD), `TRACEW lo hi` (IRQ entries, spin skips, native runs), `XLMASK` (switch off ARM/Thumb/literals/PUSH-POP/BL/hi-reg translation), `XL_OVERSHOOT` check. Chain of evidence: first divergence frame 1205, IWRAM only, a saved return address in the IRQ frame 3 instructions apart, spin skip 24044 vs 24043 periods, no budget overshoot, divergence also with all translation off -> the cause was not the translator: in the frame callback an `else if` skipped the scripted buttons whenever a translation was pending. Fixed; window exact again.
+
+**FIFO code ring:** only the oldest 64 KB chunk of code is evicted when the arena is full (was: full flush). Exact (melonDS + DSi bench 656b1297). Bench unchanged (76.2 fps): the ~16,000 translations are new code (intro, Oak, naming, house), not churn.
+
+**Translator cost:** phases (DSi): scan 2.28 s, emit 4.44 s, cache maintenance 0.18 s for 16,031 blocks / 485,437 instructions = about 1900 ARM9 cycles per translated instruction. Warm-cache re-translation is ~75 % of the cold cost (not a cache effect); `-O2 -marm` instead of `-Os` Thumb: no change. MPU check: main RAM is cached and write-buffered (region 6). Host harness `src/tools/xlbench` (the translator compiled on the Mac, fed with the FireRed branch targets): 0.58 us per block; flat profile (decode, classify, emit helpers). A faster translator needs a table-driven emitter; the larger lever is the entry/exit cost (about 18 s per bench run: 4.5 M runs return through C) -> direct block linking (needs safe invalidation with the FIFO ring).
+
+Open: one DSi run stopped at frame 8580 of 8600 with no log after it (radio off; suspected ARM7 stop, the old freeze class); the preceding host script had been cut off mid-run.
+
+## 1r. Lazarus Gameplay: Stack Overflow Fixed, Robustness (2026-11-25/26 night, DSi hardware)
+
+New benchmark `src/tools/lzbench.sh`: Lazarus, A every 40 frames from 1900, 12000 frames, no speed cap. Mac reference (with sound DMA): **1cee621f**.
+
+**Crash (deterministic, frame ~1930):** ARM9 data abort in `dma_run`, then a prefetch abort at 0, with the stack pointer **inside the core struct** (sp 0x02FF57A0 / 0x02FF56A0; `gba_core` 0x02FF4100-0x02FF5C20, DTCM stack top 0x02FF7DC0 = 8.6 KB of stack). The stack showed `dma_run` / `gba_write16` frames repeating: DMA to I/O (sound FIFO, HBlank DMA into scroll registers) syncs events, which can start more DMA. Not a problem on the Mac (large stack). Fixes:
+- the GBA run gets its own 32 KB stack in main RAM (trampoline `call_on_stack`; IRQs and cothreads use the current sp). Watermark: Lazarus gameplay needs **9200 bytes** (more than the old 8.6 KB);
+- logging is deferred during runs (RAM buffer 8 KB) and flushed once per frame: no SD writes from deep core callbacks.
+
+**FIFO eviction bug:** only blocks that *started* in the evicted chunk were forgotten; a block starting before the chunk and ending inside it kept running overwritten code. Now every overlapping block is forgotten (blocks store their length).
+
+**Translator memory first:** with a 3 MB arena the allocation failed after the ROM cache and Lazarus ran without the translator (16.8 fps instead of ~45, silently). The arena and table are now allocated before the ROM cache, which takes what is left (1 MB heap reserve).
+
+**DMA fast path:** writes by a DMA into display registers (0x08-0x55: scroll, affine, windows, blending) skip the event sync, the frontend notify and the next-event computation (HBlank DMA does this every line). CPU writes keep the full path (a DMA write earlier in emulated time must not come after them). All Mac references unchanged (check.sh, FireRed bench 656b1297, Lazarus 1800 07aa0186, Lazarus 12000 1cee621f).
+
+| Lazarus gameplay (DSi) | avg fps | p10 | median | 60-fps windows | translations / evictions | CRC |
+|---|---|---|---|---|---|---|
+| 32 KB run stack, 1 MB arena | 44.8 | 41.2 | 47.0 | 21 % | 45,350 / 471 | exact |
+| + DMA fast path, 3 MB arena | 45.6 | 41.6 | 47.8 | 24 % | 40,342 / 394 | exact |
+
+Lazarus costs (267 s run): translation 31.8 s (45k blocks: Lazarus runs far more distinct code than FireRed), halt steps 22 s (424k steps, ~1 per scanline: HBlank DMA), SD 1.3 s. The 3 MB arena was not worth 2 MB of ROM cache: back to 1 MB.
+
+**Direct block linking (tried, reverted):** linkable exits (branch/fallthrough/BL to ROM blocks) with a flag-free budget check and a patchable branch; C patched the site when the target ran next; one budget bound (every Thumb block <= 256 cycles); all links undone before code memory was reused. Exact (melonDS, FireRed bench 656b1297). FireRed bench: 18k links made, C-level block entries 4.5 M -> 2.3 M, but 74.7-74.9 fps vs 76.2-76.9 without links (p10 55.7 vs 58): with profiling off a C entry is cheap, and the per-exit check, the 256-cycle cap and undoing links at 128 evictions cost as much. Reverted (right-sizing: no gain, no complexity). Duplication from overlapping blocks (host harness): FireRed x2.37, Lazarus x1.81.
+
+**Where Lazarus spends its time (DSi, sampling profiler):** each code path writes a phase byte (one store per transition); the DS VCount/VBlank IRQs (3 per frame) count the interrupted phase. Lazarus gameplay (48,099 samples): interpreter 47.6 %, native 22.7 %, translation 10.5 %, translator entry/lookup 9.3 %, halt 5.1 %, frame callback 3.1 %, sync 0.9 %, SD 0.4 %. Declines near events: only ~3 % of instructions. Interpreted-pc histogram (`IPROF lo hi`, build with -DODSI_IPROF), frames 6000-6600: hot spots are the ARM mixer (0x030058xx-0x030059xx, ~710 instructions per frame interpreted: blocks stop at its `push`/`pop` = ARM LDM/STM) and Thumb counting loops (e.g. 0x08114Exx: a 16-entry search loop) whose native run is cut by the budget at a scanline event: the exit is at the loop head, and short backward branches never called the translator, so the rest of the loop ran interpreted.
+
+Changes (exact: Mac refs unchanged, melonDS Seaglass/FireRed 300 and Seaglass 1800 fe934084; DSi measurement pending: the DSi stopped answering while idle at 00:45, needs a power cycle):
+- the Thumb hook also fires at short backward branches (polling loops: their branch is not translated, so the spin skip still sees it);
+- ARM LDM/STM translated (no S bit, no r15, base not in the list with writeback): one range check, plain loads/stores, n extra cycles like exec_arm.
+- Tried and reverted (no gain on the DSi): translator call at interpreter loop entry (43.9 fps); FIFO-DMA fast path (not state-neutral: the nested sync inside sound-DMA FIFO writes processes pending time).
+
+**DSi results, 2026-11-26 01:10-02:05 (all exact):**
+
+| Change | Lazarus gameplay fps | FireRed bench fps (60 fps windows) |
+|---|---|---|
+| before (entry hook reverted) | 44.7 | 73-77 |
+| + ARM LDM/STM, short-backward hook | 46.1 | 73.0 (84 %) |
+| short-backward hook off (A/B) | 45.8 | 73.5 (85 %) |
+| hotness threshold 6 / 13 (A/B) | 46.4 / 46.4 | - |
+| whole run on DTCM stack (A/B, unsafe for Lazarus) | - | 75.8 |
+| **hybrid stack: core on DTCM, SD/frame callbacks on main RAM** | **47.9** | **75.4 (90 %)** |
+
+| **2-way block table, counted keys never displace translated blocks** | **53.7** (median 59.7, 52 % at 60) | **80.2 (93 %, p10 70.3)** |
+
+| **+ Thumb BX translated (target stays Thumb: native exit to rm & ~1; ARM target: exit before)** | **55.0** (median 61.6, 60 % at 60) | **82.6 (94 %, p10 73.1)** |
+| **+ hotness filter 2 KB (was 1 KB; DTCM)** | **55.9** (median 63.3, 64 % at 60) | **82.8 (95 %, p10 74.9)** |
+| 1 KB filter + block-table lookup on a filter miss (A/B) | 55.7 | 81.2 (twice: lookups of untranslated pcs cost main-RAM accesses) |
+| re-tests after the table fix: hotness threshold 4 / entry hook | 53.3 / 52.5 (no gain, reverted) | - |
+
+Interpreted-pc profile after the table fix (`make DEV=1 IPROF=1`, frames 6000-6600): the hot spots were short Thumb functions that return with `pop {r1}; bx r1` (GCC interworking return); BX ended every block, so each return went back to the interpreter up to the next taken branch. The ARM mixer share dropped from 426 k to 45 k instructions with ARM LDM/STM.
+
+Block table: with the direct-mapped table Lazarus translated 43,150 blocks (28.4 s of translator time in 12,000 frames); new counters showed 34,713 translated blocks lost to collisions and 8,210 to ring eviction. Cause: chain lookups of successor pcs (only counted, not hot) took the slot of a translated block. Now: 2-way sets, way 0 = most recently used, a counted key never displaces code. Result: 1,339 translations, 0.85 s, 177 collision losses, 0 evictions. Exact (melonDS Seaglass/FireRed 300, DSi Lazarus 1cee621f, FireRed 656b1297).
+
+Hybrid stack: host backtrace probe (deepest chain: two levels of sound-DMA recursion) and DSi watermark: the core needs 2,028 B of the 6,216 B DTCM room (Lazarus); the run falls back to the main-RAM stack if the room is below 5 KB. Callbacks that go to the aux stack: ROM page miss (SD read), frame callback (video, audio, saves, log flush).
+
+DSi regression with the night build (1800 frames, exact): Lazarus 48.4 fps (07aa0186), Seaglass 78.5 (fe934084), FireRed 75.3 (49d0475b).
+
+## 2. Crash Dumps (DSi hardware, 0.1.0)
+
+Each logged PC matches the disassembly of `build/arm9.elf`.
+
+### 2.1 Data abort (`CRASH arm9abort`)
+```
+T=9378 EXCEPTION cpu=ARM9 kind=DATA_ABORT pc=02006002 thumb=1 stage=menu
+T=9394 REGS cpu=ARM9 r0=00000001 r1=0202a4d1 r2=deadbeef r3=10000000 r4=02ff75a0 r5=00000000
+       r6=00000010 r7=00000000 r8=0202c760 r9=0202daa0 r10=02041d44 r11=02ff75a6 r12=00000001
+       sp=02ff7398 lr=02008eaf r15=0200600a cpsr=200000d7 spsr=0000003f
+T=9410 MEMMAP cpu=ARM9 dsi_mode=1 pc_region=6 sp_region=7 lr_region=6
+disassembly: 02006002  str r2, [r3, #0]     (r2=0xDEADBEEF, r3=0x10000000: no MPU region)
+```
+
+### 2.2 Undefined instruction (`CRASH arm9undef`)
+```
+T=5768 EXCEPTION cpu=ARM9 kind=UNDEFINED_INSTRUCTION pc=02006006 thumb=1 stage=menu
+T=5779 REGS ... r15=02006008 cpsr=200000db spsr=6000003f
+disassembly: 02006006  udf #255
+```
+
+### 2.3 Main-loop hang (`CRASH hang`)
+```
+T=9503 HANG cpu=ARM9 pc=02006012 thumb=1 mode=SYS stage=hang_test beat=366 timeout_ms=3000
+disassembly: 02006012  b.n 02006012      (infinite loop)
+0.2.1: T=8751 HANG ... pc=02006062 ... then T=8800 AUTO_REBOOT after_s=10
+```
+
+### 2.4 Retail start: Mario Kart DS
+```
+T=5826 NDS_STAGED bytes=1113816 read_ms=142 kbps=7843
+T=5831 NDS_WARN retail=1 card_read_patch=absent save_redirect=absent expect=hang_at_first_card_read
+T=5837 NDS_JUMP entry9=02000800 entry7=02380000 total_ms=190
+```
+Result: no return. Exact stop point after the jump: **not measured**. OpenDSi has no code on the CPU after the jump. The cause in the log is the known gap (no card-read patch). It is not a measured fault address.
+
+## 3. Wi-Fi Faults Found and Fixed
+
+| Symptom | Evidence | Root cause | Fix |
+|---|---|---|---|
+| DSi "Searching", never joins | `NET state=assoc ssid=wfc_saved`, no change | No WPA network saved in DSi settings | `/OpenDSi/wifi.cfg` (ssid, pass) |
+| "name not found", `aps_seen=0` | A/B test: BlocksDS core sees 1 AP, OpenDSi ARM7 sees 0 | ARM7 VBlank did not call `Wifi_Update()` | Call it each VBlank |
+| Join OK, stuck at "Acquiring DHCP" | lwIP runs in a cothread | `swiWaitForVBlank()` never yields | `cothread_yield_irq(IRQ_VBLANK)` |
+| Self-restart: no relink | no HELLO after RUN | Radio left on at the jump | `net_shutdown()` before `NDS_JUMP` |
+| One-time "cannot connect" | `T=5461 NET state=failed reason=cannot_connect` | Router refused the first join; no retry | Retry with backoff, rejoin on AP loss (0.2.1) |
+| Watchdog crash in IRQ | GDB: `libndsCrash("Using TLS from IRQ")` | File I/O inside the IRQ | IRQ return redirect to `hang_report()` |
+
+## 4. Open Findings
+
+1. Join + DHCP took 5.07-5.18 s on every boot. A static IP cuts it to 2.96 s (tested, #19). The rest is the WPA2 handshake.
+   Measured DSWiFi limits: a scan after `Wifi_DisconnectAP()` finds 0 APs; `Wifi_SetIP(0,...)` does not start DHCP on a live link; a second `Wifi_InitDefault()` in one session hangs in `swiIntrWait`. OpenDSi avoids all three.
+2. Retail `.nds` needs a clean-room card-read patch and save redirection.
+3. GBA: the interpreter core runs both test ROMs on DSi hardware at 26.1-28.4 fps (0.4.0), bit-exact with the host (CRC on device). Full speed needs native execution (ARCHITECTURE.md 6.2). For play speed the DSi needs native execution (ARM9 runs GBA code, MPU traps I/O). ROM paging exists (64 KB pages, 8 MB cache).
+4. ARM7 exception path is not tested on hardware. When ARM7 stops, there is no remote recovery (seen 2026-11-25: SD + Wi-Fi join at boot). Workaround: no long SD reads during the join.
+5. The test plan names New Super Mario Bros. and Pokémon Unbound. The card has neither. Substitutes: Mario Kart DS, Pokémon Seaglass.
+
+
+**Open lead (04:10, not yet measured on the DSi):** host event histogram for Lazarus (7,000 frames): 30 % of event distances at a sync are under 1,024 cycles (HBlank IRQ/DMA: 2 events per line). A native run is declined when the block's cycle maximum does not fit before the event, and then the interpreter runs to the event. DEV counters `decl_first` / `decl_mcyc` (GBA_JITA_LOSS) are in the build to measure that cost. Possible fix: budget checkpoints inside long straight-line blocks (exit at an instruction boundary), so that a block can start when its first segment fits. The DSi stopped answering after a reboot at 04:02 (needs a power cycle).
+
+**Morning 2026-11-26 (DSi, Lazarus gameplay, all exact):**
+
+| Test | fps | Finding |
+|---|---|---|
+| decline counters | 56.0 | declines cost only 13 M of ~3,350 M cycles (0.4 %): not the cause |
+| short backward branch to before the block = chain-stopping exit | 55.8 | no gain, reverted |
+| IPROF by cause (interpreted instructions per last native exit pc; `IPROF lo hi [window]`) | - | 524 k after breaks (I/O, IRQ), 446 k after exits at 0x08114E5C (return site, 7-instruction block rejected by XL_THUMB_MIN 8) |
+| short blocks allowed when they end in BX/BL/B/POP {pc} | 55.5 | interpreter 46 -> 39 %, translator entry/exit 10.6 -> 13 %: the gain moves into entry/exit cost. Needs direct block linking first. Reverted. |
+
+## Timing branch: speed work (2026-11-26, DSi, all exact unless noted)
+
+| Change | Lazarus bench fps (avg / median) |
+|---|---|
+| timing model + exact translator (start) | 34.1 / 44.7 |
+| budget checks inside blocks (segments), 2 MB arena | 36.8 / 39.8 |
+| stubs: constant costs per path, plain / prefetch variants | 39.3 / 46.1 |
+| shared Thumb tail (inline fetch), checks every 96 cycles | 39.7 / 44.6 |
+| direct block linking + short chaining blocks | 39.2 / 44.7 |
+| tight bounds (reachable regions, exact refill), MUL m via table, checks every 128 | **42.0-42.1 / 47.2** |
+| tier-2 region speculation (inline guarded accesses) | 39.2 (slower: reverted) |
+| budget check via ITCM helper | inexact with linking on Unbound: reverted |
+
+FireRed bench at be566e2: 64.5 fps (median 72.5), CRC 897eaf76 = Mac reference (main, old timing: 82.8).
+Main (old timing) Lazarus: 56.0 fps. XL_PROF (Lazarus): native 770 M instructions, 610 M of them ARM (IWRAM mixer); 25 ARM9 cycles per native instruction (main: 13).
+
+Findings:
+- Inflated worst-case bounds (WS1/WS2 regions, worst refill on every branch) put a budget check every 2-4 instructions in the mixer loop.
+- Tier-2 inline accesses: guesses were right (15.2 M hits, 156 misses), but code got bigger and slower: translated code runs from main RAM through the 8 KB I-cache, the stubs from ITCM. On the DSi, code density matters more than instruction count.
+- Upper bound for removing all dynamic prefetch-credit code: +10 % (measurement build, inexact).
+
+### Night 2026-11-26/27 (Lazarus bench, DSi, all exact)
+| change | Lazarus fps |
+|---|---|
+| eviction fix (linked entry) + credit helper (e7a4d2e) | 42.0-42.2 |
+| 2-way table MRU bit (no swaps) + DMA bulk path (plain regions) | 43.2 |
+| BIOS CpuSet/CpuFastSet bulk path | 43.7 |
+| Thumb exits to a loop head before the block start (ROM) | 44.4 |
+| 4-word source compare, tm_ms without 64-bit division, inline block hash, fwin_fill + dma_run in ITCM, dynamic-exit inline cache (91151b9) | 44.6 / 44.7 (two runs) |
+| same, XLNODYN (no dynamic-exit cache) | 44.7 |
+| same, XLRAMCHAIN (short RAM Thumb blocks) | 44.7 |
+
+Dynamic-exit cache and RAM chains: no measurable effect (within 0.1 fps).
+
+### Morning 2026-11-27 (Lazarus bench, DSi, all exact 697b1c60)
+| build / switch | fps |
+|---|---|
+| d4b6460: loop-weighted ARM register allocation, MUL m without table, fast load front-ends | **46.0** (two runs) |
+| same, XLNOLDF (no load front-ends) | 45.1 |
+| same, XLMTAB (old MUL timing) | 45.6 |
+| same, XLNOLOOPW (no loop weights) | 45.6 |
+| 7f79db1: + short credit helpers (use only / add only) | **46.9** (two runs) |
+| same, XLTSEG1 (one helper) | 46.2 |
+| same, XLNOLDFP (no ROM front-ends in prefetch code) | 46.9 (no gain: removed) |
+| + DMA contiguous path (one memcpy/fill per plain span, same mem_writes and VRAM dirty bits) | **48.7** (median 57.3, 60-fps windows 43 %) |
+| same, DMASLOW (per-halfword DMA loop) | 46.9 |
+
+### Event model fix (2026-11-27 late morning; new references, see HANDOFF)
+Sound FIFO refills were applied at the next sync point: results depended on where the core synced (probe SYNCALL=1 changed the hash of FireRed, Seaglass, Unbound, Monomyth, Lazarus). Now the timer overflow that starts a refill is an event; HBlank-DMA scenes no longer stop at every line end. With the fix, SYNCALL gives the same hash on all ROMs (Mac) and on the DSi (Lazarus bench bf3c8c5c with SYNCALL at 23 fps).
+| build (DSi Lazarus bench, all exact bf3c8c5c) | avg fps | p10 | median |
+|---|---|---|---|
+| old model (27f9d8a, ref 697b1c60) | 48.7 | 31.0 | 57.3 |
+| new model, event_dist grew: stubs fell out of ITCM (silent) | 43.3 | 37.5 | 47.6 |
+| new model, stubs in ITCM (ev2) | 43.1 (x2) | 37.2 | 48.6 |
+| same, HBLINEEND (old line-end events) | 41.1 | 27.3 | 48.6 |
+| same, SYNCALL | 23.4 | 20.9 | 24.9 |
+| + straight-line sound check in event_dist (ev3) | 43.8 | 38.1 | 49.2 |
+| + next-event cache (absolute time; EVCHECK: 0 late/0 early outside DMA on 6 ROMs) (ev4) | 45.6 | 39.4 | 49.9 |
+| same, EVNOCACHE | 44.2 | 38.8 | 49.5 |
+
+Heavy scenes are faster (p10 31 -> 39), the average is lower: gba_event_dist is called ~735 times per frame and costs ~5x the old HBlank-DMA early return (pc sampler: 7.8 % before the cache).
+
+**CORRECTION (afternoon): the new event model did not crash.** The data abort quoted earlier (r0=1, r11=0x0000f194) is from run `t_all` at 07:39, which pushed `ab_tseg.nds` (the prefetch front-end bug, fixed in 7f79db1); every CRASH.LOG pulled after 07:39 still contains it. What the new builds had is **2 hangs with no log** (ev3 run 1, ev4 run 3): no EXCEPTION, no HANG line, no reboot. Same kind as older hangs (00:45, 01:40, 05:52 after a reboot). Cause unknown. The ARM7 watchdog covers ARM9 hangs only: if ARM7 (SD, reboot) is stuck, nothing restarts the console.
+
+**ARM7 watchdog (new):** ARM9 publishes its main-loop beat in an own mailbox cache line (4 Hz watchdog IRQ); ARM7 restarts the console (I2C reset) when it stops for 60 s while armed (disarmed at .nds boot handoff). Covers ARM9 hangs the ARM9 cannot leave (IRQs off, nested exceptions: today's white screens). melonDS: `CRASH wd7probe` -> WD7_FIRED after_ms=60124; melonDS does not emulate the restart itself (the old crash reboot does not restart melonDS either). Tests: `CRASH hardhang`, `CRASH wd7probe`.
+
+Bug found and fixed on the way: the ROM front-end for prefetch code jumped into its own hit path when the ROM page was not loaded (data abort in Lazarus at frame ~480 in an IPROF run; the 900-frame game checks never evicted a page). New test option: DEV `ROMSLOTS n` (small ROM cache); `src/tools/emu_games.sh` with `EXTRA="ROMSLOTS 24"` crashes on the buggy build and is exact on the fixed one (Unbound, Monomyth, FireRed, Lazarus 600 = 7510cd19).
+Second bug (IPROF build only): the front-end padding loop never ended when the stubs overflowed ITCM (E() stops at overflow).
+
+pc sampler at 46.0 fps (46,770 samples): translated code 28 %, stubs 16 % (full credit helper alone 5.4 %: fixed by the short helpers), run_arm 8.7 % (main RAM: the ARM interpreter loop that enters native ARM blocks), run_thumb 5.8 %, xlate_enter + get_block 8.9 %, dma_fast 3.8 %, gba_tick + event_dist 4.3 %. About 450 C-level native entries per frame (two scanline events per line end the native run).
+IPROF note: the histogram is indexed by the exit cause; bucket 0 = "after a break", not BIOS code. Interpreted instructions are only ~450 per frame.
+Stub share (pc sampler, ITCM 512-byte buckets): stubs 18.6 % of all samples, most of it in the first no-prefetch load stubs (ARM mixer: ROM ldrsb).
+
+DEV pc sampler (Lazarus, 51 k samples): ITCM 54 %, translated code 24 %, main-RAM C 22 %.
+Top: xlate_enter 5 %, get_block 5 % (RAM source check), run_arm 7 % (main RAM), slow bus read/write 8 %, gba_tick/event_dist/sync 5 %.
+Interpreted entries (IPROF, 600 frames): BIOS IRQ code 239 k (about 400 per frame), game IRQ handler 18 k.
+
+### Remote robustness (2026-11-27, nobody can power-cycle the DSi for 2 days)
+| guard | covers | test (melonDS) |
+|---|---|---|
+| ARM7 watchdog (60 s without ARM9 beat -> I2C restart) | ARM9 hangs with IRQs off, nested exceptions (today's white screens) | `CRASH wd7probe`: WD7_FIRED after_ms=60124 |
+| crash handler: a fault inside the handler stops at once | a second abort inside the handler (defensive; the two records seen on 07:39 were two separate runs, each rebooted) | `CRASH arm9abort`: logs as before + CODE line |
+| network watchdog (5 min without a working network -> restart) | wedged Wi-Fi stack, lost AP | refused connects (errno 104): no restart; unreachable host (errno 116) with `NETWD 20`: net_watchdog action=reboot |
+melonDS does not emulate the console restart itself, so the restart step is untested there; the old ARM9 crash restart uses the same ARM7 call and worked on the DSi.
+
+### 2026-11-27 afternoon (DSi offline)
+- Heap capped at the mailbox: libnds let the heap grow to DTCM (0x02FF4000), past the mailbox / ARM7 watchdog line at 0x02F80000 (runs reached 0x02FC3000). Moving the mailbox was rejected (untestable on hardware; a boot.nds that does not start cannot be fixed remotely). ROM cache 200 -> 192 pages.
+- HBlank-DMA-only scenes: no HBlank events in lines 160-227 (HBlank DMA runs on 0-159; HBlank IRQ keeps every line). Lazarus bench: 3.98 M syncs vs 4.08 M (-97 k, ~68 per frame in ~12 % of the frames). Exact: Mac (SYNCALL, EVCHECK, all references) and melonDS. DEV `HBALL` = old behaviour; DSi speed not measured yet.
+
+### Interpreter use over the whole Lazarus bench (melonDS, IPROF, exact bf3c8c5c)
+26.5 M of 806 M instructions interpreted (3.3 %, ~2,200 per frame). After an event or I/O access (cause "break"): 13.2 M; after a native exit: 10.3 M (hottest exits 0x030059xx mixer 2.6 M, 0x03007dxx 2.2 M); other: 3.0 M. I/O accesses: 1.19 M reads, 2.53 M writes (every one leaves native code). pc sampler: run_arm + run_thumb ~14 % of DSi time, so an interpreted instruction costs several native ones.
+Conclusion: the "careful mode" for declined blocks is not the best next step. Candidate: re-enter native code right after an I/O instruction / sync (today only after a taken branch).
+
+### What the Lazarus bench actually spends time on (2026-11-27 afternoon, exact Mac counts, hash bf3c8c5c)
+Frames 1900-12000: the IWRAM sound-mixer loop 0x030058c0-0x0300593f is **71.5 % of all executed instructions** (ARM IWRAM 77 %, Thumb ROM 22 %). Earlier "about half" was too low.
+Slow stretches are I/O-heavy loops, not loading (SD <= 0.2 s per 6 s window), DMA or BIOS work:
+| frames | CPU register reads/writes per frame | cause |
+|---|---|---|
+| 1900-12000 average | 93 / 95 | |
+| 1920-1980 (9.7 fps on DSi) | 9,959 / 76 | busy-wait on TM3CNT_L at 0x08011d1c (`ldrh; cmp #31; bls`); spin skip rejects it because the read value changes |
+| 10560-10740 (10 fps) | 816 / 3,221 | routine 0x0800cc28 (~270 calls/frame) writes IME, IE, IF, TM2 |
+Priorities: (1) faster mixer loop (optimised loop translation or a hand-written exact equivalent); (2) timer-wait skip (exact: counter value is computable) and register access without leaving native code; (3) native resume after breaks, linking.
+
+### Free test ROM set (2026-11-27, src/tools/fetch_test_roms.py -> git-ignored TEST_ROMS/public/)
+82 ROMs (17 open-source homebrew games, 65 test ROMs): all run to the frame limit on the Mac (no unknown SWI / undefined opcode). Screens: homebrew render and respond (Solar Guard black only in the Mac screenshot renderer, which fades every layer and has no windows; the DSi uses the DS 2D engine).
+**The Mac reference is not hardware-exact.** nba-emu/hw-test at frame 880: FuzzARM (CPU) 5/5 pass; cancel-irq-if 8/8, cancel-irq-ime 7/8, cancel-irq-ie 4/8; irq-delay 0/3 (IRQ taken ~9 cycles early); haltcnt 0/6; DMA: burst-into-tears 0/3, force-nseq 0/2, latch 0/4, start-delay 0/1, 128kb-boundary mostly fail; ppu basic-timing 1/6; vram-mirror 7/10; timer reload 4/7, start-stop 1/2. Cause confirmed for DMA: a flat 2 cycles per unit (no wait states, no start delay). "Exact" in this project so far means "identical to the Mac reference".
+
+### Late afternoon 2026-11-27 (DSi offline; Mac + melonDS)
+| change | evidence |
+|---|---|
+| native resume right after a break (I/O, sync, BIOS call) | melonDS: full Lazarus bench bf3c8c5c, games, ROMSLOTS (committed 35ac463) |
+| exact timer-wait skip (`ldrh` timer; `cmp #k`; `bls/blo`) | Lazarus frames 1920-1980: 9,959 -> 74 register reads/frame; Mac state identical with skip / NOTSKIP / no skip (per frame); waits.gba (1,152 waits, 23k IRQs, dada5d07) identical |
+| budget check only where needed (not at labels reached only by forward branches from the same segment) | the mixer loop loses one of two checks per sample (~7 of ~50 ARM9 instructions) |
+| cartridge clock (S-3511A, GBATEK) for SIIRTC_V games + SWI 0x00 SoftReset | Monomyth stopped at "replace your cart battery" then SWI 0x00: now reaches the story; SoftReset state checked with a test program; Monomyth anti-speed check still passes |
+
+mGBA test suite (run per category with scripted keys, 3,000 frames; with the register-mirror fix below): Shifter 140/140, Carry 93/93, Memory 1391/1552, DMA 1056/1244, Timing 1068/2020, Multiply long 52/72, BIOS math 322/615, Timer count-up 359/936, Timer IRQ 28/90, Misc edge 3/12, I/O read 11/130.
+**Bug found:** the whole 0x04 region was decoded as registers (mirrored every 1 KB); the suite's memory tests corrupted IE/IME and hung. Registers must decode only at 0x04000000-0x040003FF.
+With DMA wait-state timing + IRQ vector branch (experiment): mGBA Timing 1188/2020, Timer count-up 367/936, DMA and Memory unchanged.
+
+### Accuracy fixes verified (2026-11-27 evening)
+Register decode (no mirrors), DMA duration per GBATEK + time ticked at once, IRQ vector branch. Mac: every reference SYNCALL-invariant, EVCHECK 0, timer-wait skip = NOTSKIP = no skip. melonDS DSi: timing ROM, all games, Monomyth and Lazarus with small ROM caches, Lazarus with SYNCALL, full Lazarus bench 36a19c0d: exact, no overshoot.
+Test suites: mGBA Timing 1068 -> 1188/2020, Timer count-up 359 -> 367/936; nba-hw DMA durations mostly right (2 cycles short: start delay). New references: HANDOFF.
+
+### Coverage on free ROMs (2026-11-27 evening, src/tools/emu_coverage.sh)
+Mac state hash = melonDS DSi mode with the translator, accuracy build: FuzzARM, THUMB_Any, ARM_Any (XLHOT 1), Apotris, Skyland, Blind Jump, Attack on Voxelburg, BeatBeast, The purple night, piuGBA demo: all EXACT, no overshoot or exceptions.
+
+### Evening 2026-11-27: native sound mixer, translated I/O, budget check, PSG
+| change | evidence |
+|---|---|
+| DSi bench, accuracy + EEPROM build (compat_dev) | Lazarus 44.7 fps avg, median 48.3, min 7.3, p10 40.8, 59+ fps 22 %, exact 36a19c0d |
+| native MP2K mixer loop (gba_m4a.c, ARM9 assembly m4a_core.s; found by CRC of 27 words) | Mac: state + 60-frame memory hashes identical with/without on Lazarus bench, FireRed 8600, Seaglass, Unbound, Monomyth. melonDS: Lazarus bench 36a19c0d and FireRed bench 7b786801 with M4AVERIFY (assembly vs C every call): 804,864 checks, 0 differences; 573 M Lazarus instructions run natively |
+| loads/stores to IE/IF/IME, stopped TM2/3 reload, palette/VRAM/OAM, SRAM/Flash bytes without leaving native code (xl_io.s + gba_xl_io) | iotest.gba f4e72023 exact (Mac SYNCALL, melonDS); melonDS games, SYNCALL, ROMSLOTS 24, XLVERIFY, full Lazarus bench exact; 1.37 M handled, 0.87 M left to the interpreter |
+| budget check: one computed jump when the budget fits, exit out of line; limit load first | in the same melonDS runs |
+| PSG channels 1-4 on DS channels 8/9/2/3 (psg.c; core counts restart writes only) | src/tools/psgtest unit checks; FireRed intro: 86/94/5/126 note starts; all references unchanged. Not heard on hardware |
+DSi speed of these: pending (A/B flags XLNOM4A, M4AC, XLNOIO, XLOLDCHK).
+
+### DSi A/B, 2026-11-27 night (build m4a_dev = 4893a2e, DEV, Lazarus bench 12000 frames, all exact 36a19c0d)
+| run | avg | median | min | p10 | 59+ fps |
+|---|---|---|---|---|---|
+| all new features | 44.3 | 46.6 | 9.2 | 39.7 | 14 % |
+| XLNOM4A (native mixer off) | **45.9** | 48.3 | 9.2 | 40.7 | 22 % |
+| M4AC (mixer in C) | 43.3 | 45.2 | 9.1 | 38.6 | 6 % |
+| XLNOIO (I/O handler off) | 42.8 | 46.4 | 7.2 | 39.5 | 14 % |
+| XLOLDCHK (old budget check) | 43.6 | 45.6 | 9.2 | 38.3 | 13 % |
+| XLNORESUME | 44.7 | 46.7 | 9.8 | 39.7 | 14 % |
+| all (repeat) | 44.3 | 46.4 | 9.2 | 39.7 | 14 % |
+| FireRed bench (8600) | 58.9 | 65.1 | 22.9 | 49.9 | 54 % (exact 7b786801) |
+Conclusions: the native mixer loses 1.6 fps (per-call overhead, runs cut at every event, block links lost): now OFF by default (DEV XLM4A). I/O handler +1.5 fps and minimum 7.2 -> 9.2. New budget check +0.7. Earlier verified build (accuracy + EEPROM): 44.7 avg.
+After the series the DSi did not come back from the restart before the profile run (no network since ~21:07; needs a power cycle).
+
+### Timer start/stop in native code (xl_timer_ctl)
+TM2/TM3 control writes without IRQ/cascade handled natively (stop: the timer advances by the not-yet-ticked cycles; start: they go into the start delay). Exact in melonDS (iotest, games, SYNCALL, both full benches). Lazarus save dip: no change (its timer has the IRQ bit; misses unchanged 868,450).
+
+### Accuracy, 2026-11-27 night (Mac; game references unchanged)
+| mGBA suite | before | after | fix |
+|---|---|---|---|
+| I/O read | 11/130 | 130/130 | readable-bit masks per register; open bus (prefetched opcode, GBATEK rules) for write-only/unused I/O, past 0x04000400 and unmapped memory (interpreter passes the instruction address to slow-path reads) |
+| Memory | 1391/1552 | 1552/1552 | DMA latch per channel (DMA0 cannot read the cartridge; BIOS/unused areas); CpuSet/CpuFastSet: LDRH rotation for odd 16-bit sources, SRAM unaligned, sources in the BIOS area refused; byte writes to OBJ VRAM ignored |
+| DMA | 1056/1244 | 1184/1244 | (DMA latch) |
+| BIOS math | 322/615 | 615/615 | ArcTan/ArcTan2 with full 32-bit inputs and wrapping arithmetic, BIOS register side values r1/r2/r3; Div 0x80000000/-1 |
+Not done: Timer count-up / Timer IRQ / Timing need the real BIOS's cycle counts in its IRQ/IntrWait code (clean-room BIOS: not matchable exactly); little game impact.
+iotest.gba reference now 0d8a8a4a (its Thumb part writes bytes to OBJ VRAM, which hardware ignores).
+
+### Night 2026-11-27/28: where the DSi time goes (Mac models + DSi profile of the best run, nom4a 45.9 fps)
+| check | result |
+|---|---|
+| D-cache model (probe GBA_CACHESIM, 4 KB 4-way, GBA data accesses only) | 500 read + 177 write misses per frame (~2 % of a frame at 93 cycles per miss): not the bottleneck |
+| I-cache model of translated code (8 KB, expansion from xld dumps) | 1,400-2,000 misses per frame, Thumb code run once per frame (~5 %); 32 KB barely helps (compulsory misses) |
+| I/O registers per frame (Lazarus bench, Mac) | ~30 reads, ~85 writes (IME 28, IE 15, IF 8, TM2 28 writes) |
+| syncs / full next-event computations per frame (Mac) | 271 / 302: each sound refill DMA wrote 4 FIFO words, each with a sync + full computation (8 per refill) |
+| DSi pc profile (46,893 samples) | translated code 28 %, stubs 14 %, run_arm 6 %, get_block 4.8 %, xlate_enter 4.6 %, event_dist_full 4.2 %, gba_tick 1.9 % |
+| interpreted instructions (melonDS IPROF, current build) | 14.7 M (was 26.5 M): after mixer-block exits 4.66 M, after breaks 3.90 M |
+| DSi run counters | 632,836 declined native entries (53 per frame): the first segment did not fit before the event, the interpreter ran to it |
+
+Changes from this (melonDS checks running; Mac references, SYNCALL and EVCHECK identical on 12 ROMs):
+- Next-event cache: FIFO writes inside a sound DMA with nothing pending skip the sync (it would do nothing); a repeating VBlank/HBlank DMA no longer invalidates the cache; after an HBlank event only the HBlank part is recomputed. Mac: full computations 302 -> 60 per frame, syncs 271 -> 160. event_dist_full moved to main RAM (ITCM -1 KB). DEV A/B: EVNOSPLIT.
+- Careful copies: a declined block is run from a second translation with a budget check before every instruction (exact stop at the event) instead of interpreting up to it. DEV A/B: XLNOCAREFUL.
+- Mixer fast path m4a_core2: when the samples keep every MUL at m = 1 (r0 and r0 + r1 sign-extended bytes, position < 2^23, step < 0x3F800000; invariant under the loop) the pass costs are constants: ~16 host instructions per sample without a step, ~28 with one (translated: ~45 / ~70 + two stub calls). DEV XLM4A (mixer on), M4AV1 (old assembly).
+
+### melonDS speed A/B, 2026-11-28 morning (Lazarus bench 12000 frames, all exact 36a19c0d)
+melonDS as a speed proxy: on the 5 DSi A/B builds of 2026-11-27 night it ranks 4 of 5 pairs the same; phase profile matches the DSi (native 47/49 %, interp 21/20 %, sync 10/9 %); melonDS fps is ~1.72 x DSi.
+| build / switch | melonDS fps |
+|---|---|
+| m4a_dev XLNOM4A (DSi 45.9) | 78.9 |
+| wg_dev XLM4A, careful copies of whole blocks | 50.7 (-38 %: careful copies flooded the arena) |
+| same, XLNOCAREFUL | 81.5 |
+| same, careful on, EVNOSPLIT | 48.0 (split/FIFO change: +5.6 %) |
+| same, careful on, XLNOWG | 50.1 (page marks: +1.2 %) |
+| same, careful on, M4AV1 | 50.0 (m4a_core2 vs old asm: +1.4 %) |
+| cn32_dev XLM4A, careful copies limited to 32 instructions | **86.2** |
+| same binary, XLNOCAREFUL | 83.0 |
+| inl_dev XLM4A XLNOCAREFUL XLTSEGINL (inline credit updates) | 85.0 (+2.4 % over 83.0; I-cache cost not modelled by melonDS) |
+| v4_dev (careful 32 default, mixer fast path off) | 89.6 |
+| v4_dev XLM4A | 84.9 (fast path slower: see below) |
+| v4_dev XLCAREFULN 16 / 64 | 87.1 / 51.8 (64: 1288 flushes) |
+| v4_dev XLSEG 64 | 89.3 |
+| v4_dev XLNOCAREFUL | 84.8 |
+| v4_dev XLTSEGINL | 91.9 |
+| v4_dev XLTSEGINL XLM4A | 87.0 |
+| v4_rel | **92.5** (FireRed bench: 114.3) |
+
+v4 exactness (melonDS, v4_dev/v4_rel): games XLWGCHECK XLM4A, default games, ROMSLOTS, XLVERIFY (SECS 600), timing, coverage, release games, both benches: all EXACT, wg_bad=0. SYNCALL Unbound 900: no result at SECS 150 (timeout); rerun at SECS 900: EXACT.
+
+Why XLM4A was slower (pc samples, v4b_inl_m4a): gba_m4a_at compared its 108-byte copy of the loop with libc memcmp, one byte per step, on every call: 14 % of all samples (bucket 0x02032c00: memcmp and the IRQ-enable point after it). Fix: word compare (v5).
+| v5_dev XLM4A (memcmp fix) | **96.0** (+7 % over the mixer translated) |
+| v5_dev XLM4A XLTSEGINL | 98.8 |
+| v6_rel (XLM4A + XLTSEGINL default) | **102.0** (FireRed bench 121.7) |
+| v7_dev / v7_rel (mixer code compare once per call) | 100.2 / **103.5** |
+
+### DSi, 2026-11-28 evening (Lazarus bench 12000 frames / FireRed bench 8600, all EXACT)
+| build / switch | avg fps | median | p10 | full 60 |
+|---|---|---|---|---|
+| v4_rel (careful 32) | **49.5** | 52.2 | 42.6 | 28 % |
+| v6_rel (+ XLM4A + XLTSEGINL default) | 47.4 | 50.0 | 41.5 | 24 % |
+| v6_dev | 44.9 | 48.0 | 39.5 | 22 % |
+| v6_dev XLNOM4A | 45.2 | 48.6 | 39.9 | 23 % |
+| v6_dev XLNOTSEGINL | 46.2 | 49.1 | 40.4 | 23 % |
+| FireRed v6_rel | 61.4 | 68.5 | 50.8 | 54 % |
+| v6_dev XLNOCAREFUL | 45.2 | 48.0 | 40.2 | 22 % |
+
+DSi pc samples (v6_dev XLNOM4A): ITCM 34 %, arena 36 %, main-RAM C 30 %. Hot main-RAM C per call pays I-cache misses: event_dist_full 2.3 %, gba_xl_io 1.8 %, io_write16 1.2 %, jit_resume 1.0 %, gba_set_mode 0.9 %, gba_obs_dist 0.5 %, dma_time 0.4 %; run_arm (ARM interpreter, 9.6 KB) 4.1 %. Translated blocks never go to ITCM (no xtranslate(..., true) caller), so the release build has ~3 KB of ITCM free after the stubs: v9 puts event_dist_full, jit_resume, gba_set_mode, gba_obs_dist, dma_time there (GBA_HOTREL: release only; DEV ITCM is full).
+
+melonDS got these two wrong: it showed XLM4A +7 % and XLTSEGINL +2.6 %; on the DSi they are -0.7 % and -2.9 %. melonDS does not model the cost of main-RAM code (I-cache misses: m4a_exec is 3.5 KB of main-RAM C) and code size. Rule: changes that add code or move work into main-RAM C need a DSi A/B; melonDS is only a guide for changes that remove work. Both defaults back to off (v8).
+
+v6 exactness (melonDS): both benches, games XLWGCHECK (wg_bad=0), timing, release games, coverage, ROMSLOTS 24, XLVERIFY 300 (0 mismatches), SYNCALL: all EXACT. v7: Lazarus bench, M4AVERIFY (0 bad), games XLWGCHECK: EXACT. Mac probe with the changed gba_m4a.c: Lazarus 600 9d79d50d with and without M4A.
+
+### DSi stops without a crash (2026-11-27/28): causes
+| stop | log evidence | cause |
+|---|---|---|
+| 27 Nov 11:16-19:22 (build ab_ev4) | run ends; cached rejoin `cannot_connect`, then `assoc_timeout last=Searching` every 60 s (409 tries) | the AP moved channel during the run (the router changes channel often: 1, 3, 4, 11 seen in the boot logs); the rejoin uses the cached AP record (old channel). That build was made 1 h before the network watchdog (b8909db). |
+| 27 Nov 21:07 - 28 Nov 19:10 | `state=reboot_request`, no `state=shutdown` line | hang in the REBOOT command, in net_shutdown (Wifi_DisableWifi/Wifi_Deinit need ARM7) |
+| 28 Nov 19:53 (v6_dev XLNOTSEGINL XLNOM4A) | logs still on the DSi | not known yet |
+Fixes (v10): REBOOT does no Wi-Fi shutdown before the hard (I2C) reset (the jump to a new .nds keeps it); one reboot function for REBOOT and the network watchdog: `reboot_send`, 3 retries 5 s apart (`reboot_retry`), then the main beat stops (ARM9 hang path, ARM7 watchdog). Network watchdog 3 min (was 5; a rejoin after a run takes ~10 s). Retry lines log `wd_s`, `dead_s`, `quiet`. Bench scripts read the run from TRAP.OLD if a restart came after it. A cold boot scans all channels, so the watchdog restart also cures the channel move.
+| check (melonDS) | result |
+|---|---|
+| host unreachable, no GBA run, NETWD 120 (v6_dev) | fires at dead_ms=120001 |
+| host unreachable, after a Lazarus 600-frame run with WIFIOFF ON, NETWD 120 (v6_dev) | fires 120003 ms after the resume |
+| same, v10_dev | fires 120009 ms after the resume; retry lines show wd_s=120 dead_s=0/26/108 quiet |
+| REBOOT over the link (v10_dev) | "OK reboot" reaches the Mac; reboot_request, 300 ms, reboot_send (no Wi-Fi shutdown). melonDS stops at the reset request, so the retries are DSi-only |
+
+### Where Lazarus spends its instructions and misses (Mac core, bench frames 1900-12000)
+| measure | value |
+|---|---|
+| ARM in IWRAM 0x030058c0-0x0300593f (MP2K mixer per-sample loop) | 71.5 % of all GBA instructions (other ARM IWRAM 5.5 %, Thumb ROM 21.7 %) |
+| per frame: syncs / events (EVSTAT) | 190 / 58 |
+| per frame: dma_run / IRQ entries / halts / breaks | 48.5 / 2.0 / 29.8 / 171 |
+| translated-code I-cache misses (ICSIM model, 8 KB) | 2505 per frame (~10 % of a DSi frame at ~93 cycles) |
+| GBA data D-cache misses (CSIM 4 KB) | 867 per frame; 263 with IWRAM+EWRAM in fast memory |
+
+DSi samples with the native mixer on (v6_dev, 47.9 k samples): m4a_exec (main-RAM C wrapper) 2117, gba_m4a_at (108-byte compare) 539, m4a_core2 + m4a_core ~1180; the translated mixer it replaces (stubs + arena) ~5855. The mixing is ~5x faster native; the wrapper (~59 calls per frame, ~2000 cycles each: I-cache misses) ate the gain.
+
+v11 (build `M4AFAST=1`): lean wrapper gba_m4a_fast (only the m4a_core2 case; any other case runs the translated loop, exact too), m4a_core2, m4a_head and m4a_try in the release ITCM; the loop identity from the written-page generations of its two IWRAM pages (the 108-byte compare only after a write there; XLWGCHECK counts a missed mark). Room: run_thumb at -O2 in M4AFAST builds (5036 B instead of 8028 B; ITCM C ends 0x010068f8, stubs fit). DEV: XLM4A uses the lean path (main RAM), M4AOLD the old wrapper.
+
+### I/O accesses that leave native code (melonDS, v10io_dev, Lazarus bench: 704,839 = 59 per frame)
+| access | count | per frame |
+|---|---|---|
+| store TM2CNT_L / TM2CNT_H (0x108 / 0x10A) | 170,112 / 114,337 | 14.2 / 9.5 |
+| load VCOUNT (16-bit + 8-bit) | 95,538 + 8,676 | 8.7 |
+| store DMA3 SAD / DAD / CNT (32-bit) | ~31,000 each | 2.6 each |
+| load KEYINPUT, load DISPCNT, store BG1-3 scroll | 23 k, 17 k, 13-18 k each | 1-2 each |
+Full source compares in get_block: 878 in the whole bench (GBA_JITA_SMC): not a cost.
+The TM2 writes are the Flash save loop (Mac trace, from frame 10534, pc 0800cc50-0800ccd2, ~57,000 rounds): stop, reload 0xFFBD, start with IRQ (0xC2), reload 0, stop. v13: a control write that leaves a stopped timer stopped only stores the value (as io_write16); a reload write to a running TM2/TM3 runs natively when its next overflow comes after the write (then the later tick sees only overflows after it, which use the new value), not with cascades. DEV GBA_JITA_TMR counts the remaining reasons; GBA_JITA_ENTER counts why the dispatcher chain ends.
+
+### Interpreted instructions (melonDS IPROF, frames 1900-12000, v9 base)
+9.58 M interpreted = ~950 per frame (1.4 %): after a break 3.82 M, after a native exit 4.12 M, other 1.64 M. Top 256-byte areas: 08005900 811 k, mixer setup and mode-switch thunks 03005600-03005900 839 k together, 0800d000 300 k, 08132b00 195 k, 08003700 182 k, 0821d900 169 k, IRQ dispatcher 03001a00 152 k. The DSi "interp" phase (17 % of samples) is therefore per-break work (I/O side effects, DMA copies, re-entry), not the instructions themselves.
+v11_rel melonDS: Lazarus bench EXACT 36a19c0d, 96.7 fps (v10_rel 93.2), stubs still in ITCM (end 01007dbc); FireRed bench EXACT 7b786801, 117.6 fps; all 7 games EXACT. v11_dev XLM4A XLWGCHECK: all 7 games EXACT, wg_bad=0; Lazarus bench EXACT, lean path ran 496.8 M of 806 M instructions (old wrapper v6: 572.8 M; the rest ran translated, mostly the 4 KB page margin).
+v13 also: m4a_core2 page-end margin 1024 bytes (was 4096; a word of 4 samples moves < 4 x 128 + 1 bytes): less of each 64 KB sample page runs translated (1.6 % instead of 6.25 %). DEV PC sampler: main RAM in 256-byte buckets (GBA_PCS_MR256, pcmap.py).
+Branch range (found before any tier run): B/BL reach +-32 MB; the ITCM stubs (0x01006xxx) are ~33 MB from the NWRAM tier (0x03100000), so tier code needs veneers (ldr pc, [pc, #-4]; .word target; pool of 128 at the tier start) for stub calls and the branch to the shared Thumb exit. The first v12 build (no veneers) was deleted unrun. The shared Thumb entry/exit (21 words, every Thumb run) now sits in ITCM after the stubs when there is room (DEV XLTXARENA: old place).
+Builds for the next DSi session: v11 (lean mixer), v13n (v11 + native timer writes + mixer margin 1024 + Thumb entry/exit in ITCM), v13 (v13n + NWRAM tier, TIER=1), v13_dev (DEV, all counters).
+v14: VCOUNT loads (16-bit) in native code: the line after the cycles not yet ticked (only non-event line ends can lie in them; near a line end, 16 cycles, the interpreter); DMA SAD/DAD/CNT_L stores in native code (stored only; the channel latches them at enable). DEV XLNOIOX: old behaviour. Builds v14n_rel (M4AFAST), v14_rel (M4AFAST + TIER), v14_dev.
+Bug found by the gate (v13n, melonDS): `itcm_stubs_end=00000000` (stubs in main RAM: slow on the DSi, melonDS did not show it: 100.9 fps). emit_tx after the stubs ran with the per-block emission cap (E() stops at 1100 words; the stubs end at ~1327): overflow, so all stubs fell back to main RAM. Fixed (cap raised around emit_tx); v13 builds deleted; the gate now fails on itcm_stubs_end=00000000.
+v14 melonDS: v14n_rel Lazarus bench EXACT 107.8 fps (v11 96.7, v10 93.2), stubs in ITCM (01007e04); FireRed bench EXACT 119.0 (v11 117.6). v14n_rel all 7 games EXACT. v14_rel (tier) all 7 games EXACT. v14_dev XLTIER XLM4A XLWGCHECK: 7 games EXACT, wg_bad=0, tier active in melonDS (Lazarus 600: 355 blocks moved, 45,742 of 65,536 words, 38 veneers). v14_rel (tier) Lazarus EXACT 103.7 (melonDS does not model the cache misses the tier saves; only its cost). DEV counters (v14_dev, Lazarus bench): I/O exits 265,718 (v10: 704,839); left: DMA3CNT start 40.6 k, KEYINPUT 22.8 k, BG1-3 scroll stores ~75 k, DISPCNT loads 16.6 k. Dispatcher (GBA_JITA_ENTER): 1,352,587 calls, 3,265,663 runs, 1,422,356 runs left through a link slot; chain end: no block 969,884, declined 192,740, first instruction missed 176,146, budget 13,657. Timer writes: no misses left (GBA_JITA_TMR all 0).
+DEV ITCM overflow found: m4a_core2.s went to ITCM in DEV builds too (ASFLAGS took DEFINES before the DEV defines): DEV stubs fell to main RAM. ASFLAGS now after the DEFINES; DEV ITCM ends 01006a10 (stubs fit). Release unchanged (same bytes).
+Exactness hole found by review (no gate showed it): io_read16 sets g->io_mask (2 = VCOUNT) for the spin-loop skip, which then stops a skipped loop at the next line end; the v14 native VCOUNT load raised io_reads but not io_mask, so a skip could jump over line changes the loop reads. v15: the native path sets io_mask like io_read16. v15 also: KEYINPUT loads (keys change only at a frame start, an event) and DISPCNT loads native (io_mask 4); BG/window/mosaic/blend stores 0x008-0x055 native (plain stores in the core, no event input). v14 builds stay valid for speed A/B (same results on the benches), v15 is the merge candidate.
+v14_dev Lazarus 2400 XLM4A M4AVERIFY (margin 1024): 168,960 checks, bad=0. BENCH3 sanity (melonDS, v14_dev): runs to done=1, then the Lazarus run (no crash); melonDS maps WRAM-B to the ARM9 (MBK2 8c888480, MBK3 9c989490: master 0), so the ARM7 guard lets the remap run. melonDS timings are not hardware numbers.
+Tier policy (v15): the tier filled 70 % in the first 600 frames (intro and title code). When full it is now reset: its blocks are forgotten (they come back through the ring; hot ones move again after 24 entries), links into it undone, flushes++ (xlate_enter drops a pending link slot, as for a ring eviction); the veneers stay. GBA_TIER logs resets.
+v15n_rel melonDS: Lazarus EXACT 108.7 fps (v14n 107.8), stubs in ITCM. v15p_rel (plain default build, no M4AFAST): Lazarus EXACT 95.9 (v10 93.2), stubs in ITCM. v15n_rel: FireRed bench EXACT 119.6, all 7 games EXACT. v15_rel (tier policy 2): all 7 games EXACT. v15p_rel (plain): all 7 games EXACT. v15_rel with reset policy 1 (24 entries, reset when full): EXACT but 92.7 fps: 15,164 moves and 45 resets in the bench (most blocks translated twice). Policy 2: 64 entries, at most one reset per 1800 frames (else no more moves until then).
+v15n FireRed bench EXACT 119.6. v15_dev counters (Lazarus bench): I/O exits 121,889 (DMA3CNT start 35.9 k, DMA3CNT load 13.2 k, VCOUNT 8-bit loads 9.3 k, DMA0/1 control 6-5 k, RCNT 5.1 k); slot exits (GBA_JITA_LINK): dynamic re-target 906,302, dynamic new 1,491, static linked 3,955, target without linked entry 11,612, list full 0. So returns that alternate between call sites miss the one-entry inline cache ~75 times per frame. Hottest native blocks (melonDS sample, mixer translated in DEV): 0820d263, 0812b9ed, 0800888d, 081931e9, 08148b6f, the mixer's careful copy (130058c8).
+v16: shared table for dynamic exits (256 entries: Thumb target pc -> linked entry), looked up natively on a per-site miss before leaving (no flags changed; r0 through the DTCM stack; hit: xl_slot = the site's slot, jump to the linked entry, which checks the budget); filled by xlate_enter when it links a dynamic slot; slots_evict and arena_reset clear its entries. DEV XLNODT: old.
+v16 also: 8-bit VCOUNT loads native (same rule; high byte 0; io_mask 2 as gba_read8 -> io_read16).
+v15_dev XLTIER XLM4A XLWGCHECK: 7 games EXACT, wg_bad=0 (Lazarus 600: 169 moves, 0 resets). v15_dev XLM4A XLTIER Lazarus bench EXACT: mixer native 561.9 M instructions (old wrapper 572.8 M, v11 margin 4096: 496.8 M); tier 2,735 moves, 7 resets, 24,853 words at the end; native pc samples (melonDS): tier 1,906, arena 1,361.
+v15_rel tier policy 2: Lazarus bench EXACT 103.1 fps melonDS (policy 1: 92.7; v15n no tier: 108.7), stubs in ITCM.
+v16 melonDS: v16n_rel Lazarus bench EXACT 110.0 fps (v15n 108.7), stubs in ITCM. FireRed bench EXACT 120.8 (v15n 119.6); all 7 games EXACT. v16_dev XLM4A XLWGCHECK: 7 games EXACT, wg_bad=0. v16p_rel (plain default): Lazarus EXACT 97.1 (v15p 95.9), stubs in ITCM (end 01007fbc). v16p_rel all 7 games EXACT. v16_rel (tier): Lazarus EXACT 104.9 (2,427 moves, 6 resets). v16_dev counters: dynamic re-links 906,302 -> 34,700; native runs 3,119,490 -> 2,267,151; slot exits 1,419,544 -> 575,886; chain end "no block" 986,856 (now the main dispatcher exit).
+Refused keys after v16 (v16_dev XLM4A, Lazarus bench; chain end "no block" 980,008): ARM `bx r0` 03005950 (mixer exit, why=5: the ARM front end has no BX) 105 k + 8.9 k not found; Thumb `bx r0` 03005757 (mixer entry to ARM, why=8) 112 k; 030056d5 (4-instruction Thumb tail with a conditional branch, why=8) 64 k; 0821d939 (short ROM block) 41 k; 0824c529 (why=6) 27 k; IRQ dispatcher 03001a38/5c/80 (mrs/msr, why=5) 3 x 23.5 k; 080045f9 no block 26.8 k (a chain target in a full 2-way set: chain lookups never displace).
+v17 (M4AFAST and DEV builds; plain build unchanged = v16p, its ITCM has ~36 bytes left): a chain lookup of a new key in a full 2-way set is counted in a 256-entry side table (main RAM helper); at XL_HOT it displaces the LRU way like a hot key. melonDS Lazarus: v17n EXACT 111.0 fps (v16n 110.0); DEV: chain end "no block" 986,856 -> 856,605, dispatcher calls 1,293,122 -> 1,173,450, blocks 10,074 (more translations: translation time 4.2 s vs ~3.1 s per bench). DEV XLNOPEND: old.
+v17n_rel: all 7 games EXACT; FireRed bench EXACT 122.3 fps (v16n 120.8).
+v17_dev XLM4A XLWGCHECK: all 7 games EXACT, wg_bad=0. v17 gate complete.
+
+### DSi results 2026-11-29 (power cycle 07:52; release builds, Lazarus bench 12,000 frames, all EXACT 36a19c0d)
+| build | runs | avg fps | median | p10 | full 60 |
+|---|---|---|---|---|---|
+| v4w (v4 + IPv4 Wi-Fi lib) | 2 | 49.3 | 52.1 | 42.5 | 27 % |
+| v10 (hot C in release ITCM) | 3 | 51.9-52.0 | 54.6 | 44.2 | 32 % |
+| v11 (M4AFAST=1: lean mixer) | 3 | 51.6-51.7 | 55.0 | 46.0 | 30 % |
+| v17n (M4AFAST=1) | 3 | 56.0 | 58.2 | 47.9 | 45 % |
+| v16 (M4AFAST=1 TIER=1) | 3 | **56.9** | **61.2** | **49.8** | **58 %** |
+| v17t (v17 + TIER=1) | 1 | 56.1 | 60.4 | 47.9 | 54 % |
+| v10_dev BENCH3 | 1 | 46.6 | 49.5 | 40.6 | 25 % |
+| v17_dev (PC sampler) | 1 | 48.0 | 50.3 | 42.1 | 26 % |
+FireRed bench (8600 frames, EXACT 7b786801): v17n 65.8 fps (median 72.9, full 60 73 %), v10 65.5 (71.7, 66 %).
+Repeat runs of one build give the same numbers to 0.1 fps: the DSi bench is deterministic. melonDS ranks the tier last (it sees only its cost); the DSi ranks it first. The v17 displacement rule costs 0.8 fps on the DSi with the tier (v17t 56.1, v16 56.9): v18 turns it off in release builds.
+
+BENCH3 (v10_dev, ARM9 cycles; MBK1 8d898581: WRAM-A to the ARM7; MBK2/3 8c888480/9c989490: WRAM-B to the ARM9; MBK4/5: WRAM-C to the ARM9):
+| test | main RAM | NWRAM uncached | NWRAM cached |
+|---|---|---|---|
+| 16 KB code (I-cache misses), cycles per instruction | 9.78 | 12.08 | **4.37** |
+| loads, 32-byte stride (D-cache misses), cycles per load | 93.0 (hit: 8.1) | 20.1 | 40.3 |
+A main-RAM line miss costs ~93 cycles; a cached NWRAM line fill ~40. Code that misses the I-cache runs 2.2x faster from cached NWRAM (the tier). Data with many misses: an NWRAM home halves the miss cost.
+
+DSi PC samples (v17_dev, 44,843 samples; no XLM4A, so the mixer runs translated): phases native 57 %, interpreter 15 %, translator lookups 7 %, sync 7 %, halt 5 %, frame 3 %. By place: ITCM stubs 17.8 % (prefetch-credit helper tseg/tk 4.4 %, word-load stub ldf2 3.3 %), arena 32.8 %, run_arm 6.2 %, xlate_enter 4.2 %, get_block 3.0 %, event_dist_full 2.7 %, gba_tick 2.5 %, run_thumb 2.5 %, gba_xl_io 2.1 %.
+
+Stop of 28 Nov 19:53 (dev_v6_base): BOOT.LOG ends at `NET quiet=1 state=7` (the GBAPROBE start), TRAP.LOG at GBA_ANALYSIS_DONE; no HANG record in CRASH.LOG. The ROM analysis reads the SD card while the radio is still on (net_pause came after it): the SD + Wi-Fi freeze class (1k). v18: net_pause before the analysis; net_pause waits 15 frames after Wifi_DisableWifi (dswifi9.h: the ARM7 needs "a frame or two").
+v18 (release defaults M4AFAST=1 TIER=1; chain-lookup displacement off in release; radio off before the ROM analysis, 15 frames after Wifi_DisableWifi): DSi Lazarus bench 56.6 fps twice (median 60.9-61.0, p10 49.5, full 60 56 %), EXACT; FireRed bench 64.8 (median 68.0, full 60 72 %), EXACT.
+
+### Lazarus save dip (DSi, v16 run): the largest loss
+Per 60-frame window, the bench loses 27.3 s against 59.73 fps; frames 10,500-10,800 alone lose ~15.5 s (11.6 fps for 180 frames). The Mac core (bench keys) traces frame 10,650: 104,376 GBA instructions, 56 k mixer, ~45 k Flash save code; 299 rounds of the per-byte program loop (0800d3b6-0800d3ea: Flash command AA/55/A0, data byte, then 0800d094: start TM2 as a timeout (reload 0xFFBD, 0xC2), poll the byte through the IWRAM thunk 03007d00 `ldrb r0,[r0]; bx lr`, stop TM2), 145 instructions and 578 GBA cycles per round. On the DSi a round costs ~31,000 ARM9 cycles: far more than interpreting it (~3,000). No WAITCNT write in the loop.
+DSi profile of the save frames only (v18_dev XLM4A XLTIER, PCWIN 10560 10740, 3,370 samples): main-RAM C 58 %, translated code 10 %. I/O path (gba_xl_io 14 %, io_write16, io_read_cpu, gba_write16, save_write8) 25 %; event recompute (event_dist_full 7.9 %, sync, tick) 12 %; stubs 9 %; translation (xtranslate, tier_move, scan) 6 %; interpreter 7 %. A round has ~19 native I/O accesses (IME/IE/IF, TM2CNT_L/H, 4 Flash bytes).
+Cause found with the Mac core (FRAME lines now print t_epoch and WAITCNT): the Flash library writes WAITCNT twice per sector, always the same value 0x4017; each write bumped t_epoch, and xlate_enter then rebuilt the stubs and reset the arena (all translated code and the tier lost, the code warms up again in the interpreter). 64 resets in frames 10,500-10,800 (one every ~4 frames), 68 more in frames 180-240. v20: a WAITCNT write of the same value does not update the tables (they are a function of the value only): t_epoch now changes 3 times in the whole bench. Mac references: all 12 ROMs EXACT in default, SYNCALL and EVCHECK modes (EVCHECK bad=0). FireRed bench, Unbound, Monomyth, FireRed, Seaglass: WAITCNT written only at boot.
+v20 DSi: Lazarus bench **57.9 fps** (median 60.7, p10 49.5, full 60 57 %), EXACT; time lost vs 59.73 fps 23.9 s (v18 28.2 s); save frames 10,500-10,800: 17.0 s (v18 20.8 s); the boot window at frame 240 (68 WAITCNT writes) is no longer slow.
+v21: TM2/TM3 reload writes and control writes that leave the timer stopped keep the next-event cache (event_dist_full uses their counters and controls, not the reload, and skips stopped timers; TM0/TM1 excluded: sound refill math uses their reload and TM1's cascade bit). In the save loop 3 of 5 timer writes per round no longer force a full recompute. Mac references: 12 ROMs EXACT in default, SYNCALL and EVCHECK (bad=0).
+v21 DSi: Lazarus bench 58.2 fps (median 60.9, p10 49.5), EXACT. v20 FireRed bench 66.0 (median 69.0, full 60 76 %, min 32.8; v18 64.8, min 22.9), EXACT.
+v20 save-frame profile (DSi, v20_dev PCWIN 10560 10740): translation 8.5 % -> 0.5 %, interpreter 12.8 % -> 8.6 %; I/O path (gba_xl_io, io_write16, io_read_cpu, gba_write16, odsi_xl_io, gba_timer_advance) ~28 %, event_dist_full 8.8 %, stubs 9.7 %.
+
+### v22: hot main-RAM code in DSi NWRAM (WRAM-C)
+Own linker files (src/arm9/ld/odsi_arm9.{mem,ld,specs}: BlocksDS ds_arm9 files + section .nwram at 0x03700000 in its own segment, load copy after .data and before the BSS, segments in load-address order for ndstool). GBA_NW (gba.h) puts a function there: odsi_xl_io, gba_xl_io, xl_pending, io_notify, io_read16, io_read_cpu, io_write16, open_bus, open_bus16, unmapped16, flash_write, save_write8, gba_timer_advance, dma_fast, gba_write8, spin_check, run_arm, gbav_present (22,008 bytes). nwcode_init (first in main): WRAM-C slots to the ARM9 (none taken from the ARM7), mapping at 0x03700000, read/write test, MPU region 3 cachable, copy and compare; a GBA run refuses to start without it (GBA_NWCODE line). The linker adds the long-branch veneers (ITCM -> NWRAM is 39 MB): ITCM +32 bytes, stubs still in ITCM.
+| DSi Lazarus bench (EXACT) | avg | median | p10 | full 60 | lost vs 59.73 fps | frames 10,500-10,800 |
+|---|---|---|---|---|---|---|
+| v18 | 56.6 | 60.9 | 49.5 | 56 % | 28.2 s | 20.8 s |
+| v20 | 57.9 | 60.7 | 49.5 | 57 % | 23.9 s | 17.0 s |
+| **v22** | **60.8** | **63.5** | **51.1** | **66 %** | **18.5 s** | 15.0 s |
+melonDS (v22_rel): iotest and Lazarus 600 EXACT, GBA_NWCODE ok=1.
+v23 (v22 + NWRAM pc buckets) DSi 60.4 fps; v24 (+ PCWIN in release) 60.7, EXACT (code-layout noise ~0.5 fps).
+Release profile, gameplay frames 4,500-10,400 (v24, 18,316 samples): phases native 48 %, dispatcher (xl) 17 %, interpreter 15 %, sync 6 %, halt 4 %, frame 4 %, translation 3 %. Places: ITCM 44 % (stubs 16 %, m4a_core2 5.6 %, run_thumb 3.5 %, get_block 3.4 %, xlate_enter 3.4 %, gba_tick 2.4 %), arena 18 %, tier 12 %, main RAM 16 % (xtranslate + scan 2.2 %, gba_m4a_at 0.7 %, psg_send 0.5 %), NWRAM 10 % (run_arm 4.5 %, gbav_present 2.1 %). Hot main-RAM buckets (whole bench): rpage/rpage_gen (get_block's page checks) 1.6 %, gba_m4a_at + sub_flags 1.9 %, psg_send + gbaa_sample 1.2 %, interpreter helpers (cond_ok, set_nz, rd/wr) ~1.3 %, memcpy 1.1 %, scan/xtranslate ~2 %.
+v25: those to NWRAM (GBA_NW; 34 KB there now), rpage/rpage_gen to the release ITCM (ITCM ends 0x01006928, stubs end 0x01007de4). DSi Lazarus bench **61.4 fps** (median 64.0, p10 51.9, full 60 68 %), EXACT; time lost 17.8 s.
+melonDS gate (v22_rel): all 7 games EXACT, GBA_NWCODE ok=1.
+Release save-frame profile (v24, PCWIN 10560 10740, 2,052 samples): gba_xl_io 16 % (NWRAM), stubs 14 %, gba_event_dist + event_dist_full 7.4 %, io_write16 + gba_write16 7.4 %, gbav_present 3.9 %, gba_sync 2.3 %, odsi_xl_io 2.1 %: ~800 ARM9 cycles per native I/O access.
+v26: the polling-loop test of a short backward branch (tloop_has_counter: such loops stay in the interpreter for the spin skip) also counts BL/BLX/BX and PUSH as work: Lazarus' task loop 0821d92a-0821d93c (bl, then a state compare; 41 k exits per bench, why=8) is translated. Exact by construction (only native vs interpreter). DSi **62.0 fps** (median 64.4, p10 52.8), EXACT.
+v27: RAM Thumb blocks look back up to 16 halfwords before their start for that test (ROM blocks did already): 030056d5 (beq 28 bytes back to a loop with a store; 63 k exits). DSi 61.9 (median 65.1), EXACT: no measurable change.
+v28: gba_xl_io and xl_pending as ARM -O2 (xlate.c is Thumb -Os), io_write16, io_read_cpu, save_write8, io_notify as ARM (GBA_ARMFN). DSi **62.8 fps** (median 65.9, p10 53.2, full 60 72 %), EXACT; save frames 14.9 s.
+melonDS gate (v22_rel): Lazarus bench EXACT 36a19c0d.
+v28 FireRed bench DSi: **69.9 fps** (median 77.0, p10 55.2, full 60 84 %), EXACT (v20 66.0, v18 64.8).
+v29: fwin_fill in main RAM for DEV builds only (DEV ITCM was full after v28); timing ROM compare in melonDS DSi mode (DS mode has no NWRAM: since v22 a GBA run refuses to start there, GBA_NWCODE ok=0, and compare.sh printed nothing; found by the v22 gate).
+v30: WRAM-B mapped at 0x03740000, right after WRAM-C: one tier from the end of the NWRAM C code (0x03709000) to 0x03780000 (476 KB, was 256 KB at 0x03100000). DSi Lazarus bench **63.1 fps** (median 65.8, p10 54.1, full 60 72 %), EXACT; tier 1,953 moves, 3 resets (v16-v28: 6-7); time lost 14.8 s.
+Tier move threshold A/B with the 476 KB tier: TIER_HITS 32: 62.4 fps (3,455 moves, 6 resets) vs 64: 63.1: 64 stays. (The "16" build was byte-identical to "32": make did not rebuild after a sed edit in the same second; not measured.)
+v32: the block table (8,192 x 32-byte entries in release, static assert) 32-byte aligned (aligned_alloc; calloc gave 8: most entries crossed two D-cache lines). DSi 63.1 fps (median 65.6, p10 54.3), EXACT: same as v30.
+v29 DEV counters on the DSi (XLM4A XLTIER, whole bench): dispatcher calls 962 k (v17: 1.17 M), chain end "no block" 643 k (857 k), declined 188 k, careful runs 309 k; refused keys: 03005757 (Thumb bx to the ARM mixer, why=8) 46 k, 03005910 declined 30 k, 0824c529 (why=6) 27 k, the ARM IRQ handler 03001944/1a38/1a44/1a5c/1a64/1a80 (why=5: MRS/MSR) ~20-24 k each. The "xl" phase includes the native mixer (m4a_try runs it inside xlate_enter): about 8 of its 17 %.
+v33: gba_xlramchain on in release (short RAM Thumb blocks that end in a branch, e.g. the Flash read thunk 03007d00 `ldrb r0,[r0]; bx lr`, once per saved byte). DSi 63.0 fps (median 65.9, p10 53.9), EXACT; save frames 14.7 s (v32 14.9 s). v30 repeat: 63.1 (identical numbers: runs are deterministic).
+Phase-restricted release profiles (new autorun PCPHASE n, release builds too; gameplay frames 4,500-10,400): interpreter phase = run_arm 33 %, run_thumb 22 %, gba_run 5 %, t_fetch 3 %; hot part of run_arm: its loop head (fetch, timing calls through veneers). IPROF (DEV, DSi, frames 1900-12000): 6.35 M interpreted instructions = ~630 per frame; ARM in IWRAM (mixer setup/exit 0x030057xx-0x030059xx, IRQ handler 0x03001a00) is interpreted cold. Sync phase: gba_tick 25 %, sound FIFO DMA (dma_run, gba_write32, io_write16), audio output.
+v35: MRS (CPSR: guest NZCV from the host flags inside a block + g->cpsr; SPSR: g->spsr) in the ARM translator; MSR still ends a block. DSi 62.8 fps (median 65.6), EXACT: no gain (the IRQ handler is not a cost). Kept as DEV switch XLMRS, off by default.
+v36: an I/O write that leaves the next-event cache valid (no time passed, same cached event time) keeps next_event (gba_event_dist would return the value gba_sync just stored). Mac references: 36 of 36 OK (12 ROMs x default, SYNCALL, EVCHECK bad=0). DSi 63.0 fps (median 65.8), EXACT: no measurable change. Release save-frame profile before it (v34): stubs 13.5 %, gba_xl_io 11 % (Thumb build: 16 %), gba_event_dist + event_dist_full 8 %, io_write16 + gba_write16 7 %.
+Gate notes: the timing ROM needs a DEV build (IWDUMP is a DEV command), so "release timing" in the v20/v22 chains was not a valid step; the DEV timing step is (ALL EXACT on v22_dev). v22 coverage: The_purple_night CRC = Mac (b25c4136), flagged only for STUBS_IN_MAIN_RAM (v22 DEV ITCM full); DEV ITCM room now: fwin_fill and gba_read32 in main RAM for DEV only (GBA_HOTD; release byte-identical).
+ITCM placement A/B for the native I/O handler (DSi, Lazarus, all EXACT; lost = time below 59.73 fps):
+| build | change | avg | median | save frames | lost in the save | lost elsewhere |
+|---|---|---|---|---|---|---|
+| v36 | (I/O handler ARM in NWRAM) | 63.0 | 65.8 | 14.7 s | 9.7 s | **5.2 s** |
+| v37 | gba_xl_io (ARM) + odsi_xl_io in ITCM; gba_m4a_fast, dma_run to NWRAM | 62.4 | 64.0 | 12.4 s (20 fps) | 7.4 s | 6.7 s |
+| v38 | gba_xl_io as Thumb in ITCM; dma_run, gba_obs_dist to NWRAM | 62.9 | 64.4 | 12.9 s | 7.9 s | 5.8 s |
+The handler in ITCM makes the save ~20 % faster, but what has to leave ITCM costs more in normal play: v36 stays. Next: free ITCM that normal play does not use (boot9_stub, 460 bytes, runs only when an NDS file boots), then retry.
+FireRed v36: 70.4 fps (median 79.1, full 60 84 %), EXACT.
+
+### v36 merge gate (melonDS, DSi mode, 13:14-15:04): all EXACT
+Release: 7 games EXACT, Lazarus bench 36a19c0d, FireRed bench 7b786801 (GBA_NWCODE ok=1, stubs in ITCM to 01007f64). DEV: 7 games EXACT; XLM4A XLTIER XLWGCHECK 7 games EXACT (wg_bad=0); timing ROM ALL EXACT; network boot associated; Lazarus SYNCALL + ROMSLOTS 24 EXACT; coverage 10 of 10 EXACT (FuzzARM, THUMB_Any, ARM_Any, Apotris, Skyland, BlindJump, Attack_on_Voxelburg, BeatBeast, The_purple_night, piuGBA demo). DSi: Lazarus 63.0 fps, FireRed 70.4 fps, both EXACT. Merge rule met: timing merged to main.
+
+### v39: per-K prefetch-credit helpers in the NWRAM tier
+tseg with add = 0 ("use credit": s = min(c, K); x -= s; c -= s) called the ITCM helper tseg_k (mov r11, #K; bl; 9 words with a push/pop of r0). Now 31 helpers, one per K (K <= cap <= 24), made once at tier_init after the veneer pool: ldrb r11,[pf_c]; sub r10,r10,r11,lsl#16; sub r11,r11,#K; bic r11,r11,r11,asr#31; add r10,r10,r11,lsl#16; strb r11,[pf_c]; bx lr (flag-free, no stack); the call site is one bl. Same arithmetic. DEV A/B switch XLNOTKN.
+| DSi (EXACT) | v36 | v39 |
+|---|---|---|
+| Lazarus avg / median / p10 | 63.0 / 65.8 / 53.9 | **64.5 / 66.1 / 55.8** |
+| Lazarus full 60 | 71 % | **78 %** |
+| Lazarus lost vs 59.73: save / elsewhere | 9.7 s / 5.2 s | 9.6 s / **3.1 s** |
+| slowest gameplay 60-frame window | 42.7 fps | **50.1 fps** |
+| FireRed avg / p10 / full 60 | 70.4 / 54.9 / 84 % | **72.0 / 57.5 / 88 %** |
+melonDS: iotest, FireRed 300, Lazarus 600 EXACT; stubs in ITCM.
+DEV break counters (GBA_BREAKS, v39 DEV on the DSi): 1.03 M outer-loop passes per Lazarus bench (86 per frame); 160 k of them after a native I/O hit set g->brk (gba_sync). v40 kept the break flag after native I/O hits (no IRQ can become pending there; run_thumb reloads its event countdown after every native run): DSi 64.4 fps (median 65.9), EXACT, save frames unchanged (14.6 s): no gain, removed. The counters stay (DEV).
+
+### Other games on the DSi (v39, Lazarus bench script: A every 40 frames from 1900, 12,000 frames; Mac references with the same keys)
+| game | avg | median | p10 | full 60 | state CRC | translator share |
+|---|---|---|---|---|---|---|
+| Unbound | **14.2** | 12.9 | 7.0 | 37 % | 3f14732c EXACT | 57 % |
+| Monomyth | **12.6** | 11.7 | 8.2 | 14 % | 933a6e4a EXACT | 58 % |
+| Seaglass | 106.8 | 110.5 | 95.7 | 99 % | dbeaedab EXACT | 2 % |
+| FireRed (this script) | 74.2 | 73.9 | 61.8 | 92 % | e4e4174c EXACT | 2 % |
+Cause (Unbound, DEV counters on melonDS, 1,800 frames): 113,393 translations, 88,005 of them again after a source change, 160 k full source compares. The retranslated keys are ARM IWRAM code at 0x0300619c-0x03006314: a sound mixer (not the MP2K one) that patches its own inner loop for each channel (030061d8: ldm a table of instruction words, add lr, pc, #52; stm lr, {r0, r1} into the loop). New DEV histogram XL_RETRANS.
+v41: after XL_SMC_MAX = 8 translations after source changes, a block is interpreted (bad = 9); counts and marks are cleared every 600 frames (on_frame), so code that changes once per scene comes back to native. Unbound 1,800 frames (DEV): 2,351 translations, 236 retranslations, translator 1.0 s (was 112.7 s), EXACT. DSi Unbound bench **26.0 fps** (median 21.5), EXACT; now 60 % interpreter (the patched mixer loop). melonDS: iotest, Unbound 900, Monomyth 900, Lazarus 600 EXACT. DEV ITCM: hb_dist to main RAM for DEV only (GBA_HOTD).
+v41 DSi: Monomyth 20.9 fps (was 12.6), Lazarus 64.2, EXACT.
+v42: saved translations of changing blocks (128-entry table, arena code only; swapped in when the current source equals a saved copy; ring eviction and arena resets drop them; no tier moves for such blocks; the mismatch path is one NWRAM function so the ITCM still fits the stubs). Unbound 1,800 frames (DEV): 38,609 variant hits, 687 saves, no block marked for the interpreter, EXACT.
+| DSi (EXACT) | v39 | v41 | v42 |
+|---|---|---|---|
+| Unbound bench | 14.2 | 26.0 | **36.7** (median 33.1) |
+| Monomyth bench | 12.6 | 20.9 | **35.8** (median 33.4) |
+| Lazarus bench | 64.5 | 64.2 | 63.7 |
+melonDS v42 release: iotest, Unbound 900, Monomyth 900, Lazarus 600, FireRed 300 EXACT. Unbound (v42) phases: interpreter 31 %, native 42 %, dispatcher 16 %; interpreter phase: run_arm 52 %, run_thumb 16 %.
+v43 (A/B): AMAX 128 (blocks up to 128 instructions) made Unbound slower (DEV interpreter 80 %): back to 64. Kept: a translation that overflows the per-block caps (1,100 words, 128 literals, misses) is retried with half the records (before: false, then an arena reset and the block refused).
+Unbound DEV counters (v42, 1,800 frames): 720,605 of 849,151 dispatcher calls ended at "no block"; new DEV histogram XL_NOBLOCK (4,096 keys): 614,968 of them at 03006314, refused with reason 9 (self-modifying). Its code does not change: the block ended with `b 0x3006404` (0x03006354), and the scan went on past an unconditional forward branch because the branch's own target counted as "code may continue", so it took the next word, a counter that changes every frame, as an instruction. Every change was a new source: 8 translations, then the interpreter.
+v44: an unconditional block end stops the scan unless an EARLIER branch jumps past it (conditional forward branches still extend the block; DEV XLNOFWDSTOP = old rule). Unbound 1,800 frames (DEV): interpreter 45 % -> 19 %, dispatcher calls 849 k -> 231 k, "no block" 720 k -> 83 k, EXACT. melonDS release: all 7 games EXACT.
+| DSi (EXACT) | v42 | v44 |
+|---|---|---|
+| Unbound | 36.7 | **41.7** (median 40.0) |
+| Monomyth | 35.8 | 36.0 |
+| Lazarus | 63.7 | **64.7** (median 67.3) |
+Monomyth DEV counters (v44, 3,000 frames with the bench keys, EXACT bc23b41d): dispatcher 20 %, interpreter 14 %, 73 k declined chain ends; refused: short Thumb RAM blocks 030017e9 / 03001875 (why=8), ARM blocks with MRS/MSR/BX 03001f0c, 030026fc-03002878 (why=5); its self-modifying mixer (0x03001b48-0x03001cc8) uses the variant cache (400 translations again).
+DSi stop 2026-11-29 ~20:40: during the v44 FireRed bench (it rebooted and started the run: AUTORUN KEYS logged, Wi-Fi off; no answer after that). melonDS runs the same FireRed bench with v44 EXACT 7b786801 (118.6 fps): not a v44 fault as far as melonDS shows. Needs a power cycle; scratchpad dsi_rescue.sh saves the logs when it answers.
+
+### Romhack tech stack and the stress ROM (2026-11-29)
+Modern romhacks: binary FireRed hacks (Radical Red, Unbound) insert C code built with modern GCC (CFRU battle engine, DPE); decomp hacks (Lazarus and most new hacks) use pret pokeemerald/pokefirered with pokeemerald-expansion (modern GCC by default since 1.7.0, agbcc possible). Sound: the MP2K (m4a) driver, often with ipatix' HQ mixer (about 0xB00 bytes of ARM code in IWRAM). Measured on the Mac reference, one frame each (instructions, ARM share, Thumb/ARM switches; IRQs: 2 per frame in all):
+| game @frame | instructions | ARM (IWRAM) | ARM from ROM | switches |
+|---|---|---|---|---|
+| Unbound @600 | 45,760 | 67 % | 12 | 42 |
+| Monomyth @600 | 37,061 | 23 % | 0 | 8 |
+| Lazarus @500 | 55,814 | 87 % | 0 | 26 |
+| FireRed @250 | 101,650 | 28 % | 0 | 18 |
+| Seaglass @400 | 38,940 | 73 % | 612 | 66 |
+| Radical Red @5000 (frbench keys) | 41,889 | 54 % | 0 | 16 |
+| FRLG+ @8000 (frbench keys) | 41,045 | 56 % | 6 | 20 |
+Stress ROM (own code, src/tools/stressrom, Thumb C built with modern GCC, ARM IWRAM routines, own Thumb division like agbcc's libgcc): 8 phases of 600 frames (logic: objects, sort, collisions, a bytecode script engine with a switch table; mixer: 8 channels into a buffer, ARM IWRAM; self-patching mixer; Thumb<->ARM calls 3,000 per frame (a micro-benchmark: real games switch 8-66 times); HBlank IRQ with a per-line scroll write (228 IRQs per frame); DMA (HBlank DMA, DMA3, BIOS CpuFastSet); Flash save (one 4 KB sector per pass, byte program, timer-IRQ timeout, Flash read from IWRAM through a pointer, as agb_flash); all). Load on a GBA (reference): logic 90 %, mixer 59 %, self-patching mixer 48 %, calls 67 %, HBlank IRQ 44 %, DMA 2 %, all 76 % of a frame; Flash: a sector takes about 6 frames (normal for a save). mkplan.py makes single-workload ROMs. Mac reference 4,800 frames 509f404e (EVCHECK same; SYNCALL runs the same instructions with the same cycles to the end (traced frames 2699-2701, 4799, 4800), only its final hash differs: it syncs the I/O state later at the stop).
+v45: Thumb `mov pc, rm` / `add pc, rm` (the switch tables of GCC and agbcc: `ldr r3, [r2, r3]; mov pc, r3`) translated as a computed Thumb jump (no interpreter exit; DEV XLNOMOVPC = old).
+| melonDS fps per phase (EXACT) | logic | mixer | smc mixer | calls | HBlank IRQ | DMA | Flash | all |
+|---|---|---|---|---|---|---|---|---|
+| v44 release | 31.9 | 114.0 | 123.1 | 13.8 | 21.9 | 170.8 | 12.0 | 36.3 |
+| v45 release | **50.3** | 113.6 | 122.6 | 13.8 | 21.9 | 172.1 | 12.1 | **45.3** |
+melonDS v45 release: all 7 games EXACT.
+Romhack patcher src/tools/romhack_patch.py (IPS/UPS/BPS, own code, CRC checks): Radical Red 4.1 (UPS, 32 MB, crc fba55dd8) and FRLG+ 1.5.1 (BPS, crc 964763c0) from the user's FireRed v1.0 (dd88761c); cfr.bps needs FireRed v1.1 (84ee4776): not built. Both reach the bedroom with the FireRed bench keys (frbench_keys.txt); Mac references 8,600 frames: Radical Red 223203a2, FRLG+ a2f375fe.
+Per-line display effects (probe LINEW=1: CPU writes to display registers during lines 0-159, and frames with an HBlank DMA into a display register at VBlank), bench runs: FireRed / Radical Red 8,600 frames: 25 frames HBlank DMA to BLDY (fades); Lazarus 12,000: 1,428 frames (11.9 %) HBlank DMA to BG1HOFS (title screen, frames ~530-1980); Seaglass 64 frames BG1HOFS; Unbound 1, Monomyth 0; CPU mid-frame writes 2-4 per run. The DSi renderer keeps one register state per frame (gba_video.c), so these effects show flat: a picture gap, not a state difference.
+
+### DSi results 2026-11-30 (v45 release, after the power cycle; all EXACT)
+| bench | v44 | v45 |
+|---|---|---|
+| Lazarus (12,000 frames) | 64.7 | **64.9** (median 67.4, p10 55.5, 76 % full 60) |
+| FireRed (frbench, 8,600) | crashed | **73.0** (median 79.6, p10 60.0, 90 % full 60) |
+| Unbound (12,000) | 41.7 | **42.2** (median 39.9) |
+| Monomyth (12,000) | 36.0 | 35.8 |
+Stress ROM on the DSi (4,800 frames, EXACT 509f404e), fps per phase: logic 44.2, mixer 98.4, self-patching mixer 88.1, calls 12.7, HBlank IRQ 14.3, DMA 111.9, Flash 9.4 (6.4x slower than a GBA), all 36.2 (melonDS: 50.3 / 113.6 / 122.6 / 13.8 / 21.9 / 172.1 / 12.1 / 45.3).
+v45 meets the merge rule: main fast-forwarded to 585459e (v45).
+v44 FireRed crash (2026-11-29 ~20:40, the red bottom screen): DATA_ABORT at 0x02124230 (translated code in the main-RAM arena), 14 s into the run (intro, before the scripted keys), r11 = 0x0000f194, lr = pc - 4; the handler logged the record twice (same registers, 68 ms apart), no CODE line, and did not restart (stuck on the red screen until the power cycle). melonDS runs the same bench EXACT (no caches in melonDS). v45 runs it on the DSi without a crash: cause unknown (the switch-table change moves FireRed's blocks).
+Romhacks on the DSi (v45 release, FireRed bench keys, 8,600 frames; ROMs pushed to /roms/gba at ~250 KB/s): Radical Red 4.1 **70.9 fps** (median 68.6, p10 60.7, 92 % full 60) EXACT 223203a2; FRLG+ 1.5.1 **89.8 fps** (median 93.3, p10 75.2, 97 % full 60) EXACT a2f375fe.
+v46: per-line display effects (core log of display-register writes in lines 0-159, CPU and the HBlank DMA fast path; frontend tables per DS line, two DS DMA channels in HBlank mode). lines.gba (own test ROM): wave, HBlank-IRQ stretch, window circle, fade, mode 7 floor all match the probe's per-line reference (SNAP frame_N_ln.png; the probe renderer has no windows: the circle checked by eye). melonDS: stress 4800 and 7 games EXACT. Cost (melonDS): DMA phase 172 -> 147 fps; v48: tables hold only the written register range.
+v47: MP2K checks off after 600 frames when no MP2K loop was found (GBA_M4A_OFF; Unbound: off at 600; Lazarus/FireRed: stay on).
+v49: crash handler body on its own 16 KB main-RAM stack. melonDS CRASHAT 120 (DEV): one record with the CODE line, then the console restarted (Unlaunch menu). The v44 record (twice, no CODE line, no restart) fits a handler stack overflow.
+v50: Thumb short-loop test: self-updating registers count as progress. DSi v50 Lazarus 58.1 with STUBS_IN_MAIN_RAM: ITCM 32 bytes too full (stubs need __itcm_end <= 0x01006b20: climit = itcm_words - 8, stubs 1,327 words).
+v51: gba_set_mode to NWRAM: __itcm_end 0x010069c8, stubs and the shared Thumb entry/exit in ITCM. DSi (EXACT): Lazarus 64.4, Unbound **44.0** (v45 42.2), Monomyth **37.4** (35.8), Radical Red 70.7; stress per phase logic **72.0** (44.2), mixer 100.9, smc mixer 93.7, calls 14.9, HBlank IRQ 15.1, DMA 105.3, Flash 9.8, all **42.3** (36.2). FireRed: **DIFF** b61f62f6 and 52.6 fps.
+FireRed DIFF cause (melonDS v50 DEV, MEMHASH2 per frame): split at frame 14 (registers, cycles, IWRAM; EWRAM same); XLVERIFY found no bad block; XLNOSELFC = EXACT. The new rule made FireRed's IF wait 080008aa-080008b2 native (ldrh r1, [r2, #28]; adds r0, r3, #0; ands r0, r1; cmp r0, #0; b): a polling loop that the reference spin-skips.
+v52: a self-updating register counts only if nothing else in the loop sets it (load, copy, mov #imm, mov hi, pop). melonDS FireRed 120 EXACT.
+DSi v52/v53 (all EXACT): FireRed 72.9 (v52), stress (v52) logic 71.6, all 42.4; v53 Lazarus 64.6, Unbound 44.2, Monomyth 37.8, Radical Red 70.9, FRLG+ 90.0. v53 adds the volume setting (/OpenDSi/volume.cfg; VOLUME 5 set on the DSi). main fast-forwarded to v53.
+
+### Homebrew sweep on the DSi (v53 release, 1,800 frames, no input; Mac references made the same way; all EXACT so far)
+| ROM | fps | full 60 | cause found (reference + DSi profile) |
+|---|---|---|---|
+| Apotris | 39.9 | 34 % | HBlank DMA into palette 0 every line (backdrop gradient): a line event per line; gradient not drawn (v56 draws it) |
+| Attack on Voxelburg | 11.3 | 0 % | bitmap mode 4 drawn in software (23 %), VBlank wait by DISPSTAT polling: 60 % of instructions spin-skipped, interpreter 55 % (v57, v60) |
+| BeatBeast | 31.3 | 0 % | 46 KB ROM -> VRAM DMA per frame over a 64 KB ROM page boundary: per-unit loop, dma_fast 38 % (v58) |
+| BlindJump | 29.8 | 6 % | 73 IRQs per frame (timers), libgba IntrMain with MRS/MSR/BX: run_arm 24 % (v59: MRS) |
+| Celeste Classic | 64.9 | 100 % | |
+| Galactic Quest | 16.1 | 0 % | 98 % ARM code in IWRAM: dispatcher (xlate_enter + get_block) 25 %, run_arm 12 %, bitmap rendering 13 % (v61: ARM RAM block links, v60) |
+| GBADEV Containers | 112.7 | 100 % | |
+| MeteoRain | 28.0 | 0 % | (not profiled yet) |
+| Minicraft | 232.4 | 100 % | |
+| piuGBA demo | 146.4 | 96 % | |
+Lazarus title (HBlank DMA to BG1HOFS each line): 64.1 fps at 66.7 k instructions per frame against the intro's 87.0 fps at 70.4 k: about 26 us per line event. A lazy HBlank DMA is not exact (the reference sets t_nseq after each DMA: the next CPU access is N, so the DMA's position in the instruction stream matters).
+v55 melonDS: Monomyth 900, Unbound 900, FireRed 300, Lazarus 600 EXACT. v57 reference change (VBlank polling skip) and v58 (paged DMA copies): all Mac references unchanged (stress, FireRed/Lazarus/Unbound/Monomyth/Radical Red benches, 17 homebrew).
+v61: ARM RAM block links (link epilogue + tagged slot word per exit to a known target; linked entry at the block end: budget, page marks and generations, xl_lo/hi, pf_live, flags, registers; the dispatcher links tagged slots, never to the MP2K mixer head; eviction resets ARM slots to the shared ARM exit; block start = the lower of code and linked entry). The link body moved out of ITCM (xl_link, NWRAM): __itcm_end 0x01006a18, stubs and the Thumb entry/exit in ITCM.
+
+### DSi v63 -> v65 (2026-11-30 morning; all EXACT)
+v61 ARM links broke the variant cache for self-patching code (xv_save refused blocks with a linked entry): v63 DSi stress self-patching mixer 16.3 fps (v52 93.2), Unbound 26.5; melonDS sw2 (DEV, v63): 14.6 fps, XLNOALINK 110.7, XLNOLOOPSTOP 14.6; DEV counters: interpreter 95.7 %, mixer blocks retranslated 7 times each. v65: the variant cache takes ARM blocks with a linked entry (their entry checks the source pages): melonDS sw2 128.7 fps EXACT. v64: stage_tiles / ln_build in NWRAM (with two callers they left gbav_present and fell into main RAM: Lazarus mainram samples 3,065 -> 3,718).
+| DSi | v53 | v65 |
+|---|---|---|
+| Lazarus | 64.6 | 63.7 |
+| FireRed | 72.9 (v52) | 72.0 |
+| Unbound | 44.2 | **46.9** (median 46.0) |
+| Monomyth | 37.8 | **40.3** (median 39.6) |
+| Radical Red | 70.9 | 70.8 |
+| FRLG+ | 90.0 | 90.1 |
+| Attack on Voxelburg | 11.3 | **30.5** (median 60.9, 79 % full 60) |
+| BeatBeast | 31.3 | **47.7** |
+| BlindJump | 29.8 | 33.7 |
+| Apotris | 39.9 | 38.8 (gradient drawn) |
+| MeteoRain | 28.0 | 32.2 |
+| Skyland | 27.1 | 28.0 |
+| Galactic Quest | 16.1 | **23.6** |
+Stress (v65): logic 72.5, mixer 100.2, self-patching mixer 93.0, calls 14.8, HBlank IRQ 17.5 (v52 15.5), DMA 105.1, Flash 8.4 (v52 9.8), all 41.6. A/B queued: v65na (no ARM links), v65nl (no store-loop stop) on Lazarus, FireRed, stress (Lazarus/FireRed -1 %, Flash -14 %).
+DSi screenshots (v65 DEV): Apotris backdrop gradient drawn; Attack on Voxelburg (mode 4) one flat color: the game never sets BG2PA-PD (write-only, zero in the core, 0100h on hardware after the BIOS); v66: a zero matrix in bitmap modes is drawn 1:1 (as the software renderer).
+A/B on the DSi (all EXACT): v65na = v65 without ARM links, v65nl = without the store-loop stop.
+| | Lazarus | FireRed | stress logic / mixer / smc mixer / HBlank IRQ / Flash / all |
+|---|---|---|---|
+| v65 | 63.7 | 72.0 | 72.5 / 100.2 / 93.0 / 17.5 / 8.4 / 41.6 |
+| v65na | 63.8 | 71.6 | 72.5 / 100.7 / 96.0 / 17.7 / **9.9** / 41.7 |
+| v65nl | 64.0 | 72.3 | 72.6 / 101.3 / 93.6 / 17.6 / 8.6 / 42.0 |
+Neither explains the 1 % Lazarus/FireRed drop against v53. ARM links cost the Flash phase 15 % on the DSi only: melonDS DEV counters for sw6 are identical with and without links (no ARM links form there), so it is a hardware effect (likely cache pressure from the larger ARM blocks). Next: v65na on Unbound, Monomyth, Galactic Quest (what the links bring in games).
+No-link A/B in games (DSi, EXACT): Unbound v65na 45.2 (v65 46.9: links +3.8 %), Monomyth v65na 41.1 (v65 40.3: links -2 %), Galactic Quest v65na 19.3 (v65 23.6: links +22 %). Links stay on (ARM-heavy code gains; the Flash phase and Monomyth lose a little).
+Monomyth IPROF (v66, MRS on, frames 1000-3000): 837 interpreted instructions per frame (v53: 1,506); the mixer bucket 03001b00 fell from 1.275 M to 33 k. Left: after breaks 1.04 M, 03001c00 115 k, 03001800 92 k (MP2K Thumb part and its bx to ARM), the IRQ handler (MSR CPSR blocks 030027f8, 03002850-0300287c).
+BlindJump DEV counters: the libgba IntrMain blocks are entered ~64 times per frame; refused in release: bx r2 (030000bc), mov pc, lr to the BIOS (030000e8), msr cpsr_fc (030000ac, 030000d8); Thumb bx pc veneers into ARM division code in ROM (08049db5 etc.).
+DSi screenshots: the bitmap-mode picture was missing only in the screenshot (the capture used bank D, which holds the bitmap); captures now use bank C. Attack on Voxelburg mode 4 on the DS hardware: correct title screen.
+main fast-forwarded to v67 (release = v66).
+
+## 2026-11-30 day: v68-v70b (DSi, all EXACT)
+| Test | v65 | v69b | v70b |
+|---|---|---|---|
+| Lazarus 12000 | 63.7 (60 fps 76 %) | 65.6 (82 %) | 65.4 (83 %) |
+| FireRed bench | 72.0 | 73.0 | 73.0 |
+| Monomyth 12000 | 40.3 | 44.1 | - |
+| Unbound 12000 | 46.9 | 47.2 | - |
+| BlindJump 1800 | 33.7 | 37.6 | - |
+| Attack on Voxelburg / BeatBeast / Apotris | 30.5 / 47.7 / 38.8 | 31.3 / 48.2 / 39.5 | - |
+| MeteoRain / Skyland | 32.2 / 28.0 | 35.6 / 29.2 | - |
+| Galactic Quest 1800 | 23.6 | ARM7 stop (see below) | 23.8 |
+| Stress calls / HBlank IRQ / Flash | 14.8 / 17.5 / 8.4 | 18.2 / 21.0 / 9.7 | 18.1 / 21.0 / 10.4 |
+
+v69: native ARM BX / MOV pc / MSR CPSR and Thumb BX to ARM (IRQ handler paths of libgba and the decomp IntrMain). v69 first wrote g->brk through an ARM 12-bit immediate (brk is at ~7.8 KB): melonDS DIFF on 3 games; v69b sets brk in C (xl_cpsr_changed), compile-time checks for the offsets. v70: a WAITCNT write that changes only the SRAM wait bits keeps the translations.
+
+ARM7 stop (red bottom screen, 2026-11-30 10:34, v69b, Galactic Quest): the run log ends at GBA_RUN_BEGIN (no audio start line, no frame line), no crash record (the ARM9 watchdog paints red when the ARM7 heartbeat stops; SD and restart go through the ARM7). melonDS: the same build runs Galactic Quest 600 EXACT. Same point as the earlier "ev3" hang (after the audio start). Likely cause: enableSound() (two SPI transactions to the power chip) ran in the ARM7 FIFO IRQ at the first SND_START / PSG command, while the VBlank IRQ reads the touch screen over SPI. Fix (v70b): enableSound() once at ARM7 start, before the VBlank IRQ is on. v70b: Galactic Quest 1800 EXACT on the DSi (one run; the hang was random).
+
+## 2026-11-30: new games sweep (v70c, DSi, 3600 frames, keys START@300/90*36:4,A@330/45*72:4; all EXACT vs Mac)
+| Game | avg fps | slowest 60-frame window | windows >= 59 fps |
+|---|---|---|---|
+| Pokemon Ruby (Rev 2) | 101.9 | 53.1 | 98 % |
+| Pokemon Sapphire (Rev 2) | 99.2 | 51.2 | 96 % |
+| Metroid Fusion | 90.2 | 49.3 | 98 % |
+| Pokemon Emerald | 89.1 | 35.1 | 94 % |
+| Ghost Grey 1.0.5 (hack) | 81.7 | 32.2 | 88 % |
+| Harvest Moon FoMT | 80.4 | 35.2 | 93 % |
+| Gaia 3.2 (hack) | 72.4 | 36.3 | 79 % |
+| Mother 3 (Tr) | 66.5 | 34.6 | 47 % |
+| Fire Emblem 8 | 52.3 | 12.7 | 72 % |
+| Fire Emblem 6 (T) | 48.1 | 14.7 | 74 % |
+| Advance Wars 2 | 29.2 | 11.4 | 0 % |
+| Golden Sun TLA | 26.5 | 20.2 | 3 % |
+Mac refs (3600 frames, those keys): mother3 0536fee6, fe6 990e1547, aw2 4d7e859a, fe8 4d230be6, gs2 c132714f, hmfomt 7cf8b632, mfusion dc7284f9, emerald e323b623, ruby 85ff1fb9, sapphire 951df66a, gaia 1fd7157a, ghostgry 38124008. Mother 3 600 frames (no keys): ed571256.
+
+Second ARM7 stop (11:06, v70b, Mother 3 start): the log ends at GBA_HEADER (inside the save-tag scan, before any sound command), 5 ms after NET state=paused. So the v70b sound change did not fix it. melonDS: Mother 3 600 EXACT. v70c: ARM7 stage markers (own cache line at mailbox + 0x1E0: VBlank stage, own FIFO command, libnds storage FIFO handler entries/exits, main loop, IME/IE) and the ARM9 watchdog writes them on the bottom screen when the ARM7 stops (rows 18-23, live; test command A7SHOW reads them back). Found with it in melonDS: the ARM7 VBlank handler runs with IME = 0 (no nested IRQs), so the v70b SPI-overlap idea is unlikely; after start, SD data does not pass the ARM7 storage handlers (6 calls in 60 s).
+
+Golden Sun TLA: Mac profile: the hot Thumb loop 0801353a is an idle poll (spin-skipped on the DSi); the work is the interpolating sound mixer (ARM, IWRAM 03000980-03000e40: conditional MUL/MLA, conditional LDRSB with writeback, 14 live registers). DSi IPROF: ~6.5k interpreted instructions per frame only; the native code is the cost (~95 DSi cycles per native GBA instruction).
+
+Dead end (not shipped): silent-write spin skip (a verify pass, interpreted, compares every RAM store; only unchanged memory -> skip). Exact (13 references unchanged) but it never fired: the Advance Wars 2 idle loop (08036dfe, 27-48 % of the instructions in frames 1550-3200) calls a task function that bumps epoch every pass (an I/O access that changes with time), so the passes are not identical. AW2 frame 3500 is real work (148k instructions, IWRAM Thumb pixel loop 03005d30).
+Second try (not shipped): silent-write verify + "line-only epoch steps do not break a match when the loop read no DISPSTAT/VCOUNT" (exact on 16 references). The AW2 idle loop then matches and arms, but every verify pass sees a DMA: AW2 runs an HBlank DMA each line (its per-line effect table) and one idle pass takes about half a line. A skip cannot cross the per-line event anyway. No gain -> reverted.
+Prefetch credit code cost (DSi, DEV build, XLNOTIME = no credit code, inexact, upper limit): AW2 25.3 -> 28.7 fps (+13 %), FE8 41.9 -> 44.8 (+7 %). Not the main limit.
+Native profiles (DSi XLPROF, 3600 frames): Golden Sun phases interp 31 % / native 28 % / dispatcher 20 % / sync 13 % / translate 4 %; mixer loop 030009a4 native at ~20 DSi cycles per GBA instruction; 488k chain exits at 03000ca4 (an ARM LDM from ROM: the range stub serves IWRAM/EWRAM only) = ~3 % of the time. AW2: native 56 % / interp 19 % / dispatcher 11 % / sync 7 %; Thumb ROM blocks at ~45 DSi cycles per GBA instruction; the idle-loop blocks (08036e09-08036e43) ~18 % of the time.
+
+## W2 (2026-11-30): jit_resume refusals; t_nseq resume = dead end (not shipped)
+Counts (v71 DEV + XLM4A XLTIER XLMRS, 3600 frames, DSi, all EXACT), first failing reason of jit_resume:
+| Game | calls | ARM pc not RAM | t_nseq | no hot mark | translator declined | native run ok |
+|---|---|---|---|---|---|---|
+| AW2 | 1,026,416 | 511k (440k ROM) | 197k | 38k | 30k | 250k |
+| FE8 | 464,123 | 221k | 34k | 89k | 22k | 97k |
+| GS2 | 1,069,652 | 11k | 463k | 379k | 37k | 173k |
+pipe_n, tick>=event, Thumb BL 2nd half: ~0. ARM code in ROM is interpreted by design.
+v72 (t_nseq: charge N-S extra before the native run): Lazarus DIFF. Cause: Game Pak code whose first instruction is a cart data access is charged N once by the interpreter, but the native block adds N-S itself (pf_nx0): double charge. Reverted.
+v73 (t_nseq accepted for IWRAM/EWRAM code only, cart refused), DSi release, all EXACT:
+| Game | v70c avg fps | v73 avg fps | v73 slowest | v73 >=59 |
+|---|---|---|---|---|
+| AW2 | 29.2 | 29.4 | 11.5 | 0 % |
+| GS2 | 26.5 | 26.2 | 20.7 | 3 % |
+| FE8 | 52.3 | 51.8 | 12.5 | 74 % |
+| FE6 | 48.1 | 48.0 | 14.9 | 74 % |
+| Mother 3 | 66.5 | 66.8 | 34.8 | 47 % |
+| Lazarus | 65.4 | 64.8 | 15.2 | 80 % |
+| FireRed bench | 73.0 | 72.5 | - | - |
+Lazarus 36a19c0d EXACT, FireRed 7b786801 EXACT. No gain (< 2 %): the t_nseq refusals are in Game Pak code. Dead end; code reverted. no_want: xl_want already counts every call of a resume pc in the same filter, so the "count resumes" option is already in effect.
+(One earlier v73 Lazarus run was lost to a DSi Wi-Fi/log failure and power cycle, not a result.)
+Kept: dsibench.sh passes EXTRA through; DEV GBA_JITA_IOHIT table (W3 step 1).
+
+## 2026-11-30 evening: M1 fast timing model (branch magic, v80e; DSi, all EXACT vs the fast-model refs.txt)
+Fast model (PLAN_MAGIC.md): Game Pak fetch with prefetch on = 1 cycle per halfword, otherwise S of the code region; no prefetch buffer, no "next fetch N" rule; data N/S, refills, MUL m unchanged. ARM code in ROM is translated now. References made by src/tools/makerefs.sh (M0 proved it reproduces every old reference on the exact model).
+| Test | v70c (exact model) | v80e (fast model) |
+|---|---|---|
+| Lazarus 12000 | 65.4 (60 fps windows 83 %) | 76.8 (96 %) |
+| FireRed bench | 73.0 (91 %) | 84.9 (95 %) |
+| Mother 3 | 66.5 (47 %) | 74.4 (84 %) |
+| Fire Emblem 8 / 6 | 52.3 / 48.1 | 61.5 / 57.1 |
+| Advance Wars 2 | 29.2 | 34.5 |
+| Golden Sun TLA | 26.5 | 28.2 |
+| Stress logic / calls / HBlank IRQ | 70.6 / 18.1 / 21.0 | 114.1 / 18.7 / 22.1 |
+Translator fixes found with XLVERIFY on the way (each charged differently from the interpreter): (1) the folded ROM literal load charged the next fetch as N (K_CONST: now T_SM1); (2) ARM B/BL to the next instruction: the interpreter sees sequential flow (npc == pc + 4 in ARM state, no refill), the translator charged a refill (BlindJump 08047b90); (3) the same for ARM BX/MOV pc jump tables at index 0 (Fire Emblem 8 03003df8): a flag-free compare with pc + 4 leaves through the plain epilogue. A v80d bug on the way: `add pc, pc, lr, lsl #2` reads pc + 8, so the next word is always skipped (a nop is needed): it took the wrong exit (Lazarus bad_pc at frame 1, melonDS and DSi). DEV verifier fix: XLVERIFY replays a block in the state it ran in (t_run), not the state after a BX/MSR (it reported false mismatches since v68).
+Stability: test runs restart the DSi after the run (AFTERRUN REBOOT, release too) and play mode restarts after the player exits a game: no radio rejoin after SD work (the ARM7 stops of today). Bench scripts empty the DSi TRAP logs before a run and print NO_RESULT for a lost run.
+M2a dead end (v81, not kept): guessed IWRAM/EWRAM loads inline (flag-free check, host address, cost; full stub out of line). Exact (XLVERIFY clean on Lazarus, stress, Monomyth; DSi all EXACT) but no gain: the memory-stub share fell and the translated-code share rose by the same amount (bigger blocks, 8 KB I-cache): Lazarus 76.8 -> 76.4, FireRed 84.9 -> 83.7, Mother 3 74.4 -> 71.7, FE6 57.1 -> 55.1, AW2 34.5 -> 34.2; only the stress mixer phase 107.4 -> 117.6. Lesson: an access costs ~10 instructions whether in a stub or inline; only native addresses (one host instruction, no check; M4) cut it.
+M2b (v82, kept): KEYINPUT fast path in front of odsi_xl_io (generated in arena_reset): a 16-bit load of 0x04000130 gets g->keys with io_reads++, io_mask |= 4 and the data cost, without the 13-register C call. DSi, all EXACT: AW2 34.5 -> 36.9 (I/O share 13.0 % -> 6.2 %), others unchanged (Lazarus 76.9, FireRed 84.9, GS2 28.1, FE8 61.2, FE6 56.9, Mother 3 74.2). melonDS iotest, stress sw4, Lazarus, BlindJump EXACT. DEV A/B: XLNOKIO.
+
+## 2026-11-30 night: M3 events at taken branches (v83c; DSi 8/8 and melonDS 11/11 EXACT vs the new refs.txt)
+Model rule (interpreter and translator): a due event is processed only after a taken branch / pc write, at a syncing I/O access, or in halt/SWI; not after every sequential instruction. Translator: no worst-case refusals and no careful variants; a due check on every taken internal branch edge (exit to the target); exits are "sequential" (miss, fall-through, MSR, ARM pc + 4: g->xl_seq) or "taken" (the dispatcher stops when due and the caller processes the event: g->xl_due). Native I/O fast paths miss when an event is due at the access (xl_pending, exact: counts flushed before every memory call, before the condition skip).
+| Game | v82 | v83c |
+|---|---|---|
+| Lazarus 12000 | 76.9 | 82.0 (96 %) |
+| FireRed bench | 84.9 | 88.8 (96 %) |
+| Mother 3 | 74.2 | 75.6 (98 % windows >= 59) |
+| FE8 / FE6 | 61.2 / 56.9 | 64.5 / 60.7 |
+| AW2 | 36.9 | 40.8 |
+| Golden Sun TLA | 28.1 | 34.2 |
+Bugs found on the way: (1) xl_seq first placed above 4 KB in gba_t (build failure); it replaces the unused stub scratch byte t_reg (offset 138). (2) The DEV verifier replay processed the due event inside the replay (DMA cycles counted, DMA writes not undone): the replay now ignores events. (3) The I/O "due" check used r10 without the unflushed counts (BlindJump DIFF): xl_pending + a flush before every memory call. (4) That flush first sat inside a conditional access's skip region (counts lost on the not-taken path; iotest DIFF): it is before the skip now.
+M2c (v84, kept): Thumb PUSH/POP through SP in ROM blocks inline: the range stub's IWRAM hit (canonical IWRAM range + alignment flag-free check, host address, cost words + 1 for loads, first/last byte page marks for stores; no own-range check: the block is in ROM); the stub out of line otherwise. Found by mapping ITCM PC samples to stubs (GBA_PCS_FINE + GBA_STUBMAP): AW2 spent 21 % of DSi time in the range stubs (push/pop of its idle loop's calls). DSi (all EXACT): AW2 40.8 -> 46.9 (memory stubs 36.7 % -> 18.3 %, 60 fps windows 0 -> 28 %), FE8 64.5 -> 65.7, FE6 60.7 -> 61.6, others unchanged. melonDS 4/4 EXACT. DEV A/B: XLNOINPP. (XLVERIFY journals stores through the stubs: the inline path is off under XLVERIFY.)
+M4b dead end (v85, not kept): clear brk after a native I/O hit when no IRQ can be taken, no halt and the next event did not move (ev_abs/ev_ok), to save the outer-loop pass. Exact (melonDS 4/4, DSi 8/8) but no gain: Lazarus 82.4 -> 81.1, AW2 46.9 -> 46.2, FE6 61.6 -> 60.9, others within 0.3 (the outer passes are cheap). DSi dispatcher stats (v84 XLPROF, 3600 frames): block runs per frame AW2 286, FE8 292, GS2 745; outer passes per frame 170 / 131 / 304; native I/O hits that set brk 88.7k / 117k / 3.9k; declined runs 0 (M3).
+v86 (kept): spin skip re-detection. A loop pass with the same registers and flags as the snapshot but other memory/I/O state (an event or DMA came between the passes, e.g. a sound FIFO refill) takes a new snapshot at once (was: the old snapshot was kept up to 8 passes). Golden Sun 2's VBlank wait (0801353a, ldrh/and/cmp/beq on IWRAM 0300121c) is broken ~78 times per frame by sound DMA refills: spin_check calls 632 -> 142 per frame (Mac probe). A skip gives the same state as running the passes: Mac references 47 of 47 unchanged. DSi (all EXACT): GS2 34.6 -> 38.9, FireRed 88.9 -> 96.3, AW2 47.1, FE8 66.0, FE6 61.7, Mother 3 75.5, Lazarus 82.4. A/B: SPINOLD8. Probe tools: IOHIST=lo,hi (I/O writes and CPU reads per register in a frame window; IOHLOG=1 logs each write of the first frame; SPINCK lines: spin_check calls per loop).
+Lazarus slow scene (frames 10560-10740, 14 fps) = Flash save: per byte StartFlashTimer/StopFlashTimer (timer 2 as timeout) + 4 Flash writes + 1 poll: ~17 accesses, ~240 us per byte on the DSi (~385 bytes per frame). Earlier work (v24-v38) measured ~800 DSi cycles per native I/O access there. Open.
+v86 romhack sweep (DSi, all EXACT; seaglass added to makerefs.sh/dsibench.sh, 12000 frames ref 8121a678): Unbound 12000 58.1 fps (min 32.2, median 55.0, 47 % >= 59; split: native 31.6 %, stubs 15.2 %, disp 11.8 %), Monomyth 12000 55.2 fps (min 38.9, median 50.8, 26 % >= 59; split: stubs 23.4 %, native 23.4 %, disp 12.9 %), Seaglass 12000 125.2 fps (min 38.1, median 129.9, 99 % >= 59), Ghost Grey 3600 100.0 fps (min 34.1, median 123.7, 91 % >= 59).
+v87 (kept): remove dead T_PF stubs from ITCM (~2.4 KB freed), enable stub_ldf[1] (EWRAM fast loads), add stub_stf[0..1] (1-reg ROM-block fast stores, no CPSR save, no SMC check). melonDS 4/4 EXACT. DSi (all EXACT): Monomyth 55.2 -> 56.4 (+2.2 %, stubs 23.4 % -> 21.3 %, full60 26 % -> 28 %), Lazarus 82.4 -> 83.0, AW2 47.1 -> 46.9, FE6 61.7 -> 60.9, GS2 38.9 -> 38.7.
+v88 (kept): range loads (LDM/POP) from the Game Pak ROM in the range-load stub: WS0 (0x08/0x09), the whole range in one loaded 64 KB page, cost N + (words - 1) * S + 1 (t_data); else miss. Found in the DSi block statistics (v84 XLPROF, GS2): block 03000ca4 had 951 ms native time and 0 runs: Golden Sun's mixer loop (IWRAM ARM) reads its samples with ldm r3!, {r10} from ROM; every pass missed (exit, dispatcher, a second entry with n = 0, interpreter): end_n0 = 193 per frame. melonDS: GS2 1800 frames XLVERIFY EXACT, 0 mismatches. DSi v87 -> v88 (all EXACT, 12 games): GS2 38.7 -> 43.6 (+13 %), AW2 46.9, FE8 65.3, FE6 61.0, Mother 3 76.2, Lazarus 83.4, FireRed 97.0, stress 28.7, Unbound 59.2, Monomyth 57.0, Radical Red 87.2, FRLG+ 105.0. A/B: XLNOROMLDM.
+v89 (melonDS verified, DSi pending): the Thumb BL low half alone (0xF8xx: pc = lr + off, lr = next | 1; Golden Sun's indirect calls: mov lr, rX; .hword 0xF800) as a K_BX variant (aux 3). GS2 keys 081c09eb / 080147ff / 08024023 / 08024165 were refused blocks (reason 6). melonDS: gs2p path 2400 frames XLVERIFY EXACT, 0 mismatches; release iotest / sw4 / blindjmp EXACT. A/B: XLNOBLSUF.
+v90 (melonDS verified, DSi pending): miss exits store xl_seq = 2; the dispatcher then leaves to the interpreter at once (was: a block entered at the missed instruction, which missed again with n = 0). melonDS release: iotest, sw2 (ca69879e), blindjmp, lazarus EXACT. A/B: XLMISSRETRY. Open question for the DSi: self-modifying stores (own-range miss) ran natively in the second block before; watch the stress smc-mixer phase.
+Bench: the gs2 script (START/A) only reaches the data-transfer password menu (seen with SNAP screenshots). New id gs2p (B at the transfer question): the prologue scenes, ref 3600 = c5458ff5. gs2 kept for comparison.
+DSi unreachable since 2026-12-02 20:48 (no hello after the v88 bench's last reboot): v90 bench not run.
+v90 DSi (v88 + v89 + v90, all EXACT): AW2 47.3, GS2 (menu) 43.7, gs2p 50.1 (first run of the real scenes), FE8 66.8, FE6 62.4, Mother 3 74.7, Lazarus 83.3, FireRed 97.5, stress 29.4. main -> cacc3fa.
+v91 (kept): conditional ARM BX Rm / MOV pc, Rm (was: unconditional only): the K_ABX exit code inside a condition skip; not taken = the fetch only (as a conditional B); the scan goes on after it. Golden Sun's decompressor bit reader (IWRAM: subs r2, r2, #n; movpl pc, lr) was refused ~75 times per frame (reason 5). melonDS gs2p 2400 XLVERIFY EXACT, 0 mismatches. A/B: XLNOCABX.
+v92 (kept): a refusal (b->bad) of RAM code expires when its first two pages were written since (page generations kept in nwords; at most 8 retries per key). Before, a verdict was permanent: wrong for code overlays (Golden Sun swaps IWRAM routines). A/B: XLBADKEEP. DEV log XL_BAD5 (first 12 ARM first-instruction refusals with the opcode).
+Dispatcher calls, melonDS DEV, gs2p 2400 frames (deterministic): before v88 585,305; v90 443,125; v92 342,660 (-41 %); end_n0 205,743 -> 95,467.
+v92 DSi (all EXACT): AW2 47.5, gs2p 51.0, FE8 66.9, FE6 62.3, Mother 3 76.5 (the 74.7 on v90 was noise), Lazarus 83.6, FireRed 97.5, stress 29.6. melonDS release: iotest, lazarus, blindjmp, monomyth EXACT.
+Open coverage gaps (gs2p, XL_BAD5 / XL_NOBLOCK): ARM LDR pc jump tables (0300285c: ldr pc, [pc, r12, lsl #2], 38 per frame), add pc, pc, rX (0300028c) and addne pc, lr, #8 (03000bb8), MRS as a block's first instruction in release (XLMRS is a DEV switch, off), SWI as first instruction (AW2/FE8 wrappers), Thumb bx pc veneers, reason-8 short RAM blocks.
+Bottleneck check (v92, DSi release PC samples, share of DSi time): AW2 47.5 fps: native 21.2 %, stubs 17.4 %, I/O 9.8 %, interpreter 8.7 %, events 8.4 %, dispatcher 8.1 %. gs2p 51.0: interpreter 14.8 %, events 14.0 %, native 13.9 %, I/O 12.1 %, stubs 11.8 %, dispatcher 11.6 %. FE8 66.9: interpreter 14.1 %, native 13.9 %, I/O 11.9 %, stubs 11.6 %. FE6 62.3: stubs 15.4 %, native 15.1 %, interpreter 13.9 %. Lazarus 83.6: native 21.0 %, sound 12.4 %, stubs 10.8 %. Mother 3 76.5: native 27.4 %, unknown 18.3 %.
+Slow scenes (PCWIN, v92 release): FE8 frames 660-900 (17-20 fps): interpreter 26.8 %, I/O 13.5 %, dispatcher 13.1 %, stubs 8.8 %, native 5.9 %; run_arm 18 % of samples. AW2 frames 1740-1920: interpreter 22.9 %, native 13.2 %, I/O 13.1 %, dispatcher 12.5 %; run_arm 16.5 %.
+IRQ PATH = THE SLOW-SCENE BOTTLENECK (DSi, DEV IPROF build with release switches XLM4A XLTIER XLMRS XLRAMCHAIN, FE8 frames 660-900): interpreted instructions by address: BIOS page 0x000000xx 424,237 (class after_break 424,095), IWRAM 03002b00 45,431, 03003a00 10,221, all ROM buckets <= 5,028. Interpreter bus accesses: I/O reads 161,228, I/O writes 177,609, VRAM writes 72,176 (240 frames). The scene takes an IRQ per scanline (HBlank effect): ~228 IRQs per frame; each one = BIOS entry and exit in the interpreter, mode switches, IE/IF/IME accesses, chain ends (melonDS DEV, FE8 900 frames: end_region 54,005, end_budget 33,338). Same class as the stress ROM's hbl-irq phase (23 fps). Not the sound mixer (the pitched MP2K loop at 03002f38 is translated; GBA_M4A_OFF at frame 600 only stops the fixed-loop checks).
+Coverage check (melonDS DEV + XLMRS XLRAMCHAIN = release rules, 2400 frames, hits): GS2 scenes: ARM ldr pc, [pc, r12, lsl #2] 92,145; Thumb bx pc veneers (4778, 20 IWRAM sites) ~20 k; add pc, pc, rX, lsl #n (e08ff1xx) ~7 k; addne pc, lr, #8 4,425. AW2: swi wrappers (df06/0b/0c/0e/11/12 + bx lr) 23.5 k, bx pc 7 k. Lazarus: ARM pop {.., pc} (e8bd80e5) 9,494, swi wrappers 5.4 k, bx pc 1.5 k. Unbound: pop {.., pc} 13,958, swi wrappers 2.7 k. FE8 (900 frames): swi wrappers 2.9 k, bx pc 0.9 k. MRS and short RAM blocks are DEV-default artifacts (on in release). melonDS note: the emulated SD image holds ~3 extra 16 MB ROMs; more = file_open_failed.
+v93 (Mac verified, DSi pending): the BIOS IRQ stub in C (bios_irq_hle in gba_cpu.c, NWRAM, not inlined): the 7 instructions (0x18 b; 0x128 stmfd; mov; add lr; ldr pc; 0x138 ldmfd; subs pc, lr, #4) one per step with the same state, counts and event points as exec_arm + the ARM loop tail; it stops at brk or the instruction limit and the old path goes on from that pc. Hook in gba_run before jit_resume (ARM, IRQ mode, no trace, no stale pipeline). Mac probe: all 49 references unchanged (stress with its hbl-irq phase, FE8, all games). A/B: NOIRQHLE (DSi autorun and probe env). __itcm_end 0x01006948 (v92 0x01006770). DSi unreachable at 2026-12-03 (no hello): bench not run.
+v93 DSi (kept, all EXACT): stress hbl-irq phase 23.8 -> 30.6 fps (+29 %); FE8 66.9 -> 73.0 (p10 20.6 -> 26.2, min 17.9 -> 20.6); FE6 62.3 -> 67.5 (p10 23.3 -> 29.4); AW2 47.5 -> 49.2 (p10 28.9 -> 32.9, min 19.4 -> 22.9); gs2p 51.2; Lazarus 84.2; FireRed 98.1; Mother 3 76.8; stress phases: logic 130.0, mixer 116.5, smc-mixer 111.2, calls 18.8, hbl-irq 30.6, dma 107.2, flash 8.0. Note: a ping fails while a bench run plays (WIFIOFF ON): not a dropped DSi.
+v94 (kept): Thumb BX pc (interworking veneer: bx pc; nop; ARM code) as a K_BX variant (aux 4): the ARM path of a BX with the constant target (pc + 4) & ~3 (ttx_arm + epilogue). DSi (all EXACT): stress calls phase 18.8 -> 22.4 fps; others unchanged. A/B: XLNOBXPC. The calls phase (3000 Thumb -> ARM -> Thumb calls per frame through __arm_leaf_veneer = bx pc; b; ldr pc, [pc, #-4]; .word) was 49 % interpreter + 34 % dispatcher (PCWIN 1830-2390).
+v95b (kept): ARM LDR pc, [..] (word, no writeback, unconditional): emit_mem loads into g->r[15] (rd 15 is never mapped), then the K_ABX MOV pc tail (bic #3, pc + 4 = sequential, else epi_dyn); ends the block. The epi_dyn epilogue is emitted for such blocks too (v95 without that: jump to a stale address, DATA_ABORT pc=fffffff8 on melonDS and a crash of the stress run on the DSi; watchdog reboot, bench went on). melonDS: stress 2000 frames XLVERIFY EXACT, 0 mismatches. DSi (all EXACT): stress calls 22.4 -> 31.4; gs2p 51.6 (p10 41.8); AW2 49.3; FE8 72.3; FE6 67.4; Lazarus 83.8; FireRed 97.9; Mother 3 76.7; stress hbl-irq 27.9 (v93 30.6, v94 30.2: watch), smc-mixer 106.8. A/B: XLNOLDPC.
+Rule (again): a new-emitted-code build goes to the DSi only after its melonDS pre-check finished.
+v96 dead end (not kept): DMA-fed FIFO channels played in batches (pending overflows; flush at line 160 and before writes to sound / FIFO / DMA / timer registers; no refill events). Deterministic, Mac probe GS2 26 % faster, but the audio changes: a late DMA read sees buffer data the game's mixer has already overwritten. Measured with the new probe tools SNDHASH=1 / SNDDUMP=path (FIFO A sample stream): frame-sized chunks of the exact stream found in the batched one: whole frame: Lazarus 8/40, GS2 0/40; one event per M refills: Lazarus 40/40 for M = 1, 2, 4; GS2 40/40 (M = 1), 38/40 (M = 2), 23/40 (M = 4). Golden Sun's mixer writes right behind the read position: no batching is audio-exact for it. Sound refill events stay per refill.
+v97 dead end (not kept): straight-line BIOS IRQ entry/exit (bios_irq_fast; 1.0-1.3 KB, too big for ITCM, NWRAM). Exact (Mac 3/3, DSi 8/8) but no gain: FE6 67.4 -> 66.5, FE8 72.3 -> 71.9, stress hbl-irq 27.9 -> 26.6, others within 0.3. The 9 % "bios_irq_hle" share in FE8's slow scene is not the step loop itself.
+FE8 slow scene per IRQ (DSi DEV XLPROF, frames 660-900, 228 IRQs per frame = one per scanline): 393 GBA instructions per line (59 = the IRQ round trip), 7.0 native runs, 1.88 dispatcher calls, 3.46 outer passes, 5.3 native I/O hits. Native time per run (natc, includes stubs, I/O C and the events synced inside them): 03004160 (IRQ dispatcher, IE/IF read + IF ack) 41 us, 08014cc5 (Thumb handler: VCOUNT, BG1VOFS) 31 us, 03004270 (exit: IE write, msr spsr, bx lr; 4 instructions) 18.5 us, 03004244 6.4 us, 0300425c 5.2 us; the game's main code 080d197d 113 ns per instruction. Release window profile: dispatcher 16.6 %, I/O 14.3 %, other C 12.1 %, stubs 8.7 %, interpreter 8.6 %, events 7.4 %, native 7.4 %. Next: split the I/O C cost from the event work synced inside it (per-step DSi timing), then decide: IRQ round trip inside one dispatcher call, or I/O asm handlers for IE/IF/IME/VCOUNT.
+Note: stress hbl-irq phase by build: v92 23.8, v93 30.6, v94 30.2, v95b 27.9, v97 26.6 (falls with code layout: check placement of the IRQ path code).
+v98 (review fixes, cloud review of PR #2): (1) v88 ROM range loads: a ROM whose size is not a multiple of 64 KB gets an end check (past the ROM end = open bus: interpreter), as stub_ldf; (2) the ITCM/ARM/noinline attribute of get_block had moved to bad_gen (v92 inserted bad_gen under it): get_block was inlined into its caller; now in ITCM again (__itcm_end 0x01006950); (3) a retried RAM refusal that fails again no longer resets the arena (the reset cleared smc, so the 8-retry cap never held, and each retry flushed all blocks); (4) a retry that translates clears smc (smc counts real code changes: tier and XL_SMC_MAX). Also is_ldr_pc() helper for the 3 LDR pc tests. melonDS release: waits, compat, iotest, lazarus 600, tonc bigmap and m7_ex (odd ROM sizes, Mac refs f52fa826 / f80988fb) EXACT. DSi (all EXACT): Lazarus 83.7, FireRed 98.0, stress 32.8 (calls 30.3, hbl-irq 28.2), AW2 49.0, gs2p 51.5, FE8 71.5, FE6 66.5; Mother 3: no result, the DSi did not reconnect after it (not run again). Same speed as v95b (noise). Open (pre-existing): a RAM key refused at chain 0 gets XL_NEVER in xl_hot, so the v92 expiry never runs for it.
+ARM7 stop (2026-12-05 21:32, v98, Mother 3 start, red screen photo): stage gba_scan (loader reads the 32 MB file), SD in = 1CD / out = 1CC (an SD command in flight), V = 2 (inside Wifi_Update in the ARM7 VBlank IRQ), IE = 0x61 without the FIFO bit (libnds runs the storage handler with the FIFO IRQ masked and IME on, so VBlank nests into it). Wifi_Update never returned. v98b fix: the ARM7 VBlank handler skips Wifi_Update while sd_in != sd_out (next frame instead). melonDS waits, iotest EXACT. DSi: Mother 3 x3 76.6 EXACT (be84a606), Lazarus 83.7 EXACT, no stop. main -> v98b.
+
+## 2026-12-06 night: library test (Option A, 1.0 = GBA complete + DS homebrew)
+Library on the SD (from the user): /roms/gba/library 412 GBA, /roms/nds 604, /roms/gb 12, /roms/gbc 17 (GB/GBC: no emulator yet). Local copy GBA_NDS_ROMS_FOR_TESTING/ (gitignored).
+Mac triage (src/tools/libtriage.py, gbaprobe 1800 frames, START/A keys, 23 s for all): 404/412 run with a picture. Stops: Boktai (bad_pc 002f00d8), CIMA (bad_pc fffffb5a), Iron Man and WrestleMania (bad_pc 04000000), Buffy and Double Dragon (Thumb at 0x1a: the DMA1 IRQ handler-table entry holds 1; sound DMA with IRQ on), Tomb Raider Prophecy (undefined e611e610 in ROM), Daredevil (no picture in 1800 frames). Core accuracy issues, open.
+Batch mode (v99, autorun BATCH <frames> <list>, release): one ROM per boot, position file advanced before the run (a hang is skipped after the watchdog restart), result line per ROM in /OpenDSi/logs/batch.tsv (CRC, avg fps, slowest 60-frame window, stop). Scripts: libbatch.sh start/stop/resume, libreport.py (EXACT/DIFF/STOP/HANG against the Mac triage). melonDS: one step EXACT (waits b70ea5a4); DSi: restart loop works.
+First DSi results: 1942 and 1943 EXACT but 6.6 / 7.1 fps. 1942 profile: xl_blocks=0, dispatcher 42 %, interpreter 21 %: its bytecode engine (IWRAM ARM) dispatches with ldrpl pc, [r10, r0, lsl #2] (157 sites), refused (v95 took only unconditional LDR pc).
+v99 (kept): ARM LDR pc conditional forms and writeback forms (ldr pc, [sp], #4); the dynamic exit inside a condition skip (as v91). melonDS DEV XLVERIFY 1942 600 frames EXACT (4f8e85ac), 0 mismatches. DSi 1942: 6.6 -> 11.7 fps EXACT; now dispatcher 51 % (xlate_enter + get_block per bytecode).
+v100 (kept): dtab_a, a 256-entry table (ARM target pc -> linked entry) in atx_dyn: a hit jumps straight into the target ARM RAM block's linked entry (budget, due, source pages checked there); xlate_enter fills it after an ARM dynamic exit (xl_slot = 2); slots_evict / arena_reset clear it. A/B: XLNODYNA. First build crashed in melonDS (ldr_const in the shared exit code has no literal pool: r0 = an instruction word); fixed with an inline word. melonDS release 7/7 + 1942 EXACT. DSi (all EXACT): 1942 19.9 fps (6.6 at v98b); stress calls 30.3 -> 38.6, mixer 118.3 -> 125.6, hbl-irq 29.3; Lazarus 83.0, FireRed 97.7, AW2 47.7 (noise range 47.5-49.3), gs2p 51.8, FE8 72.2, FE6 66.9, Mother 3 76.5. 1942 now: memory stubs 26.8 % (ldf 20.7 %: bytecode loads), translated code 15.7 %, dispatcher 13.2 %.
+Library batch v100 (DSi, 1800 frames per ROM), first 96 ROMs (02:47): 92 EXACT, 4 STOP (Boktai, Buffy, CIMA, Double Dragon: same stops as the Mac), 0 DIFF, 0 HANG. Speed: 42/92 (45 %) at avg >= 60 fps. Slowest: Daredevil 9.4 (BIOS loop, see below), Boktai 2 13.7, Army Men Turf Wars 14.2, 3 Games in 1 14.3, Denki Blocks 15.8, DKC3 16.8, Block Party 17.3, 1942 19.9.
+v101 (Mac verified, DSi pending): BIOS RegisterRamReset (SWI 1) now always sets DISPCNT = 0x0080 and does flag bits 5-7 (GBATEK): SIO registers (RCNT = 0x8000), sound registers (master off), all other I/O (display registers with BG2/BG3 PA/PD = 0x100, DMA, timers, KEYCNT, IE, IF acknowledge, WAITCNT, IME). Before: bits 5-7 ignored. Double Dragon Advance and Buffy: the intro enabled IE bit 9 (DMA1 sound IRQ) and reset into the game with SWI 1 (flags 0xdc); IE stayed on, the game's handler table has no DMA1 entry (bx 1 / bx 0). Iron Man, WrestleMania, CIMA: fixed by the same change. Mac triage: 409/412 ok (was 404). 66 library CRCs change (games that call SWI 1 with bits 5-7 at boot, Pokemon too): refs.txt regenerated (makerefs.sh); Emerald per-frame picture hashes unchanged (65 samples). __itcm_end unchanged (0x010069f8).
+Mac failures left: Tomb Raider Prophecy (bad dump: the entry branch goes to 0x087fd9c0, zeros), Boktai (bad function pointer at frame 103; solar sensor GPIO not emulated), Daredevil (boot race: the VBlank IRQ comes while the main code clears a structure the handler uses; null pointer -> BIOS read e25ef004 -> bx 0; timing-dependent).
+Probe tools: IEWLOG=1 (IE/IME/DMA-control writes), WATCH=<iwram offset> (each change of that word with pc), TR lines now with r1-r4.
+v102 (melonDS verified, DSi pending): ARM LDM with pc in the list (ldmfd sp!, {.., pc}; conditional ldmlefd sp!, {pc}) translated: the loads as K_AMULTI, pc to g->r[15], then the v95 LDR pc tail (ARMv4: pc = value & ~3, no Thumb switch; sequential target = plain exit, else epi_dyn). STM with pc stays refused. A/B: XLNOLDMPC. DKC3 (16.8 fps on v100): 6 IWRAM keys refused ~44k times each per 1800 frames (reason 5, XL_BAD5 e8bd8030 / d8bd8000); after: gone. melonDS DEV XLVERIFY EXACT, 0 mismatches: DKC3 900 (290839c7), Lazarus 600, stress 2000 (80840483), 1942 600 (f2575685). melonDS release 8/8 EXACT. __itcm_end unchanged.
+v101 batch (DSi), first 103 of 354: 99 EXACT, DIFF: Harry Potter IV [E], Kuru Kuru Kururin; HANG: Froggers Adventures, M-Type (all first runs, not seen on v100). Profile columns: interpreter-bound slow games (Justice League Chronicles 68.6 % interp, M&M's Blast 64.9, Iridion 3D 60.4, Kirby NiD 58.4) and native-bound ones (Go! Go! Beckham 87 % native, International Karate 79 %).
+v103 (melonDS verified, DSi pending): two DSi/Mac differences from the v101 batch. (1) Kuru Kuru Kururin DIFF: native slow reads served by the I/O helper (VCOUNT, KEYINPUT, DISPCNT, IE/IF/IME, palette/VRAM/OAM, SRAM) left g->bus_pc stale; the game copies 0x04000000-0x04000056 to IWRAM by DMA3, the write-only registers read open bus = [bus_pc + 4]. Fix: the helper reads the access's GBA pc from its miss exit (xl_site_pc: ldr r11, =pc) and sets bus_pc for every read it serves. A/B: XLNOBUSPC. melonDS: Kuru 0289f0d7 = Mac (was b5146ad9 = DSi v101). Open: the KEYINPUT asm fast path (kio) does not set bus_pc. (2) Harry Potter IV [E] DIFF: the Mac reference was wrong: rom_fast returned ROM data for 0x0DFFFF00+ (EEPROM of a 32 MB cartridge) whenever that page was loaded (always in the flat Mac core; the paged DSi had it unloaded -> gba_read16 -> EEPROM). Fix in rom_fast (gba_cpu.c). Mac flat = paged = DSi a965ad59. Probe PAGED: partial last page of odd-size ROMs no longer read past the file (Breath of Fire, Castlevania AoS x2 gave "error"); whole library PAGED = flat. Triage v103: only Harry Potter IV changes; refs.txt unchanged. __itcm_end 0x01006a80 (stubs 01006a80-01007658 still in ITCM). melonDS release 9/9 EXACT (Kuru without keys 9ffb021f = Mac).
+Mac failures checked: Boktai 1: bad pointer at frame 103 (r4 = a ROM function address used as data); a solar sensor model (GBATEK) did not change it: reverted. Open.
+v104 (melonDS verified, DSi pending): batch HANGs. (1) Froggers Adventures [E] (old bug, v98b too): the game calls BIOS LZ77 with src = 0 (header = BIOS read e3a02004 -> 14.9 MB to EWRAM, as on hardware ~2.7 s of GBA time); the HLE read past the BIOS into unmapped space: open bus -> code16 -> gba_read16 -> unmapped16 -> open bus ...: endless recursion (DSi hang pc in unmapped16). code16 now reads only data regions (unmapped / I/O -> 0); then the 14.9 MB call itself passed the 3 s watchdog: gba_long_beat hook (core, every 16 K steps of LZ77/RLE/Huffman/diff; DSi: crash_main_beat). melonDS: Froggers 1800 EXACT 270b3c83 (43.6 fps). (2) M-Type: not a hang: the loader refused the header (complement check 0); batch wrote no result. Now a warning (GBA_HEADER_WARN) and the ROM runs (flash carts and emulators do too). melonDS: EXACT a6c98824. Mac refs unchanged. melonDS release 8/8 EXACT.
+v101 batch 302/354 (07:50): 295 EXACT; new HANG: Super Mario Advance 3 [E].
+v101 batch done (09:15): 351 results; combined with v100 (first 129) and the v103 Mac refs: 405/412 EXACT; no result 3 (Froggers, M-Type, Yoshi's Island [E]: fixed in v104, melonDS), DIFF 2 (Kuru Kuru: fixed v103; Double Dragon: open), STOP 2 (Tomb Raider bad dump, Boktai).
+v104 DSi bench (all EXACT, new refs): Lazarus 82.8, FireRed 97.4, stress 32.3, AW2 48.5, gs2p 49.6, FE8 70.0, FE6 65.4, Mother 3 76.1. Bisect (fe8/gs2p/fe6): v101 71.4/51.8/67.5, v102 70.5/51.8/65.9, v103 70.7/51.6/65.9, v104 70.0/49.6/65.4: v102 (LDM pc) ~ -1 to -1.5 in FE6/FE8 (single runs, noise ~1); watch.
+Yoshi's Island [E] hang (v101): same unmapped16 recursion as Froggers (v101 melonDS hang pc in unmapped16); v104 melonDS EXACT a8f8747f.
+Double Dragon Advance DIFF (open): DSi/melonDS aca7757f vs Mac 1a1e1cbf; first difference frame 15: cycles 2 lower on the DSi (same instruction count), frame end at line 160 lc ~46180 (a long stall). Not the translator (XLHOT 1000000, XLNOLINK, XLNOIO, NOIRQHLE, XLNOM4A, DMASLOW: same). New DEV/probe line GBA_MH2C / MH2C (exact cycles, instructions, pc, line at the MEMHASH2 frames).
+v105 (melonDS verified, DSi pending): native SRAM-space loads of 16/32 bits (the byte repeated, as gba_read16/32) and BIOS/unmapped (0x00/0x01) loads in the I/O helper; word loads skip the full stub's alignment check (DSi ARM9 legacy unaligned LDR = GBA rotation for RAM/ROM; the helper serves unaligned ones only for SRAM). A/B: XLNOOPEN. Justice League Chronicles (13.8 fps DSi, 69 % interpreter): a list walk through SRAM space (unaligned, ~5,000 miss exits per frame at 080883c8); melonDS interp 61 % -> 22 %, 14.9 -> 17.0 fps, EXACT 803c1971. XLVERIFY: JL 700 (40 XL_VERIFY lines at key 03001520, the same with XLNOOPEN: pre-existing, final CRC exact), stress 2000 and Lazarus 600 0 lines. DEV: GBA_XL_N0 (keys of miss exits), GBA_XL_MISSAT. melonDS release 8/8 EXACT.
+v106 (melonDS verified, DSi pending): palette / VRAM / OAM accesses in the full memory stub (were: the C I/O helper per access: register save, instruction decode, gba_write16). All loads; 16/32-bit stores (8-bit stores stay with the helper: the hardware duplicates or ignores them); VRAM offset with the 0x10000-0x17FFF mirror and the core's 1 KB dirty bit; region access cost tn16/tn32; video stores join the XLVERIFY journal. A/B: XLNOVID. Need for Speed Most Wanted (12.8 fps DSi; 15 % of melonDS samples in gba_write16, bitmap renderer): melonDS 14.1 -> 16.5 fps, EXACT 73fce013. XLVERIFY (with keys): NFS 400 f472eecd, stress 2000, Lazarus 600 94f4fefc: 0 lines. Release stubs 01006a80-010078f4 (ITCM). melonDS release 8/8 EXACT.
+New tool: src/tools/compatlist.py (COMPATIBILITY.md from batch results + Mac triage).
+v107 (melonDS verified, DSi pending): ARM STM with pc in the list (APCS prologue stmfd sp!, {fp, ip, lr, pc}) translated: stores the instruction address + 12 (as the interpreter / ARM7TDMI). A/B: XLNOSTMPC. Justice League Chronicles: 20 XL_BAD5 refusals -> 0, EXACT, no speed change (17.0 fps melonDS). The 40 XL_VERIFY lines at 03001520 (IRQ entry: stmfd {lr}; mrs spsr; stmfd {r0}; msr to SYS; push) are a verifier artifact: XL_VMEM shows native = interp at the reported word (two journaled stores to the same stack word across a mode switch). melonDS release 8/8 EXACT.
+Batch tool bug (fixed in libbatch.sh): a stop pushed after BATCH_DONE stayed on the SD; the v105 batch (10:45) and its 12:15 resume ended at the first item. Restarted 12:40 with v106 (list gba_list_v105.txt, 195 ROMs: < 60 fps or not EXACT).
+v106 batch done (16:00, 195 ROMs: all < 60 fps or not EXACT at v101): 192 EXACT (Froggers, M-Type, Yoshi's Island [E], Kuru Kuru Kururin, Harry Potter IV now EXACT on the DSi), STOP 2 (Boktai, Tomb Raider: same as the Mac), DIFF 1 (Double Dragon). Library total 409/412. Speed vs v101 (189 ROMs): mean +0.55 fps, median -0.1. Gains: High Heat 2002 [E] 58.0 -> 89.2, Final Fight One 58.1 -> 65.4, Justice League 13.8 -> 21.1, Dragon Ball GT 41.6 -> 48.4, Medal of Honor Underground 53.0 -> 59.2, Doom 42.4 -> 48.5, Double Dragon 55.3 -> 60.7. Losses: Quieres Ser Millonario -6.6, SI Kids Baseball -5.0, Monsters Inc -4.3, Go! Go! Beckham -3.6 (A/B on frozen v101/v104-v107 running). COMPATIBILITY.md committed (compatlist.py --md: v101 rows for the 217 ROMs not in this batch).
+Build A/B of the v106 losers on the DSi (frozen release builds, 1800 frames): the loss is from v103 (Beckham 36.8 -> 34.3, Monsters Inc 46.2 -> 43.8, Millonario 57.7 -> 53.4, SI Kids Baseball 40.6 -> 36.8); v104-v107 add nothing to it. Cause: v103 decoded the access pc (xl_site_pc: reads of translated code as data, D-cache misses) at every read the C I/O helper served; these games are helper-bound ("other" = NWRAM helper code 45-68 % of the DSi samples).
+v108 (melonDS verified, DSi pending): 8-bit loads/stores at 0x0E (save region) in the memory stub (were: C I/O helper per access). A small C gate (xl_save_gate) does the helper's checks (no event due at the access, the helper's instruction forms, far from the next event); SRAM: g->sram[a & 0x7FFF] (stores: save_dirty, epoch++, mem_writes += 2 as wr8 + gba_write8); EEPROM / no save: loads read 0xFF, stores go to g->xl_wsink; Flash: the helper. Cost from g->tn16[14] at run time: a WAITCNT write of only the SRAM bits does not change t_epoch (no stub rebuild); the first version used the emit-time value: Kuru Kuru and Bomberman Tournament DIFF. A/B: XLNOSAVEST. Go! Go! Beckham [E] (EEPROM; reads and writes 0x0E000000 ~3,000 times per frame each): melonDS 1800 frames 67.7 s -> 29.6 s (26.6 -> 60.8 fps), EXACT ee513544; XLVERIFY 600: 0 lines. EXACT vs Mac: Kuru Kuru, Bomberman Tournament, F-Zero MV (SRAM). melonDS release 8/8 EXACT.
+v109 (melonDS verified, DSi pending): lazy bus_pc. The helper (and the v108 gate, and the KEYINPUT fast path kio, which did not set it: open item closed) store only the miss word (g->bus_site); gba_bus_fix decodes it in open_bus or before translated code goes (arena_reset, slots_evict); interpreter reads clear it. EXACT: Kuru Kuru (the open-bus DMA case), Beckham, Bomberman, Justice League 803c1971. __itcm_end 0x01006a70.
+v109 DSi (release, 1800 frames, 11 ROMs, all EXACT vs the Mac refs), v107 -> v109 fps: Go! Go! Beckham 33.8 -> 50.2, Monsters Inc 43.9 -> 51.0, Quieres Ser Millonario 51.4 -> 56.1, SI Kids Baseball 35.5 -> 39.4, Bomberman Tournament 141.2 -> 142.3, Justice League 21.3 -> 22.3, Final Fight One / MoH Underground / F-Zero MV / Krazy Racers / Kuru Kuru: same. v108 + v109 confirmed on hardware.
+v109 DSi bench (all EXACT): Lazarus 83.1, FireRed 100.0, stress 31.7, AW2 48.9, gs2p 52.0, FE8 73.5, FE6 66.9, Mother 3 81.1 (v104: 82.8/97.4/32.3/48.5/49.6/70.0/65.4/76.1). The FE8/FE6/gs2p loss of v102-v104 was v103 (xl_site_pc per helper read), not v102. main fast-forwarded to v109.
+v110 (melonDS verified, DSi pending): short ARM polling loops (backward branch <= 32 bytes, no store / counter / writeback / call / PSR write in the loop; aloop_has_work) stay in the interpreter, as the Thumb ones (tloop_has_counter), so its spin skip sees them; a block that starts inside such a loop is not translated at all (no native entry per pass); 8 words before an ARM block start are read for loops whose head lies before it (asrc_buf, src_pre). A/B: XLNOAPOLL. Quieres Ser Millonario [E] (ARM VBlank wait 08000204: ldrh r1, [r0]; cmp r1, #159; bne): melonDS 1800 frames 42.4 s -> 34.4 s, VCOUNT helper reads 7.5 M -> 989, EXACT 0654b14b. First versions: loop head before the block (the source buffer had no words before the start) and native [ldrh, cmp] + interpreted bne (each pass entered native code: slower, 82 s). melonDS release 8/8 EXACT.
+v110 DSi bench (all EXACT): Lazarus 82.0, FireRed 99.7, stress 30.7, AW2 48.3, gs2p 51.8, FE8 71.2, FE6 66.1, Mother 3 81.1 (v109: 83.1/100.0/31.7/48.9/52.0/73.5/66.9/81.1; FE8 -2.3 to check with XLNOAPOLL). v110 library batch started 19:40 (195 ROMs).
+v111 (Mac + melonDS verified, DSi pending; core change): spin_vblank (the VBlank-wait skip up to the flag flip) also takes the agbcc form ldrh rd, [rb]; adds rx, rm, #0; ands rx, rd; cmp rx, #0; beq/bne (5 instructions); its measured pass may leave epoch unchanged (the TST form keeps epoch + 1: relaxing it there skipped nothing more). Before: the general skip, which stops at every HBlank change (~456 per frame). A/B: SPINNOVBL2 (DSi autorun and probe env). Mac: all 412 library CRCs unchanged; 12 ROMs skip more (3 Games in 1 +34 M instructions, Rampage Puzzle Attack, Iridion 3D, Sonic Advance 1-3, Kirby AM [E], DBZ Advance Adventure), none less. Iridion 3D melonDS 1800 frames: 83.0 s -> 50.3 s (21.6 -> 35.7 fps), EXACT bc44e4e3. The first version required epoch + 1 also for this form: it skipped less (Iridion 150 s).
+FE8 v110 -2.3 on the DSi: melonDS XLNOAPOLL = NONE (same time and CRC, no XL_APOLL hit): noise.
+v112 (melonDS verified, DSi pending): ARM add/sub pc, pc, #imm (no S) translated as a pc-relative branch (K_B, target known; the interpreter takes the same taken-branch path). A/B: XLNODPPC. DKC3 [E] (XL_BAD5 at 03002f14, 080af4c8, ...): EXACT b02d7924, no speed change (68.8 s both): its interpreter time (22 %) is IRQ-time code: IPROF 400-700: BIOS IRQ stub 297 k instructions, 08000300 120 k, 0800b500 106 k, 369 k interpreted I/O writes. Open: DKC3 IRQ path; add pc, rX, rY (register form) still refused.
+v110 batch, first 82 ROMs vs v106 (same list): mean +0.66 fps, median +0.1; gains Digimon BS1 58.9 -> 73.0 / [E] 58.8 -> 66.8, Beckham 33.9 -> 45.8 (v108/v109), Doom 48.5 -> 55.1, Dave Mirra 2 45.7 -> 51.6, GT Racers +3.0; losses Colin McRae Rally 2.0 34.5 -> 30.4, International Karate Advanced 43.9 -> 40.6. melonDS A/B XLNOAPOLL: Karate v110 faster (51.1 -> 38.7 s), Colin McRae v110 slower (37.9 -> 42.9 s, EXACT both). Colin: the refused loop is a VCOUNT wait at 02000cb0 (ldrh r8, [r10, #6]; sub r7, r0, #1; cmn r7, #1; movle r7, #0xdc; cmp r8, r7; bne); with it interpreted, IPROF 1-400 shows 4.2 M interpreted instructions at pc 0x00-0xff (BIOS zeros before the IRQ vector; 56 k without the rule) and I/O reads 663 k (56 k). Open.
+v110 batch done (195 ROMs, DSi release): 192 EXACT, STOP 2 (Boktai, Tomb Raider: as v106), DIFF 1 (Double Dragon). vs v106: mean +0.35 fps, median +0.1. Losses: Medabots -5.0, Quieres Ser Millonario -4.6, Colin McRae -4.1, International Karate -3.3, PowerPuff Girls -2.6, M-Type -2.5. Data: device_logs/library/batch_v110_full.tsv.
+DSi A/B on these 8 (ab_l110_*.tsv), v109 -> v110 -> v112 fps: Millonario 56.0 -> 46.9 -> 49.9, Int. Karate 48.5 -> 40.6 -> 43.9, M-Type 47.5 -> 40.9 -> 43.6, Colin McRae 35.5 -> 30.4 -> 30.1, Medabots 52.1 -> 50.2 -> 50.6; others same. v110 (ARM polling loops interpreted) is slower on the DSi, also on Millonario, its target (melonDS: 42.4 s -> 34.4 s faster): the DSi interpreter entry + spin skip per loop costs more than the native loop. melonDS does not show it.
+v113: polling loops with a register compare (cmp r8, r7) stay native (Colin McRae 02000cb0: ldrh VCOUNT; sub r7, r0, #1; cmn; movle; cmp r8, r7; bne: entered once per line, ~29 passes). melonDS Colin 42.6 s -> 37.8 s, Millonario 34.4 s (same). A/B XLNOAREGC. melonDS release 8/8 EXACT.
+v114: the v110 rule off by default (release #define gba_xlnoapoll 1; DEV A/B XLAPOLL turns it on). melonDS release 8/8 EXACT. DSi A/B v114/v109/v110 on 14 ROMs running.
+DSi A/B on 14 ROMs (ab_l114_*.tsv; all CRCs = v109), v109 / v110 / v114 fps: Digimon Battle Spirit 1 58.8 / 73.2 / 58.8, Digimon [E] 58.9 / 73.2 / 57.1, GT Racers 35.5 / 38.4 / 35.3, Iridion 3D 18.1 / 17.9 / 27.2 (v111 VBlank-wait form: confirmed on hardware, +50 %); Millonario, Int. Karate, M-Type back to v109 with v114.
+Loops: Digimon 08011224 ldrb r9, [r8]; cmp r9, #0; beq (r8 = literal: a RAM flag the IRQ handler sets: the interpreter skips to the next IRQ); Millonario 08000204, Int. Karate 0800028c, M-Type 08003e58: ldrh VCOUNT; cmp #imm; bne (I/O: the interpreter stops at each line; slower on the DSi).
+v115: v110 rule only for loops that read RAM: the base register of each load is found from the code before the loop (straight-line walk over src_pre words: mov / ldr pc literal / add / sub / orr #imm; areg_value, aloop_reads_io); I/O, ROM, BIOS or unknown = native. A/B: XLNOAPOLL (all native), XLAPOLLIO (v110 rule for I/O loops too). melonDS release 8/8 EXACT. DSi v115 (14 ROMs, all CRCs same): Digimon 72.8 / 72.8, Millonario 56.1, Int. Karate 48.8, M-Type 47.5, Iridion 3D 27.3, Doom 57.8, DK King of Swing 38.9, GT Racers 35.2 (v110 gain lost: I/O loop). Open: Virtual Kasparov 37.8 (v109) -> 35.8 (v110+).
+v115 DSi bench (all EXACT): Lazarus 82.6, FireRed 98.6, stress 30.7, AW2 48.8, gs2p 48.9, FE8 72.4, FE6 67.4, Mother 3 81.0. gs2p / FE8 repeats (DSi runs repeat to 0.1 fps): v109 52.0 / 73.7, v111 51.2, v115 50.5 / 72.6: real. Virtual Kasparov melonDS v109 38.2 s, v115 39.3 s, v115 SPINNOVBL2 38.4 s (same skips): cost of the v111 spin_vblank form check (Kasparov 08000932 ldrh r1, [r3]; adds; ands; cmp; beq polls IF, not DISPSTAT: 5 opcode reads per spin check before the address test).
+v116 (core, Mac 413 CRCs unchanged): spin_vblank tests the DISPSTAT address right after the LDRH decode (no more opcode reads for other loops); the v111 form tests its cheap halfwords first. melonDS Kasparov 37.9 s; release 8/8 EXACT. DSi bench (all EXACT): Lazarus 82.8, FireRed 100.4, stress 31.0, AW2 49.0, gs2p 52.1, FE8 73.1, FE6 67.3, Mother 3 81.1 (= v109).
+main fast-forwarded to v116 (8d9a5ed). DSi 14-ROM list v109 -> v116: Digimon 58.8 -> 72.9 (x2), Iridion 3D 18.1 -> 27.5, Virtual Kasparov 37.8 -> 39.9, DK King of Swing 37.0 -> 38.8, Int. Karate 48.5 -> 47.1, PowerPuff Him And Seek 59.7 -> 58.4, rest +-0.5; all CRCs = v109.
+Open (correctness): Daredevil [E] (DSi 9.4 fps, 99 % interpreter): at frame 3 its VBlank handler (system mode, 08026348) indexes a ROM jump table (083fbac0) with script byte 0xC0, reads 0 and does bx r2 = 0: our HLE BIOS has zeros at 0x00-0x17, so it slides into the IRQ stub at 0x128 and the game runs on in IRQ mode with IRQs off (IRQSTATE cpsr=a0000092 at frame 600; the translator never runs). On hardware address 0 is the BIOS reset vector. Probably an earlier emulation difference (the script byte); not found yet.
+v111 confirmed on the DSi (8 ROMs that gain v111 skips on the Mac, ab_l111_*.tsv; same CRCs): v109 -> v116 fps: 3 Games in 1 14.0 -> 51.2, Sonic Advance 1 34.5 -> 66.8, Sonic Advance 2 34.3 -> 65.8, Sonic Advance 2 [E] 34.4 -> 66.1, Iridion 3D 18.1 -> 27.5; v110 batch -> v116: Sonic Advance 3 35.7 -> 51.9, DBZ Advance Adventure 30.2 -> 36.5, Kirby Amazing Mirror 32.8 -> 41.5.
+Open: Xploder Advance [E] (cheat device, 128 KB ROM): reads past the ROM end (open bus) in a strlen loop; native code refuses them: 2.85 M zero-instruction native entries in 600 frames (melonDS end_n0). Fix needs native open-bus ROM reads.
+v117 (melonDS verified, DSi pending): VCOUNT loads (0x04000006, 8/16-bit) get a short path at the start of odsi_xl_io: gba_xl_vc (5 registers saved, not 13; no generic decode) with xl_io_do's exact checks and result (pending cycles from the miss exit, event due -> no, non-event line ends passed, 16-cycle margins; io_mask, io_reads, bus_site, data cost, prefetch credit). A/B: XLNOVCF. Rampage Puzzle Attack (64 % of melonDS samples in the helper; 4,150 VCOUNT reads per frame): melonDS 1200 frames 16.3 s -> 10.9 s, EXACT 472ede71; 2.58 M of 2.70 M VCOUNT reads served by the short path.
+v117 DSi (release, 12 VCOUNT-heavy ROMs, ab_l117_*.tsv; same CRCs as v116), v116 -> v117 fps: Quieres Ser Millonario 55.8 -> 68.9, International Karate 48.8 -> 63.3, M-Type 47.5 -> 58.9, Rampage Puzzle Attack 65.9 -> 70.0, Doom 58.0 -> 61.5, Spiderman Mysterio 44.0 -> 46.2, Motoracer 23.3 -> 25.6, Jurassic Park 3 38.4 -> 39.1, Colin McRae 35.9 -> 36.3; Medabots 52.0 -> 50.9, Monsters Inc 49.8 -> 49.0, Xploder 8.0. DSi bench v117 (all EXACT): 82.3 / 100.1 / 30.9 / 48.3 / 50.5 / 71.9 / 67.2 / 81.0 (gs2p -1.6, FE8 -1.2 vs v116: the 4-instruction VCOUNT test at the start of odsi_xl_io runs for every helper call).
+v118 (melonDS verified): the VCOUNT path is emitted inline in the KEYINPUT routine (kio, in front of odsi_xl_io): ARM code with xl_io_do's checks (instruction form, pending cycles from the miss exit, event due, line wraps, 16-cycle margins), r1 = g + 4096 for the timing fields; prefetch state live -> generic. The v117 prefix in odsi_xl_io and gba_xl_vc removed. A/B: XLNOVCF. melonDS SI Kids Baseball 1200 frames: v116 42.5 s, v117 25.8 s, v118 21.6 s (EXACT e1d3d690).
+v118 DSi (12-ROM list, same CRCs), v116 -> v117 -> v118 fps: Millonario 55.8 / 68.9 / 73.1, Int. Karate 48.8 / 63.3 / 68.6, M-Type 47.5 / 58.9 / 62.7, Doom 58.0 / 61.5 / 62.6, Motoracer 23.3 / 25.6 / 26.5, Rampage 65.9 / 70.0 / 69.6, Monsters Inc 49.8 / 49.0 / 50.3. Bench v118: 82.3 / 100.1 / 30.0 / 48.5 / 52.0 / 71.5 / 66.0 / 81.1.
+v119: kio address tests first (sub r0, r11, #0x04000000; cmp #6; cmp #0x130), then the budget test per path. Bench 82.5 / 100.0 / 30.8 / 48.5 / 51.8 / 71.4 / 64.4 / 81.0. FE6 / FE8 repeat: v116 67.3 / 73.0, v119 with the VCOUNT path compiled out 68.0 / 73.5, v119 66.0 / 71.1: the 80-word VCOUNT block inside the kio routine costs FE ~2 fps although FE never takes it (it moves the fixed routines after it: layout).
+v120: the VCOUNT block is emitted after the fixed routines (kio keeps only cmp #6 / beq). melonDS SI Kids Baseball 20.5 s EXACT, release 8/8 EXACT. DSi bench + 12-ROM list running.
+v120 DSi: bench (all EXACT) 82.8 / 99.9 / 30.7 / 48.7 / 52.0 / 71.2 / 65.8 / 81.2; 12-ROM list (same CRCs) v116 -> v120: Millonario 55.8 -> 73.8, Int. Karate 48.8 -> 69.6, M-Type 47.5 -> 63.6, Doom 58.0 -> 62.9, Motoracer 23.3 -> 26.6, Spiderman 44.0 -> 46.8, Rampage 65.9 -> 68.5, Monsters Inc 49.8 -> 51.1, others same. FE8 / FE6 stay ~2 fps under v116: FE8 calls the I/O helper ~290 times per frame (melonDS), so the 2 added instructions cannot cost it; FE6 measured 67.3 / 67.2 / 66.0 / 64.4 / 66.0 / 65.8 on builds without a change in its path: binary layout. main fast-forwarded to v120.
+v120 library batch (195 ROMs, batch_v120_full.tsv): 192 EXACT, STOP 2 (Boktai, Tomb Raider), DIFF 1 (Double Dragon): CRCs = v110 for all 195. Mean +2.24 fps vs v110. Gains: 3 Games in 1 14.0 -> 51.1, Rampage 25.6 -> 68.6, Sonic Advance 1/2 ~34.5 -> ~66, Millonario 46.8 -> 73.8, Int. Karate 40.6 -> 69.3, M-Type 40.9 -> 63.6, SI Kids Baseball 39.4 -> 56.1, Sonic Advance 3 35.7 -> 51.7, Doom 2 39.3 -> 49.9, Iridion 3D 17.9 -> 27.2. Loss: GT Racers 38.3 -> 35.3 (open). COMPATIBILITY.md regenerated: full speed 97 -> 103, full speed with slow scenes 125 -> 130, slow 121 -> 111.
+melonDS survey (v120_dev, 20 slowest ROMs, 900 frames): NFS Most Wanted / Carbon 67 % interpreter: IWRAM memcpy ldmia/stmia into VRAM missed (2.0 M zero-instruction entries); Madden 2002: IWRAM bytecode dispatch orr pc, r3, #0x03000000 untranslatable (1.25 M no-block entries); Corvette add pc, pc, r11, lsl #2; DKC3 add pc, r0, r2; Block Party 030000b4 strge pc (open); Denki Blocks: EEPROM DMA bit reads per frame (open).
+v121: (1) range accesses (LDM/STM/PUSH/POP) to palette, VRAM, OAM: a helper in the arena, reached from the range stubs by a literal (ldrls pc, [pc]). First version inline in the stubs overflowed ITCM (DEV: 124 bytes free) and the main-RAM stub fallback crashed (prefetch abort at 0; open: that fallback is broken). (2) AND/EOR/SUB/RSB/ADD/ORR/BIC pc, Rn, #imm / Rm{,shift #n} (no S): as MOV pc, Rm (K_ABX). melonDS 900 frames, same CRCs: NFS Most Wanted 61.8 -> 13.3 s, Madden 2002 24.4 -> 11.6 s, Corvette 21.7 -> 15.6 s, DKC3 / Block Party unchanged; release 8/8 EXACT. DSi list + bench running.
+v121 DSi (release, same CRCs as v120): NFS Most Wanted [E] 14.3 -> 31.5, NFS Carbon [E] 20.0 -> 44.9, Madden 2002 14.5 -> 23.8, GT Racers 35.3 -> 58.1 (the v120 batch loss is gone), Corvette 20.8 -> 23.5, Block Party / DKC3 unchanged. Bench (CRCs = v120): Lazarus 82.3, stress 31.1, AW2 48.4, gs2p 52.6, FE8 72.0, FE6 67.2, Mother 3 81.1. main fast-forwarded to v121.
+v122: arena_reset restored e_cap (1100 words per block) before the v120 VCOUNT block and the v121 video helpers: with the stubs in the arena (ITCM-full fallback, XLSTUBMAIN) E() stopped there and left truncated code (melonDS: prefetch abort at 0 from v120 on; v118 fine). e_cap now goes back after all fixed code. melonDS XLSTUBMAIN Block Party EXACT, release 8/8 EXACT.

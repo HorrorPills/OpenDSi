@@ -1,0 +1,4 @@
+FR   300 instructions=58216058 STATE_HASH crc=54246bc8 cycles=84185025  0.08s
+FR  1800 instructions=349428209 STATE_HASH crc=28b38309 cycles=505539904  0.34s
+SG   300 instructions=9073901 STATE_HASH crc=6472c2a8 cycles=84185037  0.08s
+SG  1800 instructions=61861594 STATE_HASH crc=31eac65b cycles=505529046  0.37s
