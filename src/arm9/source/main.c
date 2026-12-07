@@ -511,6 +511,8 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnovrng;
         gba_xlnovrng = 3;
     }
+    else if (!strcmp(line, "XLNOSEQLINK")) { extern u32 gba_xlnoseqlink; gba_xlnoseqlink = 1; }   // A/B: sequential block ends not linked (v123)
+    else if (!strcmp(line, "XLNOTRLINK")) { extern u32 gba_xlnotrlink; gba_xlnotrlink = 1; }   // A/B: Thumb RAM blocks not linked (v123)
     else if (!strcmp(line, "XLNOVRNGL")) { extern u32 gba_xlnovrng; gba_xlnovrng = 1; }   // A/B: loads only
     else if (!strcmp(line, "XLNOVRNGS")) { extern u32 gba_xlnovrng; gba_xlnovrng = 2; }   // A/B: stores only
     else if (!strcmp(line, "XLNOAREGC")) {               // A/B: ARM polling loops with a register compare interpreted (v110-v112)

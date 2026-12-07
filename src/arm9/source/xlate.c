@@ -773,6 +773,16 @@ static u32 xl_vcf_n;                    // DEV: served here (GBA_JITA_IO)
 // range stub (were: a miss per instruction). NFS Most Wanted / Carbon copy
 // tiles with an IWRAM ldmia/stmia loop into VRAM: 2.2k misses per frame.
 #ifdef ODSI_DEV
+u32 gba_xlnoseqlink;                    // A/B XLNOSEQLINK: sequential block ends not linked (before v124)
+#else
+#define gba_xlnoseqlink 0
+#endif
+#ifdef ODSI_DEV
+u32 gba_xlnotrlink;                     // A/B XLNOTRLINK: Thumb RAM blocks not linked (before v124)
+#else
+#define gba_xlnotrlink 0
+#endif
+#ifdef ODSI_DEV
 u32 gba_xlnovrng;                       // A/B XLNOVRNG: video range accesses miss (before v121)
 #else
 #define gba_xlnovrng 0
@@ -3130,6 +3140,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             (q->kind == K_AMULTI && !(q->op & (1 << 20)))) has_store = true;
     }
     u32 seg_b0 = seg_b[0], body_at = 0;
+    int gw_lit[3] = { -1, -1, -1 };
     T_LINK = false;
     b->lent = NULL;
     u32 ap0 = 0, anp = 0, abody = 0;                         // ARM link: first page, pages, body start
@@ -3142,9 +3153,19 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
         ap0 = rpage(start); anp = rpage(end - 1) - ap0 + 1;
         A_LINK = anp <= 3;
     }
+    // v124: Thumb RAM blocks link too (were: every exit back to xlate_enter;
+    // DKC2 IWRAM Thumb: ~470 k returns in 900 frames). Their linked entry also
+    // checks the source pages as the ARM one, flag-free (the guest flags stay
+    // in the host CPSR across Thumb links).
+    bool tram = thumb && !rom && rm_ok && !xl_careful && !gba_xlnotrlink
+#ifdef ODSI_DEV
+        && !gba_xlverify
+#endif
+        ;
+    if (tram) { ap0 = rpage(start); anp = rpage(end - 1) - ap0 + 1; tram = anp <= 3; }
     if (thumb) {
         epi_abs = tx_exit;                                   // body only (shared entry/exit)
-        if (rom && xl_link_on) {
+        if ((rom || tram) && xl_link_on) {
             // Linked entry: budget for the first segment, else leave before the block.
             b->lent = cb + cn;
             ldr_g(SB, OFF_DL);                               // ldr lr, [r12, #jit_dyn_lim]  (first: no load interlock)
@@ -3161,8 +3182,36 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
                 E(0xE08FF10B);                               // add pc, pc, r11, lsl #2 (0: on, -1: next word)
                 add_tex(start);                              // M3: b <leave: taken-branch exit to the block> (out of line)
             }
+            if (!rom) {                                      // v124: source pages unchanged (as the ARM linked entry)
+                for (u32 k = 0; k < anp; k++) {
+                    ldr_const(0xE, SB, (u32)(uintptr_t)&gba_rdirty[ap0 + k]);
+                    E(0xE5DEE000);                           // ldrb lr, [lr]           (0: written since)
+                    E(0xE16FEF1E);                           // clz lr, lr
+                    E(0xE1A0E2AE);                           // lsr lr, lr, #5          (1: written)
+                    E(0xE08FF10E);                           // add pc, pc, lr, lsl #2
+                    E(0xE1A00000);                           // nop
+                    E(0xEA000000);                           // b over the next word    (0: unchanged)
+                    add_tex(start);                          // b <leave to the block start>
+                    ldr_const(0xE, SB, (u32)(uintptr_t)&rpgen[ap0 + k]);
+                    E(0xE59EE000);                           // ldr lr, [lr]
+                    gw_lit[k] = nlit;
+                    ldr_const(0xE, SA, 0);                   // r11 = &gw[k] (patched below)
+                    E(0xE59BB000);                           // ldr r11, [r11]
+                    E(0xE04EE00B);                           // sub lr, lr, r11
+                    E(0xE16FEF1E);                           // clz lr, lr
+                    E(0xE1A0E2AE);                           // lsr lr, lr, #5          (1: same generation)
+                    E(0xE08FF10E);                           // add pc, pc, lr, lsl #2
+                    E(0xE1A00000);                           // nop
+                    add_tex(start);                          // b <leave> (0: changed)
+                }
+                ldr_const(0xE, SA, start & ~3u);
+                str_g(0xE, SA, OFF_XLLO);
+                ldr_const(0xE, SA, end);
+                str_g(0xE, SA, OFF_XLHI);
+            }
             E(0xE3A0E000);                                   // mov lr, #0
             str_g(0xE, SB, OFF_XLSLOT);                      // xl_slot = 0: the slot that led here is used up
+            E(0xE5CCE000 | OFF_XLSEQ);                       // strb lr, [r12, #xl_seq]   (v124: a sequential link set it)
             if (has_store) {                                 // spin-skip guard (xlate_enter does it for unlinked runs)
                 ldr_g(SB, OFF_MW);
                 E(0xE28EE001);                               // add lr, lr, #1
@@ -3535,7 +3584,12 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
         if (data || rc->kind == K_MUL || rc->kind == K_MULL) T_CZERO = false;   // the stub / tmul added to the credit
         tpost(rc->n, data);
     }
-    if (fall) { tseg(0); flush(); set_seq(); exit_to(0xE, end); }   // M3: sequential, not linked
+    // M3: sequential exit (no event point). v124: linked past the target's
+    // due check (linked entry + LENT_SEQ words; the entry clears xl_seq).
+    if (fall) {
+        tseg(0); flush(); set_seq();
+        if ((T_LINK || A_LINK) && !gba_xlnoseqlink && !gba_xloldchk) exit_link(end); else exit_to(0xE, end);
+    }
     for (int i = 0; i < npool && !ovf; i++) {                    // M2c: out-of-line range stub calls
         cb[pool[i].at] = b_word(0xE, pool[i].at, cn);
         E(bl_abs(pool[i].stub));                                 // hit: returns to lr + 8, miss: to lr + 4
@@ -3559,7 +3613,6 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
     }
     for (int i = 0; i < nfwd; i++)
         cb[fwd[i].at] = b_word(fwd[i].cond, fwd[i].at, (u32)label_at[fwd[i].idx]);
-    int gw_lit[3] = { -1, -1, -1 };
     if (A_LINK && !ovf) {
         // Linked entry (at the end: its literals stay near the pool). In: r12 =
         // g, r10 = counts of the chain, GBA registers and flags in g (the
@@ -3594,6 +3647,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
         E(0xE3A0B000);                                   // mov r11, #0
         E(0xE5CCB000 | OFF_PFLIVE);                      // strb r11, [r12, #pf_live]
         str_g(0xE, SA, OFF_XLSLOT);                      // xl_slot = 0
+        E(0xE5CCB000 | OFF_XLSEQ);                       // strb r11, [r12, #xl_seq]   (v124: a sequential link set it)
         if (has_store) {                                 // spin-skip guard (as the Thumb linked entry)
             ldr_g(SB, OFF_MW);
             E(0xE28EE001);                               // add lr, lr, #1
@@ -3611,7 +3665,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             cb[at] = b_word(i == 0 ? 0xE : (leave_b[i] >> 31) ? 0x1 : 0x0, at, leave);   // b / bne / beq
         }
     }
-    if (A_LINK && !ovf) {                                // &gw[k]: after the pool and the source copy
+    if ((A_LINK || (T_LINK && !rom)) && !ovf) {          // &gw[k]: after the pool and the source copy
         u32 cw = cn + (u32)nlit, nsw = (end - start + (start & 2) + 3) / 4;
         for (u32 k = 0; k < anp; k++) lit[gw_lit[k]].val = (u32)(uintptr_t)(cb + cw + nsw + k);
     }
@@ -4023,17 +4077,19 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
 }
 
 // Link an exit slot to block b (once per slot: NWRAM, out of the ITCM).
-GBA_NW __attribute__((noinline)) static void xl_link(ablock_t *b, u32 pc, u32 t, u32 *link_slot, u32 *link_pcw, bool link_arm)
+#define LENT_SEQ 6                      // v124: words of the due check at the start of every linked entry
+GBA_NW __attribute__((noinline)) static void xl_link(ablock_t *b, u32 pc, u32 t, u32 *link_slot, u32 *link_pcw, bool link_arm, bool seq)
 {
+    const u32 *lent = b->lent + (seq ? LENT_SEQ : 0);  // v124: a sequential exit skips the due check
     if (link_arm) {                                         // v61: ARM slot -> ARM block (not the MP2K mixer head)
         if (!t && !b->fixed && pc != m4a_o && pc != m4a_o + 8) {
             bool fresh = *link_slot == (u32)(uintptr_t)atx_exit;
-            *link_slot = (u32)(uintptr_t)b->lent;
+            *link_slot = (u32)(uintptr_t)lent;
             if (fresh) slot_list[nslots++] = (u32 *)((uintptr_t)link_slot | 1);
         }
     } else if (!link_pcw || t) {                            // dynamic slot: Thumb targets only
         bool fresh = *link_slot == (u32)(uintptr_t)tx_exit;   // not in the list yet
-        *link_slot = (u32)(uintptr_t)b->lent;
+        *link_slot = (u32)(uintptr_t)lent;
         if (link_pcw) { *link_pcw = pc; dtab_put(pc, b->lent); }   // dynamic: the site's cache and the shared table
         if (fresh) slot_list[nslots++] = link_slot;
     }
@@ -4202,7 +4258,8 @@ static u32 smc_full, smc_words, smc_nowg;                        // DEV: full so
 static u32 n0k[64], n0c[64];                                     // DEV: keys of miss exits (GBA_XL_N0)
 static void n0_note(u32 key) { u32 h = (key >> 1) & 63; if (n0k[h] != key && n0c[h] < 4) { n0k[h] = key; n0c[h] = 0; } if (n0k[h] == key) n0c[h]++; }
 static u32 xe_n[10];                                             // DEV: xlate_enter calls, why the chain ended, runs (GBA_JITA_ENTER)
-static u32 lk_n[6];                                              // DEV: slot exits: no target entry, list full, ARM dyn, dyn new, dyn retarget, static
+static u32 lk_n[6];
+static u32 rk_n[8], rk_pc[32], rk_c[32];                         // DEV: run exits by kind (GBA_JITA_RUNK) and top exit pcs of slot-less runs                                              // DEV: slot exits: no target entry, list full, ARM dyn, dyn new, dyn retarget, static
 #endif
 // Translate a hot ring block again into the NWRAM tier (same code). Failure
 // or no room: the ring copy stays (itcm = 2: no more tries). Links to and in
@@ -4523,6 +4580,7 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 #endif
     u32 *link_slot = NULL, *link_pcw = NULL;
     bool link_arm = false;                                        // v61: link_slot is an ARM slot word
+    bool link_seq = false;                                        // v124: link_slot is a sequential exit
     bool dyn_arm = false;                                         // v100: the last run left through atx_dyn (ARM target)
 #ifdef ODSI_DEV
     xe_n[0]++;                                                    // calls
@@ -4619,7 +4677,7 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
             && !gba_xlverify
 #endif
            )                                                         // link the previous exit to this block
-            xl_link(b, pc, t, link_slot, link_pcw, link_arm);
+            xl_link(b, pc, t, link_slot, link_pcw, link_arm, link_seq);
         if (dyn_arm && !t && b->lent && !b->fixed && pc != m4a_o && pc != m4a_o + 8 && !g->on_trace && !gba_xlnolink
 #ifdef ODSI_DEV
             && !gba_xlverify
@@ -4627,7 +4685,7 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
            )
             dtab_a_put(pc, b->lent);                             // v100: next ARM dynamic exit to pc goes straight in
         dyn_arm = false;
-        link_slot = NULL; link_pcw = NULL; link_arm = false;
+        link_slot = NULL; link_pcw = NULL; link_arm = false; link_seq = false;
         g->xl_slot = 0;
         g->phase = GBA_PH_NATIVE;
         g->pf_live = b->pflive;
@@ -4660,6 +4718,7 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
         u32 t_run = t;                                            // the state the block ran in (XLVERIFY replays it)
 #endif
         if (__builtin_expect(npc & 1, 0)) { npc &= ~1u; cstop = xl_cpsr_changed(g, &t); }   // v68: state / mode switched
+        if (g->xl_slot && g->xl_seq == 1 && !(npc & 1)) link_seq = true;   // v124: sequential exit through a slot
         if (g->xl_slot == 2) dyn_arm = true;                          // v100: atx_dyn (ARM target): fill dtab_a
         else if (g->xl_slot & 1) {                                    // v61: an ARM slot word (tagged)
             link_slot = (u32 *)(uintptr_t)(g->xl_slot & ~1u);
@@ -4715,6 +4774,17 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 #ifdef ODSI_DEV
         xe_n[7]++;                                               // native runs
         if (g->xl_slot) xe_n[8]++;                               // left through a link slot (target not linked yet)
+        {   // run exit kind: 0 none, 1 cpsr change, 2 ARM dyn, 3 ARM slot, 4 Thumb dyn slot, 5 Thumb static slot, 6 n=0, 7 miss (xl_seq 2)
+            u32 s = g->xl_slot, k = (npc & 1) ? 1 : s == 2 ? 2 : (s & 1) ? 3 : s ? (((*(const u32 *)(uintptr_t)s) & (1u << 23)) ? 5 : 4) : 0;
+            if (!(g->jit_dyn_n & 0xFFFF)) k = 6; else if (g->xl_seq == 2) k = 7;
+            rk_n[k]++;
+            if (k == 0 || k == 7) {
+                u32 key = (npc & ~1u) | t | (k == 7 ? 0x80000000u : 0), i, lo = 0;
+                for (i = 0; i < 32 && rk_pc[i] != key; i++) if (rk_c[i] < rk_c[lo]) lo = i;
+                if (i == 32) { i = lo; rk_pc[i] = key; rk_c[i] = 0; }
+                rk_c[i]++;
+            }
+        }
 #endif
         if (!n) { XE(5); N0(pc | t); break; }                    // first instruction missed
         tn += n; tx += v >> 16;
@@ -4820,6 +4890,9 @@ void jita_log(void)
     TRAPLOG("GBA_JITA_ENTER", "calls=%lu end_region=%lu end_noblock=%lu end_budget=%lu end_declined=%lu end_n0=%lu end_chain64=%lu runs=%lu slot_exits=%lu",
             (unsigned long)xe_n[0], (unsigned long)xe_n[1], (unsigned long)xe_n[2], (unsigned long)xe_n[3], (unsigned long)xe_n[4],
             (unsigned long)xe_n[5], (unsigned long)xe_n[6], (unsigned long)xe_n[7], (unsigned long)xe_n[8]);
+    TRAPLOG("GBA_JITA_RUNK", "none=%lu cpsr=%lu arm_dyn=%lu arm_slot=%lu t_dyn=%lu t_static=%lu n0=%lu miss=%lu", (unsigned long)rk_n[0], (unsigned long)rk_n[1],
+            (unsigned long)rk_n[2], (unsigned long)rk_n[3], (unsigned long)rk_n[4], (unsigned long)rk_n[5], (unsigned long)rk_n[6], (unsigned long)rk_n[7]);
+    for (int i = 0; i < 32; i++) if (rk_c[i] * 100 > rk_n[0] + rk_n[7] && rk_c[i]) TRAPLOG("GBA_JITA_RUNPC", "pc=%08lx n=%lu (bit31: miss)", (unsigned long)rk_pc[i], (unsigned long)rk_c[i]);
     TRAPLOG("GBA_JITA_LINK", "no_lent=%lu list_full=%lu dyn_arm=%lu dyn_new=%lu dyn_retarget=%lu static_linked=%lu slots=%lu",
             (unsigned long)lk_n[0], (unsigned long)lk_n[1], (unsigned long)lk_n[2], (unsigned long)lk_n[3], (unsigned long)lk_n[4],
             (unsigned long)lk_n[5], (unsigned long)nslots);
