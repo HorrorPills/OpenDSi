@@ -959,6 +959,7 @@ static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
 #ifdef GBA_IORHIST
 u32 gba_sck_pc[64], gba_sck_n[64], gba_sck_on;  // Mac probe: spin_check calls per loop address
 #endif
+u32 gba_spin_io8;                       // A/B SPINIO8: an I/O poll whose registers changed (a new VCOUNT value) keeps the old snapshot up to 8 passes (before v125)
 u32 gba_spin_old8;                      // A/B: a mismatch keeps the old snapshot up to 8 passes also when only memory changed (old)
 GBA_NW GBA_WARM static void spin_check(gba_t *g, u32 npc, u64 max_instructions)
 {
@@ -1015,7 +1016,12 @@ GBA_NW GBA_WARM static void spin_check(gba_t *g, u32 npc, u64 max_instructions)
     // DMA came between the passes, e.g. a sound FIFO refill): a new
     // snapshot now, so the next pass can skip again (was: up to 8 more
     // passes; Golden Sun 2: 632 checks per frame in its VBlank wait).
-    if (!same && !regs && npc == g->spin_pc && ++g->spin_miss < 8 && !gba_spin_old8)
+    // v125: other registers after I/O reads (a VCOUNT poll at a new line): the
+    // old snapshot cannot match again; a new one now (was: up to 8 more
+    // interpreted passes with an I/O break each, per line: MK Deadly Alliance,
+    // Tang Tang VBlank waits).
+    if (!same && !regs && npc == g->spin_pc && ++g->spin_miss < 8 && !gba_spin_old8 &&
+        (gba_spin_io8 || g->io_reads == g->spin_ioreads))
         return;
     if (!same && npc == g->spin_pc && gba_spin_old8 && ++g->spin_miss < 8)
         return;

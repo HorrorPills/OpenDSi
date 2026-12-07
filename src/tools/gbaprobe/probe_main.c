@@ -473,6 +473,7 @@ int main(int argc, char **argv)
     }
     if (getenv("WATCH")) g.on_insn = on_insn;
     { extern u32 gba_spin_novbl2; if (getenv("SPINNOVBL2")) gba_spin_novbl2 = 1; }
+    { extern u32 gba_spin_io8; if (getenv("SPINIO8")) gba_spin_io8 = 1; }
     if (getenv("IOHIST")) { ioh_lo = (u32)atoi(getenv("IOHIST")); ioh_hi = (u32)atoi(strchr(getenv("IOHIST"), ',') + 1); }
     if (getenv("SNDHASH")) g.on_sample = on_sample_h;
     if (getenv("PROFILE")) {
