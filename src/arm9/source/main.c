@@ -486,6 +486,16 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnovcf;
         gba_xlnovcf = 1;
     }
+    else if (!strcmp(line, "XLNODPIPC")) {               // A/B: op pc, Rn, #imm untranslated (before v121)
+        extern u32 gba_xlnodpipc;
+        gba_xlnodpipc = 1;
+    }
+    else if (!strcmp(line, "XLNOVRNG")) {                // A/B: palette/VRAM/OAM range accesses miss (before v121)
+        extern u32 gba_xlnovrng;
+        gba_xlnovrng = 3;
+    }
+    else if (!strcmp(line, "XLNOVRNGL")) { extern u32 gba_xlnovrng; gba_xlnovrng = 1; }   // A/B: loads only
+    else if (!strcmp(line, "XLNOVRNGS")) { extern u32 gba_xlnovrng; gba_xlnovrng = 2; }   // A/B: stores only
     else if (!strcmp(line, "XLNOAREGC")) {               // A/B: ARM polling loops with a register compare interpreted (v110-v112)
         extern u32 gba_xlnoaregc;
         gba_xlnoaregc = 1;

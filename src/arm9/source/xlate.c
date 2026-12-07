@@ -43,6 +43,7 @@ u32 gba_xlnokio;                        // A/B XLNOKIO: KEYINPUT loads through t
 u32 gba_xlnoldpc;                       // A/B XLNOLDPC: ARM LDR pc ends the block untranslated (before v95)
 u32 gba_xlnostmpc;                       // A/B XLNOSTMPC: ARM STM with pc ends the block untranslated (before v107)
 u32 gba_xlnodppc;                        // A/B XLNODPPC: add/sub pc, pc, #imm untranslated (before v112)
+u32 gba_xlnodpipc;                       // A/B XLNODPIPC: op pc, Rn, #imm untranslated (before v121)
 u32 gba_xlnoapoll;                       // A/B XLNOAPOLL: short ARM polling loops of RAM flags translated (before v115)
 u32 gba_xlapollio;                       // A/B XLAPOLLIO: I/O polling loops also interpreted (v110-v113)
 u32 gba_xlnoaregc;                       // A/B XLNOAREGC: polling loops with a register compare also interpreted (v110-v112)
@@ -132,6 +133,7 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlapollio 0                // v115: I/O polls native (DSi v109 -> v110: Millonario 56.0 -> 46.9, Int. Karate 48.5 -> 40.6, M-Type 47.5 -> 40.9)
 #define gba_xlnoaregc 0
 #define gba_xlnodppc 0
+#define gba_xlnodpipc 0
 #define gba_xlnostmpc 0
 #define gba_xlnomrs 0                  // v59: on (IRQ-heavy games: BlindJump 73 IRQs per frame, libgba IntrMain: 3 MRS per IRQ); v35 DSi Lazarus (2 IRQs per frame): no gain
 #define gba_xlnopend 1                  // release: off (DSi with the tier: 56.1 fps with it, 56.9 without; TEST_LOG "DSi results 2026-11-29")
@@ -291,6 +293,7 @@ static ablock_t xvar[XV_N];
 static u32 xvar_rr, xvar_hits, xvar_saves;
 static const gba_t *tg;                 // core during translation (ROM literals, timing tables)
 static u32 *stub_ld[2][4], *stub_st[2][4], *rstub[2], *rstub_ld[2], *tseg_stub, *tseg_k, *tseg_a;   // [prefetch variant]
+static u32 *vr_lit[2], vr_help[2], vr_miss[2];      // v121: [load] the range stub's helper literal, the helper (arena; 0: none)
 static u32 *stub_ldf[3][4];             // fast load front-ends (no prefetch): [guess IW, EW, ROM][amask], NULL: none
 static u32 *stub_stf[2][4];             // fast ROM-block store front-ends [guess IW, EW][amask]: 1 reg, no SMC check
 static u32 *stub_ldp[2][4], *stub_stp[2][4], *stub_st0[4];   // fast RAM front-ends: prefetch loads/stores [IW, EW], no-prefetch IWRAM stores
@@ -766,6 +769,14 @@ static u32 xl_vcf_n;                    // DEV: served here (GBA_JITA_IO)
 #else
 #define gba_xlnovcf 0
 #endif
+// v121: range accesses (LDM/STM/PUSH/POP) to palette, VRAM and OAM in the
+// range stub (were: a miss per instruction). NFS Most Wanted / Carbon copy
+// tiles with an IWRAM ldmia/stmia loop into VRAM: 2.2k misses per frame.
+#ifdef ODSI_DEV
+u32 gba_xlnovrng;                       // A/B XLNOVRNG: video range accesses miss (before v121)
+#else
+#define gba_xlnovrng 0
+#endif
 // ------------------------------------------------------------- stubs ----
 // Single access. in: r11 = GBA address, lr = return. Hit: r11 = host
 // address, return to lr + 4. Miss: return to lr (a branch to the miss
@@ -1233,7 +1244,17 @@ static void emit_rstub(bool load, bool pf)
         E(0x13500009);                  // cmpne r0, #9
         brom = cn; E(0);                // beq rom
     }
+    // v121: palette, VRAM, OAM ranges: the helper in the arena (vr_help: the
+    // ITCM stubs have no room). The literal: the helper, else miss1.
+    bool vrng = !gba_xlnovid && !(gba_xlnovrng & (load ? 1u : 2u));
+    u32 vlit = 0;
+    if (vrng) {
+        E(0xE2400005);                  // sub r0, r0, #5
+        E(0xE3500002);                  // cmp r0, #2
+        E(0x959FF000);                  // ldrls pc, [pc]   (the literal after the b miss1)
+    }
     u32 bm1 = cn; E(0);                 // b miss1
+    if (vrng) { vlit = cn; vr_lit[load] = cb + cn; E(vr_help[load]); }
     if (romld) {
         cb[brom] = b_word(0x0, brom, cn);
         E(0xE1A0080B);                  // mov r0, r11, lsl #16
@@ -1366,6 +1387,88 @@ static void emit_rstub(bool load, bool pf)
     if (romld) { cb[bm4] = b_word(0x8, bm4, miss1); cb[bm5] = b_word(0x0, bm5, miss1); if (bm6) cb[bm6] = b_word(0x8, bm6, miss1); cb[brh] = b_word(0xE, brh, hit); }
     cb[bm3] = b_word(0x8, bm3, miss1);
     cb[bh] = b_word(0xE, bh, hit);
+    if (vrng) { vr_miss[load] = (u32)(uintptr_t)(cb + miss1); if (!vr_help[load]) cb[vlit] = vr_miss[load]; }
+}
+
+// v121: range accesses (LDM/STM/PUSH/POP) to palette, VRAM, OAM, in the
+// arena (reached from the range stub: r0 = region - 5, r1/cpsr/r0 on the
+// stack, r11 = GBA address, [lr] = bytes). Hit: return to lr + 8; miss:
+// lr + 4 (as the stub).
+static void emit_vrhelp(bool load)
+{
+    // v121: palette (5), VRAM (6), OAM (7): the whole range in one mirror
+    // (VRAM: 0x18000-0x1FFFF = 0x10000-0x17FFF; no wrap). Cost as t_data:
+    // N + (words - 1) * S (+ 1 load). VRAM stores mark the 1 KB dirty blocks
+    // of the first and last byte (a range is at most 256 bytes).
+    u32 bvm[3] = { 0, 0, 0 }, bvh[3] = { 0, 0, 0 }, bvr[2];
+    E(0xE3500001);                      // cmp r0, #1
+    bvr[0] = cn; E(0);                  // beq vram
+    E(0xE3500002);                      // cmp r0, #2
+    bvr[1] = cn; E(0);                  // beq oam   (else palette)
+    for (int k = 0; k < 3; k++) {
+        u32 r = 5 + (u32)k;
+        if (k) cb[bvr[k - 1]] = b_word(0x0, bvr[k - 1], cn);
+        if (r == 6) {
+            E(0xE1A0078B);              // mov r0, r11, lsl #15
+            E(0xE1A007A0);              // mov r0, r0, lsr #15     (o = a & 0x1FFFF)
+            E(0xE3500B60);              // cmp r0, #0x18000
+            E(0x22400902);              // subhs r0, r0, #0x8000
+            E(0xE59E1000);              // ldr r1, [lr]            (bytes)
+            E(0xE0801001);              // add r1, r0, r1
+            E(0xE3510B60);              // cmp r1, #0x18000
+            bvm[k] = cn; E(0);          // bhi miss1
+            E(0xE28CBA01);              // add r11, r12, #4096
+            E(0xE59BB000 | (OFF_VRAMP - 4096));   // ldr r11, [r11, #vram - 4096]
+            E(0xE08BB000);              // add r11, r11, r0
+            if (!load) {
+                E(0xE92D000C);          // stmfd sp!, {r2, r3}
+                E(0xE2411001);          // sub r1, r1, #1          (last byte)
+                for (int m = 0; m < 2; m++) {
+                    u32 rb = m ? 1u : 0u;
+                    E(0xE1A00520 | rb << 12 | rb);          // mov rb, rb, lsr #10   (1 KB block)
+                    E(0xE202201F | rb << 16);               // and r2, rb, #31
+                    E(0xE1A002A0 | rb << 12 | rb);          // mov rb, rb, lsr #5
+                    E(0xE08C0100 | rb << 12 | rb);          // add rb, r12, rb, lsl #2
+                    E(0xE2800A01 | rb << 16 | rb << 12);    // add rb, rb, #4096
+                    E(0xE3A03001);                          // mov r3, #1
+                    E(0xE1A02213);                          // mov r2, r3, lsl r2
+                    E(0xE5903000 | rb << 16 | (OFF_VDIRTY - 4096));   // ldr r3, [rb, #vram_dirty - 4096]
+                    E(0xE1833002);                          // orr r3, r3, r2
+                    E(0xE5803000 | rb << 16 | (OFF_VDIRTY - 4096));   // str r3, [rb, #vram_dirty - 4096]
+                }
+                E(0xE8BD000C);          // ldmfd sp!, {r2, r3}
+            }
+        } else {
+            E(0xE1A00B0B);              // mov r0, r11, lsl #22
+            E(0xE1A00B20);              // mov r0, r0, lsr #22     (o = a & 0x3FF)
+            E(0xE59E1000);              // ldr r1, [lr]            (bytes)
+            E(0xE0801001);              // add r1, r0, r1
+            E(0xE3510B01);              // cmp r1, #0x400
+            bvm[k] = cn; E(0);          // bhi miss1
+            E(0xE08CB000);              // add r11, r12, r0
+            add_big(11, 11, r == 5 ? OFF_PAL : OFF_OAM);
+        }
+        E(0xE59E1000);                  // ldr r1, [lr]            (bytes)
+        E(0xE1A00121);                  // mov r0, r1, lsr #2      (words)
+        E(0xE3A01000 | tg->ts32[r]);    // mov r1, #S
+        E(0xE0000091);                  // mul r0, r1, r0
+        E(0xE2800000 | (tg->tn32[r] - tg->ts32[r] + (load ? 1u : 0u)));   // add r0, r0, #(N - S + I)
+        E(0xE08AA800);                  // add r10, r10, r0, lsl #16
+        bvh[k] = cn; E(0);              // b hit / vhit
+    }
+    u32 hit = cn;
+    E(0xE49D1004);                      // ldr r1, [sp], #4
+    E(0xE49D0004);                      // ldr r0, [sp], #4
+    E(0xE128F000);                      // msr cpsr_f, r0
+    E(0xE49D0004);                      // ldr r0, [sp], #4
+    E(0xE28EF008);                      // add pc, lr, #8
+    u32 miss = cn;
+    E(0xE49D1004);
+    E(0xE49D0004);
+    E(0xE128F000);
+    E(0xE49D0004);
+    E(0xE28EF004);                      // add pc, lr, #4
+    for (int k = 0; k < 3; k++) { cb[bvm[k]] = b_word(0x8, bvm[k], miss); cb[bvh[k]] = b_word(0xE, bvh[k], hit); }
 }
 
 // ------------------------------------------------------------ records ---
@@ -1413,6 +1516,20 @@ static bool is_dp(u32 op)
 
 // Kind of an ARM(-equivalent) instruction, or K_NO. With map = true also
 // checks that the register mapping leaves enough scratch registers.
+// v121: AND/EOR/SUB/RSB/ADD/ORR/BIC pc, Rn, Rm{, shift #n} (no S, Rm not pc).
+static bool dp_pc_reg(u32 op)
+{
+    u32 o = (op >> 21) & 15;
+    return (op & 0x0E10F010) == 0x0000F000 && (op & 15) != 15 && (o <= 4 || o == 12 || o == 14);
+}
+
+// v121: the same with an immediate (Rn not pc).
+static bool dp_pc_imm(u32 op)
+{
+    u32 o = (op >> 21) & 15;
+    return (op & 0x0E10F000) == 0x0200F000 && ((op >> 16) & 15) != 15 && (o <= 4 || o == 12 || o == 14);
+}
+
 static int classify(u32 op, bool map)
 {
     u32 cond = op >> 28;
@@ -1433,6 +1550,14 @@ static int classify(u32 op, bool map)
     if (((op & 0x0FF0FFF0) == 0x0120F000 || (op & 0x0FF0F000) == 0x0320F000) && (op & 0x000F0000))
         return (cond == 0xE && ((op & (1 << 25)) || rm != 15) && !gba_xlnoastate) ? K_AMSR : K_NO;
     if ((op & 0x0FFFFFF0) == 0x01A0F000) return ((cond == 0xE || !gba_xlnocabx) && rm != 15 && !gba_xlnoastate) ? K_ABX : K_NO;   // MOV pc, Rm
+    // v121: AND/EOR/SUB/RSB/ADD/ORR/BIC pc, Rn, #imm (no S): computed jumps
+    // (Madden 2002's IWRAM bytecode dispatch orr pc, r3, #0x03000000: 1.4k
+    // exits per frame): as MOV pc, Rm (the value & ~3, ARM state).
+    // Register forms with an immediate shift too (add pc, r0, r12; add pc, pc, r11, lsl #2:
+    // Corvette 030030d0, DKC3 03002d5c jump tables).
+    if (dp_pc_imm(op) || dp_pc_reg(op)) {
+        if (!gba_xlnodpipc) return ((cond == 0xE || !gba_xlnocabx) && !gba_xlnoastate) ? K_ABX : K_NO;
+    }
     if (is_dp(op)) {
         u32 opc = (op >> 21) & 15;
         bool test = opc >= 8 && opc <= 11, I = op & (1 << 25), regsh = !I && (op & 0x10);
@@ -1528,7 +1653,10 @@ static void count_uses(const rec_t *r, u8 *use)
     case K_CONST: use[r->rd]++; break;
     case K_MRS: use[rd]++; break;
     case K_MSRS: use[rm]++; break;
-    case K_ABX: use[rm]++; break;
+    case K_ABX:
+        if (dp_pc_imm(op)) use[rn]++;
+        else { use[rm]++; if (dp_pc_reg(op) && rn != 15) use[rn]++; }
+        break;
     case K_AMSR: if (!(op & (1 << 25))) use[rm]++; break;
     case K_AMULTI:
         use[rn] += 2;
@@ -3147,9 +3275,22 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             flush();
             u32 cskip = 0;
             if (cond != 0xE) { cskip = cn; E(0); }          // v91: not taken: only the fetch (as a conditional B)
+            if (dp_pc_imm(op)) {                            // v121: op pc, Rn, #imm: r11 = Rn op imm, & ~3
+                u32 h = get_reg((op >> 16) & 15, SA);
+                E(0xE000B000 | (op & 0x0FE00FFF) | (h << 16));   // op r11, h, #imm
+                E(0xE3CBB003);                              // bic r11, r11, #3
+            } else if (dp_pc_reg(op)) {                     // v121: op pc, Rn, Rm{, shift}: Rn = pc: pc + 8
+                u32 rn = (op >> 16) & 15, hn;
+                if (rn == 15) { ldr_const(0xE, 14, pc + 8); hn = 14; }
+                else hn = get_reg(rn, 14);
+                u32 hm = get_reg(op & 15, SA);
+                E(0xE000B000 | (op & 0x0FE00FF0) | (hn << 16) | hm);   // op r11, hn, hm{, shift}
+                E(0xE3CBB003);                              // bic r11, r11, #3
+            } else {
             u32 h = get_reg(op & 15, SA);                   // after the timing code (tseg can use r11)
             if (h != SA) E(0xE1A0B000 | h);                 // mov r11, h
             if ((op & 0x0FFFFFF0) == 0x01A0F000) E(0xE3CBB003);   // MOV pc: bic r11, r11, #3 (ARM)
+            }
             // ARM target = the next instruction (jump tables, index 0): the
             // interpreter sees sequential flow (npc == pc + 4 in ARM state):
             // no refill. Flag-free compare of (r11 with bit 1 cleared) and pc + 4.
@@ -3854,6 +3995,20 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         }
     }
 #endif
+    {   // v121: video range helpers (after the fixed routines: their places stay)
+        for (int l = 0; l < 2; l++) {
+            vr_help[l] = 0;
+            if (vr_lit[l]) { *vr_lit[l] = vr_miss[l]; DC_FlushRange(vr_lit[l], 4); }
+            if (gba_xlnovid || (gba_xlnovrng & (l ? 1u : 2u)) || !vr_lit[l]) continue;
+            u32 at = cn;
+            emit_vrhelp(l != 0);
+            if (ovf) break;
+            vr_help[l] = (u32)(uintptr_t)(cb + at);
+            *vr_lit[l] = vr_help[l];
+            DC_FlushRange(vr_lit[l], 4);
+            IC_InvalidateRange(vr_lit[l], 4);
+        }
+    }
     aused = cn;
     ring_lo = aused;
     evict_pos = RING_END;
