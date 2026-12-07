@@ -3646,6 +3646,7 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
     E(0xE38BB001);                                           // orr r11, r11, #1    (tag: CPSR changed)
     E(0xE8BD0003);                                           // ldmfd sp!, {r0, r1}
     E(0xE12FFF1E);                                           // bx lr
+    u32 kgen = 0, kbvc = 0;                                  // v120: kio generic jump, its VCOUNT branch
 #ifndef XLB_HOST
     {   // M2b: KEYINPUT fast path in front of odsi_xl_io (same entry state:
         // r11 = GBA address, r12 = g, lr = the miss word, the access after it,
@@ -3658,8 +3659,7 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         // v119: the address tests first (other I/O: 5 instructions, then the
         // generic helper, which has its own checks); then the budget test.
         E(0xE24B0301);                                       // sub r0, r11, #0x04000000
-        u32 bvc = 0;
-        if (!gba_xlnovcf) { E(0xE3500006); bvc = cn; E(0); } // cmp r0, #6 ; beq vcount
+        if (!gba_xlnovcf) { E(0xE3500006); kbvc = cn; E(0); } // cmp r0, #6 ; beq vcount (v120: emitted at the end)
         E(0xE3500E13);                                       // cmp r0, #0x130
         u32 bg1 = cn; E(0);                                  // bne generic
         E(0xE59C0000 | OFF_DL);                              // ldr r0, [r12, #jit_dyn_lim]  (M3: near the event -> C path)
@@ -3688,13 +3688,76 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         E(0xE128F000);                                       // msr cpsr_f, r0
         E(0xE49D0004);                                       // ldr r0, [sp], #4      (saved r0)
         E(0xE28EF004);                                       // add pc, lr, #4        (hit)
-        // v118: VCOUNT (0x04000006) loads, 8/16-bit: xl_io_do's VCOUNT path
+        cb[bg0] = b_word(0xB, bg0, cn);
+        cb[bg1] = b_word(0x1, bg1, cn);
+        cb[bg2] = b_word(0x1, bg2, cn);
+        kgen = cn;
+        E(0xE51FF004);                                       // ldr pc, [pc, #-4]     (generic)
+        E((u32)(uintptr_t)odsi_xl_io);
+        bool kio_on = !gba_xlnokio && !gba_xlnoio && !gba_xlnoiox;
+#ifdef ODSI_DEV
+        if (gba_xlverify) kio_on = false;                    // XLVERIFY keeps I/O in the interpreter (xl_io_do)
+#endif
+        if (xg) xg->xl_io = (u32)(uintptr_t)(kio_on ? kio : (u32 *)odsi_xl_io);
+    }
+#endif
+    atx_dyn = cb + cn;                                       // v68: dynamic ARM exit (registers and flags in g)
+    E(0xE31B0001);                                           // tst r11, #1
+    u32 bth = cn; E(0);                                      // bne thumb
+    E(0xE3CBB003);                                           // bic r11, r11, #3
+    E(0xE1A00C2B);                                           // mov r0, r11, lsr #24
+    E(0xE200000F);                                           // and r0, r0, #15
+    E(0xE08C0000);                                           // add r0, r12, r0
+    E(0xE5D01000 | OFF_TN32);                                // ldrb r1, [r0, #tn32]
+    E(0xE5D02000 | OFF_TS32);                                // ldrb r2, [r0, #ts32]
+    E(0xE0811002);                                           // add r1, r1, r2      (N32 + S32 at the target)
+    E(0xE08AA801);                                           // add r10, r10, r1, lsl #16
+    E(0xE3A01000);                                           // mov r1, #0
+    E(0xE5CC1000 | OFF_PFC);                                 // strb r1, [r12, #pf_c]
+    if (!gba_xlnodyna && !gba_xlnoalink) {
+        // v100: dtab_a hit: straight to the target's linked entry (r10 kept;
+        // flags are in g, the entry loads them). xl_slot = 2 either way: a
+        // run that leaves (or this miss) lets xlate_enter fill the entry.
+        E(0xE3A00002);                                       // mov r0, #2
+        str_g(0xE, 0, OFF_XLSLOT);                           // str r0, [r12, #xl_slot]
+        E(0xE59F0000);                                       // ldr r0, [pc, #0]  (the word below; no pool here)
+        E(0xEA000000);                                       // b over it
+        E((u32)(uintptr_t)dtab_a);                           // .word dtab_a
+        E(0xE20B1FFF);                                       // and r1, r11, #0x3FC   ((pc >> 2) & 255, x4)
+        E(0xE0800081);                                       // add r0, r0, r1, lsl #1 (8-byte entries)
+        E(0xE5901000);                                       // ldr r1, [r0]           (entry pc)
+        E(0xE151000B);                                       // cmp r1, r11
+        E(0x0590F004);                                       // ldreq pc, [r0, #4]     (hit: linked entry)
+    }
+    str_g(0xE, RC, OFF_DN);
+    E(0xE1A0000B);                                           // mov r0, r11
+    E(0xE8BD8FF0);                                           // pop {r4-r11, pc}
+    cb[bth] = b_word(0x1, bth, cn);                          // thumb:
+    E(0xE3CBB001);                                           // bic r11, r11, #1
+    E(0xE1A00C2B);                                           // mov r0, r11, lsr #24
+    E(0xE200000F);                                           // and r0, r0, #15
+    E(0xE08C0000);                                           // add r0, r12, r0
+    E(0xE5D01000 | OFF_TNS16);                               // ldrb r1, [r0, #tns16]  (N16 + S16)
+    E(0xE08AA801);                                           // add r10, r10, r1, lsl #16
+    E(0xE3A01000);                                           // mov r1, #0
+    E(0xE5CC1000 | OFF_PFC);                                 // strb r1, [r12, #pf_c]
+    E(0xE59C0000 | OFF_CPSR);                                // ldr r0, [r12, #cpsr]
+    E(0xE3800020);                                           // orr r0, r0, #0x20   (T)
+    E(0xE58C0000 | OFF_CPSR);                                // str r0, [r12, #cpsr]   (brk: xl_cpsr_changed)
+    str_g(0xE, RC, OFF_DN);
+    E(0xE38B0001);                                           // orr r0, r11, #1      (tag: CPSR changed)
+    E(0xE8BD8FF0);                                           // pop {r4-r11, pc}
+    e_cap = cap;
+#ifndef XLB_HOST
+    {
+        // v118: VCOUNT (0x04000006) loads (v120: after the fixed routines, so
+        // the kio routine and the code after it keep their v116 places), 8/16-bit: xl_io_do's VCOUNT path
         // inline (the same checks and result; no call into NWRAM). Prefetch
         // state live: the generic path (xl_io_do keeps its credit).
-        u32 bv[8]; int nv = 0, nlit_sink = -1, nlit_cnt = -1;
+        u32 bv[8]; int nv = 0, nlit_sink = -1, nlit_cnt = -1; (void)nlit_cnt;
         u32 vout[8]; int nvo = 0;
-        if (!gba_xlnovcf) {
-            cb[bvc] = b_word(0x0, bvc, cn);                  // vcount:
+        if (kbvc) {
+            cb[kbvc] = b_word(0x0, kbvc, cn);                // vcount:
             E(0xE59C0000 | OFF_DL);                          // ldr r0, [r12, #jit_dyn_lim]  (as above)
             E(0xE040000A);                                   // sub r0, r0, r10
             E(0xE040080A);                                   // sub r0, r0, r10, lsl #16
@@ -3781,74 +3844,16 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
             E(0xE49D0004);                                   // ldr r0, [sp], #4      (saved r0)
             E(0xE28EF004);                                   // add pc, lr, #4        (hit)
             for (int k = 0; k < nvo; k++) { u32 c = vout[k] & 0xF0000000u, at = vout[k] & 0x0FFFFFFFu; cb[at] = b_word(c ? c >> 28 : 0x1, at, cn); }
-            E(0xE8BD000E);                                   // out: ldmfd sp!, {r1-r3}  (then generic)
-        }
-        cb[bg0] = b_word(0xB, bg0, cn);
-        cb[bg1] = b_word(0x1, bg1, cn);
-        cb[bg2] = b_word(0x1, bg2, cn);
-        for (int k = 0; k < nv; k++) { u32 c = bv[k] >> 28, at = bv[k] & 0x0FFFFFFFu; cb[at] = b_word(c ? c : 0x1, at, cn); }
-        E(0xE51FF004);                                       // ldr pc, [pc, #-4]     (generic)
-        E((u32)(uintptr_t)odsi_xl_io);
-        if (nlit_sink >= 0) {                                // literals after the generic jump
+            E(0xE8BD000E);                                   // out: ldmfd sp!, {r1-r3}
+            E(b_word(0xE, cn, kgen));                        // b generic
+            for (int k = 0; k < nv; k++) { u32 c = bv[k] >> 28, at = bv[k] & 0x0FFFFFFFu; cb[at] = b_word(c ? c : 0x1, at, kgen); }
             cb[nlit_sink] |= (cn - (u32)nlit_sink - 2) * 4; E((u32)(uintptr_t)&xl_sink);
+#ifdef ODSI_DEV
+            cb[nlit_cnt] |= (cn - (u32)nlit_cnt - 2) * 4; E((u32)(uintptr_t)&xl_vcf_n);
+#endif
         }
-#ifdef ODSI_DEV
-        if (nlit_cnt >= 0) { cb[nlit_cnt] |= (cn - (u32)nlit_cnt - 2) * 4; E((u32)(uintptr_t)&xl_vcf_n); }
-#endif
-        bool kio_on = !gba_xlnokio && !gba_xlnoio && !gba_xlnoiox;
-#ifdef ODSI_DEV
-        if (gba_xlverify) kio_on = false;                    // XLVERIFY keeps I/O in the interpreter (xl_io_do)
-#endif
-        if (xg) xg->xl_io = (u32)(uintptr_t)(kio_on ? kio : (u32 *)odsi_xl_io);
     }
 #endif
-    atx_dyn = cb + cn;                                       // v68: dynamic ARM exit (registers and flags in g)
-    E(0xE31B0001);                                           // tst r11, #1
-    u32 bth = cn; E(0);                                      // bne thumb
-    E(0xE3CBB003);                                           // bic r11, r11, #3
-    E(0xE1A00C2B);                                           // mov r0, r11, lsr #24
-    E(0xE200000F);                                           // and r0, r0, #15
-    E(0xE08C0000);                                           // add r0, r12, r0
-    E(0xE5D01000 | OFF_TN32);                                // ldrb r1, [r0, #tn32]
-    E(0xE5D02000 | OFF_TS32);                                // ldrb r2, [r0, #ts32]
-    E(0xE0811002);                                           // add r1, r1, r2      (N32 + S32 at the target)
-    E(0xE08AA801);                                           // add r10, r10, r1, lsl #16
-    E(0xE3A01000);                                           // mov r1, #0
-    E(0xE5CC1000 | OFF_PFC);                                 // strb r1, [r12, #pf_c]
-    if (!gba_xlnodyna && !gba_xlnoalink) {
-        // v100: dtab_a hit: straight to the target's linked entry (r10 kept;
-        // flags are in g, the entry loads them). xl_slot = 2 either way: a
-        // run that leaves (or this miss) lets xlate_enter fill the entry.
-        E(0xE3A00002);                                       // mov r0, #2
-        str_g(0xE, 0, OFF_XLSLOT);                           // str r0, [r12, #xl_slot]
-        E(0xE59F0000);                                       // ldr r0, [pc, #0]  (the word below; no pool here)
-        E(0xEA000000);                                       // b over it
-        E((u32)(uintptr_t)dtab_a);                           // .word dtab_a
-        E(0xE20B1FFF);                                       // and r1, r11, #0x3FC   ((pc >> 2) & 255, x4)
-        E(0xE0800081);                                       // add r0, r0, r1, lsl #1 (8-byte entries)
-        E(0xE5901000);                                       // ldr r1, [r0]           (entry pc)
-        E(0xE151000B);                                       // cmp r1, r11
-        E(0x0590F004);                                       // ldreq pc, [r0, #4]     (hit: linked entry)
-    }
-    str_g(0xE, RC, OFF_DN);
-    E(0xE1A0000B);                                           // mov r0, r11
-    E(0xE8BD8FF0);                                           // pop {r4-r11, pc}
-    cb[bth] = b_word(0x1, bth, cn);                          // thumb:
-    E(0xE3CBB001);                                           // bic r11, r11, #1
-    E(0xE1A00C2B);                                           // mov r0, r11, lsr #24
-    E(0xE200000F);                                           // and r0, r0, #15
-    E(0xE08C0000);                                           // add r0, r12, r0
-    E(0xE5D01000 | OFF_TNS16);                               // ldrb r1, [r0, #tns16]  (N16 + S16)
-    E(0xE08AA801);                                           // add r10, r10, r1, lsl #16
-    E(0xE3A01000);                                           // mov r1, #0
-    E(0xE5CC1000 | OFF_PFC);                                 // strb r1, [r12, #pf_c]
-    E(0xE59C0000 | OFF_CPSR);                                // ldr r0, [r12, #cpsr]
-    E(0xE3800020);                                           // orr r0, r0, #0x20   (T)
-    E(0xE58C0000 | OFF_CPSR);                                // str r0, [r12, #cpsr]   (brk: xl_cpsr_changed)
-    str_g(0xE, RC, OFF_DN);
-    E(0xE38B0001);                                           // orr r0, r11, #1      (tag: CPSR changed)
-    E(0xE8BD8FF0);                                           // pop {r4-r11, pc}
-    e_cap = cap;
     aused = cn;
     ring_lo = aused;
     evict_pos = RING_END;
