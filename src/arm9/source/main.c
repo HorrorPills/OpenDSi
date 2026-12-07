@@ -239,6 +239,23 @@ static void batch_result(const char *path, const gba_run_result_t *r)
             (unsigned long)(it * 1000 / ct), (unsigned long)(gbav_pc_arena * 1000 / ct),
             (unsigned long)(gbav_pc_main * 1000 / ct), (unsigned long)(gbav_pc_other * 1000 / ct));
     fclose(f);
+    // Full PC histograms per ROM (batchpcs.txt; src/tools/profagg.py splits them
+    // by the symbols of the build's .elf): the same tags as the TRAP.LOG lines.
+    f = fopen(ODSI_DIR "/logs/batchpcs.txt", "a");
+    if (!f) return;
+    extern u32 gbav_pc_mr[1536], gbav_pc_nw[256], gbav_pc_fine[512], gbav_pc_tier, jita_stub_lo, jita_stub_hi;
+    fprintf(f, "## %d %s\nGBA_STUBS itcm_stubs=%08lx-%08lx\nGBA_PHASES_RAW", batch_idx, path,
+            (unsigned long)jita_stub_lo, (unsigned long)jita_stub_hi);
+    for (int i = 0; i < 9; i++) fprintf(f, " %lu", (unsigned long)h[i]);
+    fprintf(f, "\nGBA_PCS itcm=%lu arena=%lu mainram=%lu other=%lu tier=%lu\nGBA_PCS_FINE", (unsigned long)it,
+            (unsigned long)gbav_pc_arena, (unsigned long)gbav_pc_main, (unsigned long)gbav_pc_other, (unsigned long)gbav_pc_tier);
+    for (int i = 0; i < 512; i++) if (gbav_pc_fine[i]) fprintf(f, " %04x:%lu", i << 6, (unsigned long)gbav_pc_fine[i]);
+    fprintf(f, "\nGBA_PCS_MR256");
+    for (int i = 0; i < 1536; i++) if (gbav_pc_mr[i]) fprintf(f, " %05x:%lu", i << 8, (unsigned long)gbav_pc_mr[i]);
+    fprintf(f, "\nGBA_PCS_NW256");
+    for (int i = 0; i < 256; i++) if (gbav_pc_nw[i]) fprintf(f, " %04x:%lu", i << 8, (unsigned long)gbav_pc_nw[i]);
+    fprintf(f, "\n");
+    fclose(f);
 }
 static void afterrun_restart(bool ok);
 static void batch_step(uint32_t frames, const char *list)

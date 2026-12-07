@@ -28,7 +28,7 @@ start)
     printf 'WIFIOFF ON\nKEYS %s\nBATCH %s /OpenDSi/batch_list.txt\n' "$K" "$FR" > "$OUT/autorun.txt"
     : > "$OUT/empty.tsv"; printf '0\n' > "$OUT/pos0.txt"
     timeout 400 python3 -u src/tools/opendsi.py --wait 300 ping push:"$NDS":/OpenDSi.nds push:"$NDS":/boot.nds \
-        push:"$LIST":/OpenDSi/batch_list.txt push:"$OUT/empty.tsv":/OpenDSi/logs/batch.tsv \
+        push:"$LIST":/OpenDSi/batch_list.txt push:"$OUT/empty.tsv":/OpenDSi/logs/batch.tsv push:"$OUT/empty.tsv":/OpenDSi/logs/batchpcs.txt \
         push:"$OUT/pos0.txt":/OpenDSi/batch.pos push:"$OUT/autorun.txt":/OpenDSi/autorun.txt \
         rm:/OpenDSi/batch.stop reboot \
         > "$OUT/start.log" 2>&1
@@ -44,8 +44,8 @@ stop)
     timeout 600 python3 -u src/tools/opendsi.py --wait 500 ping push:"$OUT/stop.txt":/OpenDSi/batch.stop > "$OUT/stop.log" 2>&1
     sleep 8     # the DSi reads batch.stop at the end of its 4 s window
     timeout 300 python3 -u src/tools/opendsi.py --wait 200 ping pull:/OpenDSi/logs/batch.tsv:"$OUT/batch.tsv" \
-        pull:/OpenDSi/batch.pos:"$OUT/batch.pos" >> "$OUT/stop.log" 2>&1
-    cp "$OUT/batch.tsv" "$OUT/batch_$(date +%Y%m%d_%H%M).tsv"     # keep every pull (a later start empties the SD copy)
+        pull:/OpenDSi/logs/batchpcs.txt:"$OUT/batchpcs.txt" pull:/OpenDSi/batch.pos:"$OUT/batch.pos" >> "$OUT/stop.log" 2>&1
+    cp "$OUT/batch.tsv" "$OUT/batch_$(date +%Y%m%d_%H%M).tsv"; [ -f "$OUT/batchpcs.txt" ] && cp "$OUT/batchpcs.txt" "$OUT/batchpcs_$(date +%Y%m%d_%H%M).txt"     # keep every pull (a later start empties the SD copy)
     tail -3 "$OUT/stop.log"; wc -l "$OUT/batch.tsv";;
 *) sed -n 2,14p "$0";;
 esac
