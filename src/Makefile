@@ -76,12 +76,12 @@ TIER		?= 1
 endif
 
 # Release and DEV objects differ (ODSI_DEV): a mode change cleans the ARM9 build.
-BUILD_MODE := $(if $(DEV),dev,release)$(if $(IPROF),-iprof,)$(if $(XLPROF),-xlprof,)$(if $(filter 1,$(M4AFAST)),-m4afast,)$(if $(filter 1,$(TIER)),-tier,)
+BUILD_MODE := $(if $(DEV),dev,release)$(if $(IPROF),-iprof,)$(if $(XLPROF),-xlprof,)$(if $(filter 1,$(M4AFAST)),-m4afast,)$(if $(filter 1,$(TIER)),-tier,)$(if $(XDEF),-x$(subst $() ,,$(XDEF)),)
 arm9:
 	$(V)if [ -f build/.mode ] && [ "$$(cat build/.mode)" != "$(BUILD_MODE)" ]; then \
 		echo "  MODE $(BUILD_MODE): clean ARM9 objects"; $(MAKE) -f Makefile.arm9 clean --no-print-directory >/dev/null; fi
 	$(V)mkdir -p build && echo $(BUILD_MODE) > build/.mode
-	$(V)+$(MAKE) -f Makefile.arm9 COMPDB=$(COMPDB) IPROF=$(IPROF) XLPROF=$(XLPROF) M4AFAST=$(M4AFAST) TIER=$(TIER) --no-print-directory
+	$(V)+$(MAKE) -f Makefile.arm9 COMPDB=$(COMPDB) IPROF=$(IPROF) XLPROF=$(XLPROF) M4AFAST=$(M4AFAST) TIER=$(TIER) XDEF="$(XDEF)" --no-print-directory
 
 arm7:
 	$(V)+$(MAKE) -f Makefile.arm7 COMPDB=$(COMPDB) --no-print-directory

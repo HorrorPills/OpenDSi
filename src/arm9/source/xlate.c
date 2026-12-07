@@ -774,11 +774,15 @@ static u32 xl_vcf_n;                    // DEV: served here (GBA_JITA_IO)
 // tiles with an IWRAM ldmia/stmia loop into VRAM: 2.2k misses per frame.
 #ifdef ODSI_DEV
 u32 gba_xlnoseqlink;                    // A/B XLNOSEQLINK: sequential block ends not linked (before v124)
+#elif defined(ODSI_RNOSEQ)
+#define gba_xlnoseqlink 1                // XDEF A/B release build
 #else
 #define gba_xlnoseqlink 0
 #endif
 #ifdef ODSI_DEV
 u32 gba_xlnotrlink;                     // A/B XLNOTRLINK: Thumb RAM blocks not linked (before v124)
+#elif defined(ODSI_RNOTR)
+#define gba_xlnotrlink 1                 // XDEF A/B release build
 #else
 #define gba_xlnotrlink 0
 #endif
@@ -4676,8 +4680,19 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 #ifdef ODSI_DEV
             && !gba_xlverify
 #endif
-           )                                                         // link the previous exit to this block
+           ) {                                                       // link the previous exit to this block
+            // v126: an exit of a tier block links only to a tier block (or one
+            // that cannot move). Hit counts come only from dispatcher entries:
+            // a linked arena successor never reached TIER_HITS and stayed in
+            // main RAM (DSi THPS3 with v124 sequential links: 35.1 -> 29.8 fps).
+            // Until the target moves, this exit goes through the dispatcher.
+#ifndef ODSI_RNOTDEF
+            if (gba_xltier && tier_base && !b->itcm && !b->smc &&
+                (u32)((const u32 *)link_slot - tier_base) < tier_words) { }
+            else
+#endif
             xl_link(b, pc, t, link_slot, link_pcw, link_arm, link_seq);
+        }
         if (dyn_arm && !t && b->lent && !b->fixed && pc != m4a_o && pc != m4a_o + 8 && !g->on_trace && !gba_xlnolink
 #ifdef ODSI_DEV
             && !gba_xlverify
