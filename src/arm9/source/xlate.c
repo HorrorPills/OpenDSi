@@ -747,6 +747,53 @@ GBA_NW __attribute__((used, noinline, target("arm"), optimize("O2"))) u64 gba_xl
     return r;
 }
 
+// v117: VCOUNT loads (0x04000006, 8/16-bit) before the full helper: the
+// same checks and result as xl_io_do's VCOUNT path, with a 5-register save
+// in odsi_xl_io instead of 13 and no generic decode. Polling loops read it
+// thousands of times per frame (Rampage Puzzle Attack: 4,150 per frame, 64 %
+// of the DSi samples in the helper). 0 = not served here (the full helper
+// then decides). r10 = the running block's counts.
+#ifdef ODSI_DEV
+u32 gba_xlnovcf;                        // A/B XLNOVCF: VCOUNT loads through the full helper (before v117)
+static u32 xl_vcf_n;                    // DEV: served here (GBA_JITA_IO)
+#else
+#define gba_xlnovcf 0
+#endif
+u64 gba_xl_vc(gba_t *g, const u32 *site, u32 r10);
+GBA_NW __attribute__((used, noinline, target("arm"), optimize("O2"))) u64 gba_xl_vc(gba_t *g, const u32 *site, u32 r10)
+{
+    if (gba_xlnoio || gba_xlnoiox || gba_xlnovcf) return 0;
+#ifdef ODSI_DEV
+    if (g->xvj_ptr) return 0;
+#endif
+    u32 f = site[1] & 0xFFFF0FFF;                       // ldrh / ldrb / ldrsb / ldrsh, base r11
+    if (f != 0xE1DB00B0 && f != 0xE5DB0000 && f != 0xE1DB00D0 && f != 0xE1DB00F0) return 0;
+    u32 b = site[0];                                     // xl_pending
+    if ((b & 0xFF000000u) != 0xEA000000u) return 0;
+    const u32 *t = site + 2 + ((s32)(b << 8) >> 8);
+    u32 p = (r10 & 0xFFFF) + (r10 >> 16);
+    if ((t[0] & 0xFFFFFF00u) == 0xE28AA000u) { p += t[0] & 0xFF; t++; }
+    if ((t[0] & 0xFFFFFF00u) == 0xE28AA800u) p += t[0] & 0xFF;
+    p += g->tick_pending + g->ins_pending + g->xl_used;
+    if (p >= g->next_event) return 0;
+    u32 lc = g->line_cycle + p, v = g->vcount;
+    while (lc >= XL_CYC_LINE) { lc -= XL_CYC_LINE; v = v + 1 == 228 ? 0 : v + 1; }   // non-event line ends passed (as xl_io_do)
+    if (lc < 16 || lc > XL_CYC_LINE - 16) return 0;      // near a line end: the full helper (it declines too)
+    xl_sink = v;
+    g->io_mask |= 2;
+    g->io_reads++;
+    if (!gba_xlnobuspc) g->bus_site = (u32)(uintptr_t)site;
+    u32 d = g->tn16[4] + 1;
+    if (g->pf_live) {
+        u32 c = g->pf_c + d;
+        g->pf_c = (u8)(c > g->pf_cap0 ? g->pf_cap0 : c);
+    }
+#ifdef ODSI_DEV
+    xl_vcf_n++;
+#endif
+    return (u64)d << 32 | (u32)(uintptr_t)&xl_sink;
+}
+
 // ------------------------------------------------------------- stubs ----
 // Single access. in: r11 = GBA address, lr = return. Hit: r11 = host
 // address, return to lr + 4. Miss: return to lr (a branch to the miss
@@ -4502,7 +4549,7 @@ void jita_log(void)
         TRAPLOG("GBA_JITA_EXIT", "key=%08lx n=%lu", (unsigned long)exit_pc[b], (unsigned long)exit_n[b]);
         exit_n[b] = 0;
     }
-    TRAPLOG("GBA_JITA_IO", "hit=%lu miss=%lu", (unsigned long)jita_stats.io_hit, (unsigned long)jita_stats.io_miss);
+    TRAPLOG("GBA_JITA_IO", "hit=%lu miss=%lu vcount_fast=%lu", (unsigned long)jita_stats.io_hit, (unsigned long)jita_stats.io_miss, (unsigned long)xl_vcf_n);
     { extern u32 gba_dbg_breaks; TRAPLOG("GBA_BREAKS", "outer_passes=%lu io_hit_set_brk=%lu", (unsigned long)gba_dbg_breaks, (unsigned long)xl_io_brk); }
     for (int k = 0; k < 16; k++) {                    // top I/O misses (exits from native code)
         int b = -1;

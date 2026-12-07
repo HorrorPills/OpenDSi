@@ -482,6 +482,10 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnodppc;
         gba_xlnodppc = 1;
     }
+    else if (!strcmp(line, "XLNOVCF")) {                 // A/B: VCOUNT loads through the full I/O helper (before v117)
+        extern u32 gba_xlnovcf;
+        gba_xlnovcf = 1;
+    }
     else if (!strcmp(line, "XLNOAREGC")) {               // A/B: ARM polling loops with a register compare interpreted (v110-v112)
         extern u32 gba_xlnoaregc;
         gba_xlnoaregc = 1;
