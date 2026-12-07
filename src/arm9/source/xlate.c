@@ -166,6 +166,12 @@ _Static_assert(GBA_SAVE_FLASH128 == 0 && GBA_SAVE_FLASH64 == 1 && GBA_SAVE_SRAM 
 #define OFF_XLSEQ ((u32)offsetof(gba_t, xl_seq))
 #define OFF_IOREADS ((u32)offsetof(gba_t, io_reads))
 #define OFF_IOMASK ((u32)offsetof(gba_t, io_mask))
+#define OFF_TICKP ((u32)offsetof(gba_t, tick_pending))
+#define OFF_INSP ((u32)offsetof(gba_t, ins_pending))
+#define OFF_XLUSED ((u32)offsetof(gba_t, xl_used))
+#define OFF_NEXTEV ((u32)offsetof(gba_t, next_event))
+#define OFF_LINECYC ((u32)offsetof(gba_t, line_cycle))
+#define OFF_VCOUNT ((u32)offsetof(gba_t, vcount))
 #define OFF_PFC ((u32)offsetof(gba_t, pf_c))
 #define OFF_PFLIVE ((u32)offsetof(gba_t, pf_live))
 #define OFF_PFCAP ((u32)offsetof(gba_t, pf_cap0))
@@ -187,6 +193,9 @@ _Static_assert(offsetof(gba_t, io_reads) < 4096 && offsetof(gba_t, io_mask) < 40
 _Static_assert(offsetof(gba_t, tn32) + 16 < 4096 && offsetof(gba_t, ts32) + 16 < 4096 && offsetof(gba_t, cpsr) < 4096 && offsetof(gba_t, jit_dyn_n) < 4096, "v68: ARM 12-bit immediates");
 _Static_assert(offsetof(gba_t, tns16) + 16 < 4096 && offsetof(gba_t, pf_c) < 4096, "timing offsets");
 _Static_assert(offsetof(gba_t, r) == 0, "r");
+#define HI4K(f) (offsetof(gba_t, f) >= 4096 && offsetof(gba_t, f) < 8192)
+_Static_assert(HI4K(tick_pending) && HI4K(ins_pending) && HI4K(next_event) && HI4K(line_cycle) && HI4K(vcount) &&
+               offsetof(gba_t, xl_used) < 4096 && offsetof(gba_t, pf_live) < 4096, "v118: VCOUNT routine (base + 4096)");
 _Static_assert(offsetof(gba_t, rom_pages) < 4096 - 2048, "pages");
 _Static_assert(offsetof(gba_t, jit_dyn_lim) < 4096 && offsetof(gba_t, nzcv) < 4096 && offsetof(gba_t, xl_io) < 4096, "off");
 _Static_assert(offsetof(gba_t, rom_size) < 4096 && offsetof(gba_t, iwram) < 4096 && offsetof(gba_t, ewram) < 4096, "off");
@@ -747,53 +756,16 @@ GBA_NW __attribute__((used, noinline, target("arm"), optimize("O2"))) u64 gba_xl
     return r;
 }
 
-// v117: VCOUNT loads (0x04000006, 8/16-bit) before the full helper: the
-// same checks and result as xl_io_do's VCOUNT path, with a 5-register save
-// in odsi_xl_io instead of 13 and no generic decode. Polling loops read it
-// thousands of times per frame (Rampage Puzzle Attack: 4,150 per frame, 64 %
-// of the DSi samples in the helper). 0 = not served here (the full helper
-// then decides). r10 = the running block's counts.
+// v117/v118: VCOUNT loads (0x04000006, 8/16-bit) are served in the KEYINPUT
+// routine (kio, emitted: the same checks and result as xl_io_do's VCOUNT path,
+// no call into NWRAM). Polling loops read it thousands of times per frame
+// (Rampage Puzzle Attack: 4,150 per frame, 64 % of the DSi samples in the helper).
 #ifdef ODSI_DEV
 u32 gba_xlnovcf;                        // A/B XLNOVCF: VCOUNT loads through the full helper (before v117)
 static u32 xl_vcf_n;                    // DEV: served here (GBA_JITA_IO)
 #else
 #define gba_xlnovcf 0
 #endif
-u64 gba_xl_vc(gba_t *g, const u32 *site, u32 r10);
-GBA_NW __attribute__((used, noinline, target("arm"), optimize("O2"))) u64 gba_xl_vc(gba_t *g, const u32 *site, u32 r10)
-{
-    if (gba_xlnoio || gba_xlnoiox || gba_xlnovcf) return 0;
-#ifdef ODSI_DEV
-    if (g->xvj_ptr) return 0;
-#endif
-    u32 f = site[1] & 0xFFFF0FFF;                       // ldrh / ldrb / ldrsb / ldrsh, base r11
-    if (f != 0xE1DB00B0 && f != 0xE5DB0000 && f != 0xE1DB00D0 && f != 0xE1DB00F0) return 0;
-    u32 b = site[0];                                     // xl_pending
-    if ((b & 0xFF000000u) != 0xEA000000u) return 0;
-    const u32 *t = site + 2 + ((s32)(b << 8) >> 8);
-    u32 p = (r10 & 0xFFFF) + (r10 >> 16);
-    if ((t[0] & 0xFFFFFF00u) == 0xE28AA000u) { p += t[0] & 0xFF; t++; }
-    if ((t[0] & 0xFFFFFF00u) == 0xE28AA800u) p += t[0] & 0xFF;
-    p += g->tick_pending + g->ins_pending + g->xl_used;
-    if (p >= g->next_event) return 0;
-    u32 lc = g->line_cycle + p, v = g->vcount;
-    while (lc >= XL_CYC_LINE) { lc -= XL_CYC_LINE; v = v + 1 == 228 ? 0 : v + 1; }   // non-event line ends passed (as xl_io_do)
-    if (lc < 16 || lc > XL_CYC_LINE - 16) return 0;      // near a line end: the full helper (it declines too)
-    xl_sink = v;
-    g->io_mask |= 2;
-    g->io_reads++;
-    if (!gba_xlnobuspc) g->bus_site = (u32)(uintptr_t)site;
-    u32 d = g->tn16[4] + 1;
-    if (g->pf_live) {
-        u32 c = g->pf_c + d;
-        g->pf_c = (u8)(c > g->pf_cap0 ? g->pf_cap0 : c);
-    }
-#ifdef ODSI_DEV
-    xl_vcf_n++;
-#endif
-    return (u64)d << 32 | (u32)(uintptr_t)&xl_sink;
-}
-
 // ------------------------------------------------------------- stubs ----
 // Single access. in: r11 = GBA address, lr = return. Hit: r11 = host
 // address, return to lr + 4. Miss: return to lr (a branch to the miss
@@ -3713,11 +3685,111 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         E(0xE128F000);                                       // msr cpsr_f, r0
         E(0xE49D0004);                                       // ldr r0, [sp], #4      (saved r0)
         E(0xE28EF004);                                       // add pc, lr, #4        (hit)
+        cb[bg1] = b_word(0x1, bg1, cn);                      // not KEYINPUT: VCOUNT?
+        // v118: VCOUNT (0x04000006) loads, 8/16-bit: xl_io_do's VCOUNT path
+        // inline (the same checks and result; no call into NWRAM). Prefetch
+        // state live: the generic path (xl_io_do keeps its credit).
+        u32 bv[8]; int nv = 0, nlit_sink = -1, nlit_cnt = -1;
+        u32 vout[8]; int nvo = 0;
+        if (!gba_xlnovcf) {
+            E(0xE3A00301);                                   // mov r0, #0x04000000
+            E(0xE3800006);                                   // orr r0, r0, #6
+            E(0xE15B0000);                                   // cmp r11, r0
+            bv[nv++] = cn; E(0);                             // bne generic
+            E(0xE5DC0000 | OFF_PFLIVE);                      // ldrb r0, [r12, #pf_live]
+            E(0xE3500000);                                   // cmp r0, #0
+            bv[nv++] = cn; E(0);                             // bne generic
+            E(0xE92D000E);                                   // stmfd sp!, {r1-r3}
+            E(0xE59E1004);                                   // ldr r1, [lr, #4]      (the access)
+            E(0xE3C11A0F);                                   // bic r1, r1, #0xF000   (any rd)
+            E(0xE3C12060);                                   // bic r2, r1, #0x60     (ldrh/ldrsb/ldrsh -> 0x90)
+            E(0xE22224E1);                                   // eor r2, r2, #0xE1000000
+            E(0xE22228DB);                                   // eor r2, r2, #0x00DB0000
+            E(0xE2322090);                                   // eors r2, r2, #0x90
+            u32 bfok = cn; E(0);                             // beq form ok
+            E(0xE22114E5);                                   // eor r1, r1, #0xE5000000
+            E(0xE22118DB);                                   // eor r1, r1, #0x00DB0000   (ldrb rd, [r11])
+            E(0xE3510000);                                   // cmp r1, #0
+            vout[nvo++] = cn; E(0);                          // bne out
+            cb[bfok] = b_word(0x0, bfok, cn);
+            E(0xE59E1000);                                   // ldr r1, [lr]          (the miss word: b exit)
+            E(0xE1A02C21);                                   // mov r2, r1, lsr #24
+            E(0xE35200EA);                                   // cmp r2, #0xEA
+            vout[nvo++] = cn; E(0);                          // bne out
+            E(0xE1A01401);                                   // mov r1, r1, lsl #8
+            E(0xE08E1341);                                   // add r1, lr, r1, asr #6
+            E(0xE2811008);                                   // add r1, r1, #8        (t: the exit code)
+            E(0xE1A0280A);                                   // mov r2, r10, lsl #16
+            E(0xE1A02822);                                   // mov r2, r2, lsr #16
+            E(0xE082282A);                                   // add r2, r2, r10, lsr #16   (p = the block's counts)
+            E(0xE5913000);                                   // ldr r3, [r1]
+            E(0xE3C300FF);                                   // bic r0, r3, #0xFF
+            E(0xE22004E2);                                   // eor r0, r0, #0xE2000000
+            E(0xE220088A);                                   // eor r0, r0, #0x008A0000
+            E(0xE2300A0A);                                   // eors r0, r0, #0xA000   (add r10, r10, #n)
+            E(0x020300FF);                                   // andeq r0, r3, #0xFF
+            E(0x00822000);                                   // addeq r2, r2, r0
+            E(0x05B13004);                                   // ldreq r3, [r1, #4]!
+            E(0xE3C300FF);                                   // bic r0, r3, #0xFF
+            E(0xE22004E2);                                   // eor r0, r0, #0xE2000000
+            E(0xE220088A);                                   // eor r0, r0, #0x008A0000
+            E(0xE2300B2A);                                   // eors r0, r0, #0xA800   (add r10, r10, #x << 16)
+            E(0x020300FF);                                   // andeq r0, r3, #0xFF
+            E(0x00822000);                                   // addeq r2, r2, r0
+            E(0xE28C1A01);                                   // add r1, r12, #4096    (the timing fields)
+            E(0xE5910000 | (OFF_TICKP - 4096)); E(0xE0822000);   // ldr r0, [r1, #tick_pending - 4096] ; add r2, r2, r0
+            E(0xE5910000 | (OFF_INSP - 4096));  E(0xE0822000);   // + ins_pending
+            ldr_g(0, OFF_XLUSED); E(0xE0822000);             // + xl_used
+            E(0xE5910000 | (OFF_NEXTEV - 4096)); E(0xE1520000);  // ldr r0, [r1, #next_event - 4096] ; cmp r2, r0
+            vout[nvo++] = 0x20000000 | cn; E(0);             // bhs out   (event due: the helper misses too)
+            E(0xE5910000 | (OFF_LINECYC - 4096)); E(0xE0822000); // lc = line_cycle + p
+            E(0xE5913000 | (OFF_VCOUNT - 4096));             // ldr r3, [r1, #vcount - 4096]
+            u32 wrap = cn;
+            E(0xE3520E4D);                                   // cmp r2, #1232
+            u32 bnw = cn; E(0);                              // blo nowrap
+            E(0xE2422E4D);                                   // sub r2, r2, #1232
+            E(0xE2833001);                                   // add r3, r3, #1
+            E(0xE35300E4);                                   // cmp r3, #228
+            E(0x03A03000);                                   // moveq r3, #0
+            E(b_word(0xE, cn, wrap));                        // b wrap
+            cb[bnw] = b_word(0x3, bnw, cn);
+            E(0xE3520010);                                   // cmp r2, #16
+            vout[nvo++] = 0x30000000 | cn; E(0);             // blo out
+            E(0xE3520E4C);                                   // cmp r2, #1216
+            vout[nvo++] = 0x80000000 | cn; E(0);             // bhi out
+            nlit_sink = (int)cn; E(0xE59FB000);              // ldr r11, =&xl_sink  (patched below)
+            E(0xE58B3000);                                   // str r3, [r11]
+            E(0xE59C0000 | OFF_IOMASK);                      // ldr r0, [r12, #io_mask]
+            E(0xE3800002);                                   // orr r0, r0, #2
+            E(0xE58C0000 | OFF_IOMASK);                      // str r0, [r12, #io_mask]
+            E(0xE59C0000 | OFF_IOREADS);                     // ldr r0, [r12, #io_reads]
+            E(0xE2800001);                                   // add r0, r0, #1
+            E(0xE58C0000 | OFF_IOREADS);                     // str r0, [r12, #io_reads]
+            if (!gba_xlnobuspc) E(0xE58CE000 | OFF_BUSSITE); // str lr, [r12, #bus_site]
+#ifdef ODSI_DEV
+            nlit_cnt = (int)cn; E(0xE59F0000);               // ldr r0, =&xl_vcf_n  (patched below)
+            E(0xE5901000); E(0xE2811001); E(0xE5801000);     // xl_vcf_n++
+#endif
+            E(0xE28AA800 | ((u32)tg->tn16[4] + 1u));         // add r10, r10, #(tn16[4] + 1) << 16
+            E(0xE8BD000E);                                   // ldmfd sp!, {r1-r3}
+            E(0xE49D0004);                                   // ldr r0, [sp], #4      (saved CPSR)
+            E(0xE128F000);                                   // msr cpsr_f, r0
+            E(0xE49D0004);                                   // ldr r0, [sp], #4      (saved r0)
+            E(0xE28EF004);                                   // add pc, lr, #4        (hit)
+            for (int k = 0; k < nvo; k++) { u32 c = vout[k] & 0xF0000000u, at = vout[k] & 0x0FFFFFFFu; cb[at] = b_word(c ? c >> 28 : 0x1, at, cn); }
+            E(0xE8BD000E);                                   // out: ldmfd sp!, {r1-r3}  (then generic)
+        }
         cb[bg0] = b_word(0xB, bg0, cn);
-        cb[bg1] = b_word(0x1, bg1, cn);
         cb[bg2] = b_word(0x1, bg2, cn);
+        for (int k = 0; k < nv; k++) cb[bv[k]] = b_word(0x1, bv[k], cn);
         E(0xE51FF004);                                       // ldr pc, [pc, #-4]     (generic)
         E((u32)(uintptr_t)odsi_xl_io);
+        if (nlit_sink >= 0) {                                // literals after the generic jump
+            cb[nlit_sink] |= (cn - (u32)nlit_sink - 2) * 4; E((u32)(uintptr_t)&xl_sink);
+        }
+#ifdef ODSI_DEV
+        if (nlit_cnt >= 0) { cb[nlit_cnt] |= (cn - (u32)nlit_cnt - 2) * 4; E((u32)(uintptr_t)&xl_vcf_n); }
+#endif
         bool kio_on = !gba_xlnokio && !gba_xlnoio && !gba_xlnoiox;
 #ifdef ODSI_DEV
         if (gba_xlverify) kio_on = false;                    // XLVERIFY keeps I/O in the interpreter (xl_io_do)
