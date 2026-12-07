@@ -3655,15 +3655,18 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         // an event, which a native run never crosses). Everything else:
         // odsi_xl_io as before.
         u32 *kio = cb + cn;
+        // v119: the address tests first (other I/O: 5 instructions, then the
+        // generic helper, which has its own checks); then the budget test.
+        E(0xE24B0301);                                       // sub r0, r11, #0x04000000
+        u32 bvc = 0;
+        if (!gba_xlnovcf) { E(0xE3500006); bvc = cn; E(0); } // cmp r0, #6 ; beq vcount
+        E(0xE3500E13);                                       // cmp r0, #0x130
+        u32 bg1 = cn; E(0);                                  // bne generic
         E(0xE59C0000 | OFF_DL);                              // ldr r0, [r12, #jit_dyn_lim]  (M3: near the event -> C path)
         E(0xE040000A);                                       // sub r0, r0, r10
         E(0xE040080A);                                       // sub r0, r0, r10, lsl #16    (lim - used in the top half)
         E(0xE3500000);                                       // cmp r0, #0   (exact counts: emit_mem flushes before the call)
         u32 bg0 = cn; E(0);                                  // blt generic
-        E(0xE3A00301);                                       // mov r0, #0x04000000
-        E(0xE3800E13);                                       // orr r0, r0, #0x130
-        E(0xE15B0000);                                       // cmp r11, r0
-        u32 bg1 = cn; E(0);                                  // bne generic
         E(0xE59E0004);                                       // ldr r0, [lr, #4]       (the access)
         E(0xE3C00A0F);                                       // bic r0, r0, #0xF000   (any rd)
         E(0xE22004E1);                                       // eor r0, r0, #0xE1000000
@@ -3685,17 +3688,18 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         E(0xE128F000);                                       // msr cpsr_f, r0
         E(0xE49D0004);                                       // ldr r0, [sp], #4      (saved r0)
         E(0xE28EF004);                                       // add pc, lr, #4        (hit)
-        cb[bg1] = b_word(0x1, bg1, cn);                      // not KEYINPUT: VCOUNT?
         // v118: VCOUNT (0x04000006) loads, 8/16-bit: xl_io_do's VCOUNT path
         // inline (the same checks and result; no call into NWRAM). Prefetch
         // state live: the generic path (xl_io_do keeps its credit).
         u32 bv[8]; int nv = 0, nlit_sink = -1, nlit_cnt = -1;
         u32 vout[8]; int nvo = 0;
         if (!gba_xlnovcf) {
-            E(0xE3A00301);                                   // mov r0, #0x04000000
-            E(0xE3800006);                                   // orr r0, r0, #6
-            E(0xE15B0000);                                   // cmp r11, r0
-            bv[nv++] = cn; E(0);                             // bne generic
+            cb[bvc] = b_word(0x0, bvc, cn);                  // vcount:
+            E(0xE59C0000 | OFF_DL);                          // ldr r0, [r12, #jit_dyn_lim]  (as above)
+            E(0xE040000A);                                   // sub r0, r0, r10
+            E(0xE040080A);                                   // sub r0, r0, r10, lsl #16
+            E(0xE3500000);                                   // cmp r0, #0
+            bv[nv++] = 0xB0000000 | cn; E(0);                // blt generic
             E(0xE5DC0000 | OFF_PFLIVE);                      // ldrb r0, [r12, #pf_live]
             E(0xE3500000);                                   // cmp r0, #0
             bv[nv++] = cn; E(0);                             // bne generic
@@ -3780,8 +3784,9 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
             E(0xE8BD000E);                                   // out: ldmfd sp!, {r1-r3}  (then generic)
         }
         cb[bg0] = b_word(0xB, bg0, cn);
+        cb[bg1] = b_word(0x1, bg1, cn);
         cb[bg2] = b_word(0x1, bg2, cn);
-        for (int k = 0; k < nv; k++) cb[bv[k]] = b_word(0x1, bv[k], cn);
+        for (int k = 0; k < nv; k++) { u32 c = bv[k] >> 28, at = bv[k] & 0x0FFFFFFFu; cb[at] = b_word(c ? c : 0x1, at, cn); }
         E(0xE51FF004);                                       // ldr pc, [pc, #-4]     (generic)
         E((u32)(uintptr_t)odsi_xl_io);
         if (nlit_sink >= 0) {                                // literals after the generic jump
