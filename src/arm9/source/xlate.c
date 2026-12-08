@@ -1769,6 +1769,11 @@ static bool rom_word(const gba_t *g, u32 a, u32 *out)
 
 // Short backward Thumb loop: counter or store inside = real work (run it
 // natively); else a polling loop (leave it to the interpreter's spin skip).
+#ifdef ODSI_RNOCHASE
+#define XL_NOCHASE 1
+#else
+#define XL_NOCHASE 0
+#endif
 static int src_pre;                     // valid units before src[0] (Thumb: halfwords, ARM: words; loop checks)
 static bool tloop_has_counter(const u16 *src, int from, int to)
 {
@@ -1823,7 +1828,15 @@ static bool tloop_has_counter(const u16 *src, int from, int to)
         case 0x0A: case 0x0B:
             if (((op >> 9) & 7) >= 3) defd |= 1u << rd;       // loads (register offset)
             break;
-        case 0x0D: case 0x0F: case 0x11: defd |= 1u << rd; break;   // LDR / LDRB / LDRH immediate
+        case 0x0D:
+            // v131: ldr rd, [rd, #imm] = a pointer chase (list walk) when
+            // nothing else in the loop sets rd: progress. MMZ3 080e9ad0
+            // (ldrh; cmp; beq; ldr r2, [r2]; cmp r2, #0; bne): 11 k
+            // interpreted instructions per frame. A poll that reloads the
+            // address (ldr r0, =flag; ldr r0, [r0]) keeps rd in defd.
+            if (rd == rs && !XL_NOCHASE) self |= 1u << rd; else defd |= 1u << rd;
+            break;
+        case 0x0F: case 0x11: defd |= 1u << rd; break;        // LDRB / LDRH immediate
         case 0x13: case 0x14: case 0x15: defd |= 1u << r8; break;   // LDR sp-relative, ADD rd, pc / sp
         case 0x19: defd |= op & 0xFF; break;                  // LDMIA
         case 0x17: if ((op >> 8) == 0xBC || (op >> 8) == 0xBD) defd |= op & 0xFF; break;   // POP

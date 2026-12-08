@@ -87,3 +87,10 @@ for r in sorted(slow, key=lambda r: fps[r['idx']][0]):
     for n, v in r['c'].items(): c[cat(n)] += 100 * v / r['tot']
     print(f"  {fps[r['idx']][0]:5.1f} | {c['translated code']:5.1f} {c['mem stubs (ITCM)']:5.1f} {c['interpreter']:5.1f} "
           f"{c['dispatcher']:5.1f} {c['I/O + slow memory (C)']:5.1f} {c['events/timing/DMA']:5.1f} | {fps[r['idx']][1]}")
+# PROFSYM=a,b,...: per-ROM share (%) of these symbols, sorted by the first.
+if os.environ.get('PROFSYM'):
+    want = os.environ['PROFSYM'].split(',')
+    print('\nper ROM: ' + ' '.join(f'{w[:12]:>12s}' for w in want) + ' |  fps | name')
+    rows = [(r, [100 * r['c'].get(w, 0) / r['tot'] for w in want]) for r in slow]
+    for r, v in sorted(rows, key=lambda x: -x[1][0]):
+        print('         ' + ' '.join(f'{x:12.1f}' for x in v) + f" | {fps[r['idx']][0]:4.1f} | {fps[r['idx']][1]}")
