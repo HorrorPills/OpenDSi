@@ -4962,6 +4962,12 @@ void jita_log(void)
       TRAPLOG("GBA_IRQPATH", "hle_sync=%lu hle_zero=%lu interp_bios=%lu pass18=%lu pass128=%lu passbios=%lu iw_arm=%lu iw_thumb=%lu rom_arm=%lu rom_thumb=%lu other=%lu",
               (unsigned long)gba_hle_sync, (unsigned long)gba_hle_zero, (unsigned long)gba_interp_bios, (unsigned long)c[0], (unsigned long)c[1],
               (unsigned long)c[2], (unsigned long)c[3], (unsigned long)c[4], (unsigned long)c[5], (unsigned long)c[6], (unsigned long)c[7]); }
+    { extern u32 gba_pass_ticks[8]; u32 *t = gba_pass_ticks;
+      TRAPLOG("GBA_PASSTIME", "p18=%lu p128=%lu p138=%lu iw_arm=%lu iw_thumb=%lu rom_arm=%lu rom_thumb=%lu other=%lu (ticks, incl. halt steps at the loop top)",
+              (unsigned long)t[0], (unsigned long)t[1], (unsigned long)t[2], (unsigned long)t[3], (unsigned long)t[4], (unsigned long)t[5], (unsigned long)t[6], (unsigned long)t[7]); }
+    { extern u32 gba_ptr[64][4], gba_ptr_n;
+      for (u32 i = 0; i < gba_ptr_n; i++) TRAPLOG("GBA_PTR", "%02lu pc=%08lx cpsr=%08lx hle=%08lx jr=%08lx", (unsigned long)i, (unsigned long)gba_ptr[i][0],
+              (unsigned long)gba_ptr[i][1], (unsigned long)gba_ptr[i][2], (unsigned long)gba_ptr[i][3]); }
     for (int k = 0; k < 16; k++) {                    // top I/O misses (exits from native code)
         int b = -1;
         for (int i = 0; i < 128; i++) if (iom[i].n && (b < 0 || iom[i].n > iom[b].n)) b = i;

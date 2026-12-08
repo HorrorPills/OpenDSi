@@ -385,6 +385,35 @@ GBA_NW u32 gba_vbl_dist(gba_t *g, bool set)
     return (CYC_LINE - lc) + n * CYC_LINE;
 }
 
+// v137: VCOUNT compare loop (cmp rd, #k; b<c> back): does it go on with VCOUNT = v?
+// The flags of cmp v, #k (v < 228, k < 256: no overflow).
+static inline bool vcnt_loops(u32 v, u32 k, u32 c)
+{
+    bool z = v == k, cf = v >= k, n = v < k;              // N: v - k < 0 (both small)
+    switch (c) {
+    case 0x0: return z;            case 0x1: return !z;
+    case 0x2: return cf;           case 0x3: return !cf;
+    case 0x4: return n;            case 0x5: return !n;
+    case 0x8: return cf && !z;     case 0x9: return !cf || z;
+    case 0xA: return !n;           case 0xB: return n;     // GE / LT (V = 0)
+    case 0xC: return !z && !n;     case 0xD: return z || n;
+    default: return false;                                  // VS / VC: not a VCOUNT wait form
+    }
+}
+// Cycles (after the last sync) to the first line end after which the loop
+// stops (VCOUNT gives a false condition). 0: it stops at the current value;
+// 0xFFFFFFFF: never (the condition holds for all lines).
+GBA_NW u32 gba_vcnt_dist(gba_t *g, u32 k, u32 c)
+{
+    u32 v = g->vcount;
+    if (!vcnt_loops(v, k, c)) return 0;
+    for (u32 n = 1; n < LINES; n++) {
+        if (++v >= LINES) v = 0;
+        if (!vcnt_loops(v, k, c)) return (CYC_LINE - g->line_cycle) + (n - 1) * CYC_LINE;
+    }
+    return 0xFFFFFFFFu;
+}
+
 // Cycles to the next line end, or to the next HBlank start too. A loop that
 // reads only VCOUNT (or DISPSTAT) sees nothing else change.
 GBA_HOT u32 gba_line_dist(gba_t *g, bool hblank)

@@ -483,6 +483,7 @@ static void autorun_one(const char *line)
         gba_xlm4akeep = 1;
     }
     else if (!strcmp(line, "SPINIO8")) { extern u32 gba_spin_io8; gba_spin_io8 = 1; }   // A/B: I/O polls keep the old spin snapshot up to 8 passes (v124)
+    else if (!strcmp(line, "SPINNOVCNT")) { extern u32 gba_spin_novcnt; gba_spin_novcnt = 1; }   // A/B: VCOUNT compare loops use the general skip (before v137)
     else if (!strcmp(line, "SPINOLD8")) {                // A/B: spin skip re-detection after memory-only changes as before v86
         extern u32 gba_spin_old8;
         gba_spin_old8 = 1;

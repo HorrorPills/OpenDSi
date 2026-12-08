@@ -956,6 +956,57 @@ static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
     return true;
 }
 
+// v137: VCOUNT wait by polling (Thumb): ldrh rd,[rb,#i]; cmp rd,#k; b<cond> back to
+// the ldrh, rb + i = VCOUNT. The general skip stops at every line end (the read
+// value changes: ~2.5 checks per line, Tang Tang 08022972: 579 per frame, 14 % of
+// the DSi time); here each pass gives the same branch until VCOUNT reaches a line
+// that ends the loop. Same rule as spin_vblank: the measured pass changed nothing
+// but its one read (epoch + 1), every skipped pass costs the same, one real pass
+// remains before the exit line and before the next event.
+u32 gba_vcnt_skips;                     // passes skipped by spin_vcount (probe statistic)
+u32 gba_spin_novcnt;                    // A/B: VCOUNT compare loops use the general skip only (old)
+u32 gba_vcnt_dist(gba_t *g, u32 k, u32 c);   // gba_mem.c
+GBA_NW __attribute__((noinline)) static bool spin_vcount(gba_t *g, u32 npc, u64 max_instructions)
+{
+    if (!(g->cpsr & F_T) || gba_spin_novcnt) return false;
+    u32 op = rd16(g, npc, npc);
+    if ((op & 0xF800) != 0x8800) return false;              // LDRH rd, [rb, #imm]
+    u32 rd = op & 7, rb = (op >> 3) & 7;
+    if (rd == rb || g->r[rb] + ((op >> 6) & 31) * 2 != 0x04000006) return false;   // VCOUNT
+    u32 cmp = rd16(g, npc, npc + 2), br = rd16(g, npc, npc + 4), c = (br >> 8) & 15;
+    if ((cmp & 0xFF00) != (0x2800 | rd << 8) || (br & 0xF0FF) != 0xD0FC || c == 6 || c == 7 || c >= 0xE) return false;
+    const u32 n = 3;
+    bool one = g->spin_pc == npc && g->instructions - g->spin_ins == n &&
+               g->epoch - g->spin_epoch <= 1 &&   // a VCOUNT read may not count an epoch
+               g->mem_writes == g->spin_writes;
+    u32 C = (u32)(g->cycles - g->spin_cycles);
+    g->spin_pc = npc;                                        // next pass: measured from here
+    g->spin_epoch = g->epoch;
+    g->spin_writes = g->mem_writes;
+    g->spin_cycles = g->cycles;
+    g->spin_ins = g->instructions;
+    u32 t_exit = gba_vcnt_dist(g, cmp & 0xFF, c);
+    if (!one || !C || !t_exit) return true;
+    u32 p = g->tick_pending;
+    if (p + 1 >= t_exit || p + 2 * C >= g->next_event) return true;
+    u32 k = (t_exit - 1 - p) / C;                            // pass k reads before p + k*C < t_exit
+    u32 ke = (g->next_event - 1 - p) / C - 1;                // one real pass left before the event
+    if (ke < k) k = ke;
+    u64 room = max_instructions - g->instructions;
+    if ((u64)(k + 1) * n >= room) k = room > 2 * n ? (u32)((room - 1) / n) - 1 : 0;
+    if (!k) return true;
+    if (g->on_trace) g->on_trace(g->ctx, 2, npc, k, C);
+    g->cycles += (u64)k * C;
+    g->instructions += (u64)k * n;
+    g->tick_pending += k * C;
+    gba_vcnt_skips += k;
+    g->spin_skipped += (u64)k * n;
+    g->spin_cycles = g->cycles;
+    g->spin_ins = g->instructions;
+    g->brk = 1;                                              // 'left' is stale now
+    return true;
+}
+
 // Spin-loop skip (called on a short backward branch). A loop that came back
 // to the same target with the same registers and flags, no write and no
 // event in between, repeats identically until the next event: add whole
@@ -973,6 +1024,7 @@ GBA_NW GBA_WARM static void spin_check(gba_t *g, u32 npc, u64 max_instructions)
     gba_fold(g);
     if (spin_timer(g, npc, max_instructions)) return;
     if (spin_vblank(g, npc, max_instructions)) return;
+    if (spin_vcount(g, npc, max_instructions)) return;
     bool regs = npc == g->spin_pc && cpsr_full(g) == g->spin_cpsr;
     for (int i = 0; i < 15 && regs; i++)
         regs = g->r[i] == g->spin_r[i];
@@ -1541,6 +1593,8 @@ u32 gba_irq_count;                      // v132: IRQs taken (batch column)
 #ifdef ODSI_DEV
 u32 gba_hle_ticks, gba_hle_calls, gba_hle_steps;   // DEV: bios_irq_hle time (prof_ticks units), calls, steps
 u32 gba_hle_sync, gba_hle_zero, gba_pass_cat[8], gba_interp_bios;   // DEV: IRQ path breakdown
+u32 gba_ptr[64][4], gba_ptr_n;
+u32 gba_pass_ticks[8], gba_pass_t0, gba_pass_last = 8;   // DEV: time per pass by its start category (to the next pass start)          // DEV: pass trace at frame 1200: start pc, cpsr, pc after HLE, pc after jit_resume
 #endif
 
 // Resume in native code at *pc after a break (I/O access, sync, BIOS call),
@@ -1708,8 +1762,14 @@ GBA_HOT void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
         u32 left = woke ? 1 : (room > 0x7FFFFFFFu ? 0x7FFFFFFFu : (u32)room);
         const bool thumb = g->cpsr & F_T;               // only BX changes it here (sets brk)
 #ifdef ODSI_DEV
-        gba_pass_cat[pc == 0x18 ? 0 : (pc >= 0x128 && pc < 0x140) ? 1 : pc < 0x4000 ? 2 :
-                     (pc >> 24) == 3 ? (thumb ? 4 : 3) : (pc >> 24) >= 8 ? (thumb ? 6 : 5) : 7]++;
+        u32 *ptr = NULL;
+        if (g->frames == 1200 && gba_ptr_n < 64) { ptr = gba_ptr[gba_ptr_n++]; ptr[0] = pc; ptr[1] = cpsr_full(g); ptr[2] = ptr[3] = 0xEEEEEEEE; }
+{
+        u32 cat = pc == 0x18 ? 0 : (pc >= 0x128 && pc < 0x140) ? (pc >= 0x138 ? 2 : 1) : pc < 0x4000 ? 7 :
+                  (pc >> 24) == 3 ? (thumb ? 4 : 3) : (pc >> 24) >= 8 ? (thumb ? 6 : 5) : 7;
+        gba_pass_cat[cat]++;
+        if (g->prof_ticks) { u32 t = g->prof_ticks(); if (gba_pass_last < 8) gba_pass_ticks[gba_pass_last] += t - gba_pass_t0; gba_pass_t0 = t; gba_pass_last = cat; }
+        }
 #endif
         if (trace) {                                    // trace: one instruction per inner run
             g->on_insn(g->ctx, pc, thumb ? rd16(g, pc, pc) : rd32(g, pc, pc), cpsr_full(g));
@@ -1728,6 +1788,7 @@ GBA_HOT void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
             u32 hn = bios_irq_hle(g, &pc, left);
             if (g->prof_ticks) { extern u32 gba_hle_ticks, gba_hle_calls, gba_hle_steps; gba_hle_ticks += g->prof_ticks() - ht0; gba_hle_calls++; gba_hle_steps += hn; }
             if (!hn) gba_hle_zero++;
+            if (ptr) ptr[2] = pc | (g->brk ? 0x80000000u : 0);
 #else
             u32 hn = bios_irq_hle(g, &pc, left);
 #endif
@@ -1739,6 +1800,9 @@ GBA_HOT void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
         }
         if (jit && !woke) {
             u32 jn = jit_resume(g, &pc, thumb, left);
+#ifdef ODSI_DEV
+            if (ptr) ptr[3] = pc | (g->brk ? 0x80000000u : 0) | (jn ? 0 : 0x40000000u);
+#endif
             if (jn) {
                 left -= jn;
                 if (!left) { gba_fold(g); continue; }

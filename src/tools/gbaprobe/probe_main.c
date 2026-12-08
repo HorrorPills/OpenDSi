@@ -503,12 +503,14 @@ int main(int argc, char **argv)
         if (getenv("NOTSKIP")) gba_spin_notimer = 1;     // timer delay loops: every pass
         if (getenv("NOIRQHLE")) { extern u32 gba_noirqhle; gba_noirqhle = 1; }   // the interpreter runs the BIOS IRQ stub (old)
         if (getenv("NOVBLSKIP")) { extern u32 gba_spin_novbl; gba_spin_novbl = 1; }   // VBlank polling: general skip only
+        if (getenv("NOVCNTSKIP")) { extern u32 gba_spin_novcnt; gba_spin_novcnt = 1; }   // v137: VCOUNT compare loops: general skip only
         if (getenv("M4A")) { g.jit_arm = m4a_jit; g.xl_thr = 2; }
         if (getenv("EVCHECK")) gba_evcache_check = 1;    // cached next event compared with the full computation
     }
     if (getenv("TRACEW")) { tr_lo = (u32)atoi(getenv("TRACEW")); tr_hi = (u32)atoi(strchr(getenv("TRACEW"), ',') + 1); g.on_trace = on_trace; }
     gba_run(&g, frames, 4000000000ull);
     { extern u32 gba_evcache_check, gba_evcache_bad, gba_evcache_early; if (gba_evcache_check) printf("EVCHECK bad=%u early=%u\n", gba_evcache_bad, gba_evcache_early); }
+    { extern u32 gba_vcnt_skips; printf("VCNT_SKIPS %u\n", gba_vcnt_skips); }
     printf("PROBE_END stop=%s pc=%08x opcode=%08x thumb=%d mode=%02x text=\"%s\" frames=%u "
            "instructions=%llu io_writes=%u dispcnt_changes=%u forced_blank_frames=%u "
            "first_display_frame=%u\n",
