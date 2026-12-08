@@ -239,6 +239,7 @@ static void batch_result(const char *path, const gba_run_result_t *r)
             (unsigned long)(it * 1000 / ct), (unsigned long)(gbav_pc_arena * 1000 / ct),
             (unsigned long)(gbav_pc_main * 1000 / ct), (unsigned long)(gbav_pc_other * 1000 / ct));
     fclose(f);
+#ifndef ODSI_NOPCS
     // Full PC histograms per ROM (batchpcs.txt; src/tools/profagg.py splits them
     // by the symbols of the build's .elf): the same tags as the TRAP.LOG lines.
     f = fopen(ODSI_DIR "/logs/batchpcs.txt", "a");
@@ -256,6 +257,7 @@ static void batch_result(const char *path, const gba_run_result_t *r)
     for (int i = 0; i < 256; i++) if (gbav_pc_nw[i]) fprintf(f, " %04x:%lu", i << 8, (unsigned long)gbav_pc_nw[i]);
     fprintf(f, "\n");
     fclose(f);
+#endif
 }
 static void afterrun_restart(bool ok);
 static void batch_step(uint32_t frames, const char *list)

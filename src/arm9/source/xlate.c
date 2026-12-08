@@ -326,7 +326,25 @@ u32 gba_xltier;
 static u32 *tier_base, tier_words, tier_used;
 #define TIER_END 0x03780000u          // WRAM-C 0x03700000 + WRAM-B 0x03740000 (256 KB each)
 u32 jita_tier_lo, jita_tier_hi;         // PC sampler (gba_video.c)
+// v128: tier moves from PC samples. The sampler (gba_video.c, 3 per DS frame)
+// puts arena pcs in a ring; the dispatcher maps them to blocks (amap: the
+// atab index + 1 of the last block that starts in each 256-byte bucket) and
+// adds SAMP_W hits. Linked blocks are never entered through the dispatcher:
+// before, their hits stayed 0 and their code stayed in main RAM.
+#ifndef ODSI_RNOSAMP
+#define SAMP_ON 1
+#else
+#define SAMP_ON 0
+#endif
+#ifndef SAMP_W
+#define SAMP_W 16
+#endif
+volatile u32 jita_samp[8], jita_samp_w;
+static u32 jita_samp_r;
+static u16 amap[A_ARENA_WORDS / 64];
+#ifndef TIER_HITS
 #define TIER_HITS 64                    // entries after translation before the move (24: 15,164 moves, 45 resets per Lazarus bench)
+#endif
 #define TIER_RESET_FRAMES 1800          // at most one tier reset per 30 s (else: no more moves until then)
 #define TIER_VEN 128                    // veneers at the tier start (2 words each)
 // "Use credit" helpers per K (tseg with add = 0), after the veneer pool, made
@@ -3722,6 +3740,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
         DC_FlushRange(cb, cn * 4);
         IC_InvalidateRange(cb, code_words * 4);
     } else {
+        if (SAMP_ON && (u32)(b - atab) < (1u << A_HASH_BITS)) amap[(u32)(cb - arena) >> 6] = (u16)(b - atab + 1);
         aused += cn;
         jita_stats.words = aused;
 #ifdef ODSI_DEV
@@ -4288,6 +4307,9 @@ static void tier_reset(void)
 __attribute__((long_call, noinline)) static void tier_move(gba_t *g, u32 key, ablock_t *b)
 {
     if (tier_words - tier_used < BLOCK_MAX_WORDS) {
+#ifdef ODSI_TNORESET
+        b->itcm = 2; return;
+#endif
         if (g->frames - tier_reset_frame < TIER_RESET_FRAMES && tier_resets) { b->itcm = 2; return; }
         tier_reset();
         tier_reset_frame = g->frames;
@@ -4419,10 +4441,31 @@ static u16 bad_gen(u32 key)
     return (u16)(rpage_gen(p) + rpage_gen(q));
 }
 
+GBA_NW __attribute__((noinline)) static void samp_promote(gba_t *g)
+{
+    u32 w = jita_samp_w;
+    if (w - jita_samp_r > 8) jita_samp_r = w - 8;
+    while (jita_samp_r != w) {
+        u32 off = jita_samp[jita_samp_r++ & 7] - (u32)(uintptr_t)arena;
+        if (off >= A_ARENA_WORDS * 4) continue;
+        for (u32 k = 0; k < 4 && k <= (off >> 8); k++) {
+            u32 i = amap[(off >> 8) - k];
+            if (!i) continue;
+            ablock_t *b = &atab[i - 1];
+            if (!b->code || b->itcm) continue;
+            const u32 *lo = (b->lent && b->lent < b->code) ? b->lent : b->code;
+            u32 a = (u32)(uintptr_t)lo - (u32)(uintptr_t)arena;
+            if (off < a || off >= a + 4u * b->nwords) continue;
+            if (!b->smc && b->hits < TIER_HITS && (b->hits += SAMP_W) >= TIER_HITS) tier_move(g, b->key, b);
+            break;
+        }
+    }
+}
 // Block for key (pc | thumb), translated when hot; NULL if none can run.
 __attribute__((section(".itcm.text.jita"), target("arm"), noinline))
 static ablock_t *get_block(gba_t *g, u32 key, bool hot)
 {
+    if (SAMP_ON && gba_xltier && tier_base && jita_samp_w != jita_samp_r) samp_promote(g);
     ablock_t *set = aset(key), *b;
     // 2-way set; set[0].mru = way used last (no entry copies: the table is
     // far larger than the D-cache, a swap cost two 44-byte moves).
@@ -4688,6 +4731,9 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
             // Until the target moves, this exit goes through the dispatcher.
 #ifndef ODSI_RNOTDEF
             if (gba_xltier && tier_base && !b->itcm && !b->smc &&
+#ifdef ODSI_TDEFSEQ
+                link_seq &&
+#endif
                 (u32)((const u32 *)link_slot - tier_base) < tier_words) { }
             else
 #endif
@@ -5008,6 +5054,7 @@ bool jita_init(gba_t *g)
     }
     if (!arena || !atab) return false;
     jita_arena_lo = arena; jita_arena_hi = arena + A_ARENA_WORDS;
+    memset(amap, 0, sizeof(amap)); jita_samp_r = jita_samp_w;
     memset(&jita_stats, 0, sizeof(jita_stats));
     xg = g;
     if (!itcm_base) {

@@ -46,12 +46,13 @@ u32 gbav_pc_lo, gbav_pc_hi;      // PCWIN lo hi: sample only in GBA frames [lo, 
 u32 gbav_pc_phase;               // PCPHASE n: pc samples only in phase n - 1 (GBA_PH_*; 0: all)
 extern char __sp_irq[];
 extern u32 *jita_arena_lo, *jita_arena_hi;
-extern u32 jita_tier_lo, jita_tier_hi;   // xlate.c (0 when the tier is off)
+extern u32 jita_tier_lo, jita_tier_hi;
+extern volatile u32 jita_samp[8], jita_samp_w;   // v128: arena pcs for tier moves (xlate.c)   // xlate.c (0 when the tier is off)
 static inline void pc_sample(void)
 {
     u32 pc = *(volatile u32 *)((uintptr_t)__sp_irq - 4) - 4;
     if (pc - 0x01000000u < 0x8000u) { gbav_pc_itcm[(pc - 0x01000000u) >> 9]++; gbav_pc_fine[(pc - 0x01000000u) >> 6]++; }
-    else if (jita_arena_lo && pc >= (u32)(uintptr_t)jita_arena_lo && pc < (u32)(uintptr_t)jita_arena_hi) { gbav_pc_arena++; gbav_pc_ar[(pc - (u32)(uintptr_t)jita_arena_lo) >> 8]++; }
+    else if (jita_arena_lo && pc >= (u32)(uintptr_t)jita_arena_lo && pc < (u32)(uintptr_t)jita_arena_hi) { gbav_pc_arena++; gbav_pc_ar[(pc - (u32)(uintptr_t)jita_arena_lo) >> 8]++; jita_samp[jita_samp_w++ & 7] = pc; }
     else if (pc >= jita_tier_lo && pc < jita_tier_hi) { gbav_pc_tier++; gbav_pc_ar[8192 + ((pc - jita_tier_lo) >> 8)]++; }
     else if (pc - 0x03700000u < 0x10000u) { gbav_pc_other++; gbav_pc_nw[(pc - 0x03700000u) >> 8]++; }
     else if ((pc >> 24) == 2) { gbav_pc_main++; if (pc - 0x02000000u < GBAV_MR_N * 256u) gbav_pc_mr[(pc - 0x02000000u) >> 8]++; }
