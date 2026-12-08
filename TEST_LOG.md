@@ -1182,3 +1182,6 @@ Interpreter causes (DSi DEV v128 + release switches XLM4A XLTIER XLMRS XLRAMCHAI
 - JL Chronicles: miss pcs 080883bd/c9 (330k misses), interp 27 %.
 v129: STR/STRB pc translated (stores pc + 12). melonDS DEV XLVERIFY Block Party 900 frames: 0 mismatches, CRC = NONE. Pre-check 8/8 EXACT. DSi 10 ROMs (all CRCs equal): Block Party 21.8 -> 24.3; others -0.6..+0.1 except FE8 60.8 -> 59.3 (code layout: run_arm/io_write16/gba_xl_io moved +20 B in NWRAM).
 v130: GBA_NW functions aligned to 32 B (I-cache lines). A/B pending.
+v130 A/B (DSi, all EXACT). AW2/FE8/Lazarus: v129 47.5/69.0/84.3, v130 47.8/71.4/85.4, v130s (seq-link off) 48.1/71.4/84.9. Alignment removes the NWRAM layout loss.
+v130 DSi (bench_v130.txt, prof_v130.tsv). 59-ROM list: 59/59 EXACT, CRCs = v128, median 41.4 (v128) -> 42.3, mean +0.34 vs v128. Top: DBZ Taiketsu [E] 34.3 -> 48.0, DBZ Taiketsu 32.0 -> 37.6, JP3 +2.5, Block Party +2.2. Worst: Colin McRae -1.2, MMZ3 -1.1.
+Bench vs v128 (all EXACT): Lazarus 84.8 -> 85.0, FireRed 101.8 -> 102.3, stress 32.6 -> 33.4, AW2 48.2 -> 47.9, gs2p 55.1 -> 55.2, FE8 71.4 -> 70.8, FE6 69.8 -> 70.2, Mother 3 86.8 -> 86.9. main = v130.
