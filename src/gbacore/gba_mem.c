@@ -352,8 +352,9 @@ GBA_HOT void gba_tick(gba_t *g, u32 cyc)
 // after each instruction (checked: state hash, tools/gbaprobe/check.sh).
 // Distance to the next change the CPU could observe by reading I/O (HBlank,
 // line end, any timer overflow). Used by the spin skip: a polling loop must
-// not jump over such a change.
-GBA_HOTREL u32 gba_obs_dist(gba_t *g)
+// not jump over such a change. v135: NWRAM (library samples: mean 0.04 %): its ITCM
+// space goes to gba_set_mode.
+GBA_NW GBA_ARMFN __attribute__((noinline)) u32 gba_obs_dist(gba_t *g)
 {
     u16 stat = IO16(g, 0x004);
     u32 d;

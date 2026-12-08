@@ -256,6 +256,11 @@ static void batch_result(const char *path, const gba_run_result_t *r)
     fprintf(f, "\nGBA_PCS_NW256");
     for (int i = 0; i < 256; i++) if (gbav_pc_nw[i]) fprintf(f, " %04x:%lu", i << 8, (unsigned long)gbav_pc_nw[i]);
     fprintf(f, "\n");
+    {   // v132: IRQs and outer-loop passes per frame
+        extern u32 gba_irq_count, gba_dbg_breaks;
+        u32 fr = r->frames ? r->frames : 1;
+        fprintf(f, "GBA_RATES irqs_pf=%lu passes_pf=%lu\n", (unsigned long)(gba_irq_count / fr), (unsigned long)(gba_dbg_breaks / fr));
+    }
     fclose(f);
 #endif
 }

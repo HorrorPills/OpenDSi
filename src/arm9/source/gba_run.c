@@ -589,6 +589,7 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
     gba_long_beat = run_long_beat;      // long BIOS calls keep the watchdog quiet
     // DSi mode: ARM9 at 134 MHz for the run (restored after).
     bool old_clock = isDSiMode() ? setCpuClock(true) : false;
+    { extern u32 gba_irq_count, gba_dbg_breaks; gba_irq_count = 0; gba_dbg_breaks = 0; }
     TRAPLOG("GBA_RUN_BEGIN", "path=%s size=%lu frames=%lu cache_slots=%d cache_kb=%d heap_top=%08lx "
             "arm9_mhz_before=%d arm9_mhz=%d core_bytes=%u core_at=%08lx",
             path, (unsigned long)size, (unsigned long)max_frames, r.slots, r.slots * 64,

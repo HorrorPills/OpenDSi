@@ -52,6 +52,7 @@ for l in open(pcs, errors='replace'):
     if cur is None: continue
     m = re.search(r'itcm_stubs=([0-9a-f]+)-([0-9a-f]+)', l)
     if m: cur['stub'] = (int(m.group(1), 16), int(m.group(2), 16))
+    if l.startswith('GBA_RATES'): cur['rates'] = dict((k, int(v)) for k, v in re.findall(r'(\w+)=(\d+)', l))
     if l.startswith('GBA_PHASES_RAW'): cur['h'] = [int(v) for v in l.split()[1:]]
     if l.startswith('GBA_PCS '):
         d = dict((k, int(v)) for k, v in re.findall(r'(\w+)=(\d+)', l))
@@ -90,7 +91,7 @@ for r in sorted(slow, key=lambda r: fps[r['idx']][0]):
 # PROFSYM=a,b,...: per-ROM share (%) of these symbols, sorted by the first.
 if os.environ.get('PROFSYM'):
     want = os.environ['PROFSYM'].split(',')
-    print('\nper ROM: ' + ' '.join(f'{w[:12]:>12s}' for w in want) + ' |  fps | name')
+    print('\nper ROM: ' + ' '.join(f'{w[:12]:>12s}' for w in want) + ' |  fps | irq/f pass/f | name')
     rows = [(r, [100 * r['c'].get(w, 0) / r['tot'] for w in want]) for r in slow]
     for r, v in sorted(rows, key=lambda x: -x[1][0]):
-        print('         ' + ' '.join(f'{x:12.1f}' for x in v) + f" | {fps[r['idx']][0]:4.1f} | {fps[r['idx']][1]}")
+        print('         ' + ' '.join(f'{x:12.1f}' for x in v) + f" | {fps[r['idx']][0]:4.1f} | {r.get('rates', {}).get('irqs_pf', -1):5d} {r.get('rates', {}).get('passes_pf', -1):6d} | {fps[r['idx']][1]}")

@@ -37,7 +37,9 @@ static int bank_of(u32 mode)
 
 // v51: NWRAM (was ITCM): the ITCM space goes to the translator stubs and the shared
 // Thumb entry/exit (v47-v50: stubs in main RAM, Lazarus 58.1 fps). Mode changes only.
-GBA_NW GBA_ARMFN __attribute__((noinline)) void gba_set_mode(gba_t *g, u32 mode)
+// v135: ITCM again (release): 2 calls per IRQ (entry, exit); cold in NWRAM after the
+// game's native code (library samples: up to 3.6 %).
+GBA_HOTREL void gba_set_mode(gba_t *g, u32 mode)
 {
     g->brk = 1;
     u32 old = g->cpsr & 0x1F;
@@ -395,10 +397,12 @@ GBA_NW static bool pc_valid(u32 pc)
     return (r == 0 && pc < 0x4000) || (r >= 2 && r <= 3) || (r >= 5 && r <= 7) || (r >= 8 && r <= 0xD);
 }
 
+extern u32 gba_irq_count;
 static void enter_irq(gba_t *g, u32 next_pc)
 {
     if (g->on_trace) { gba_fold(g); g->on_trace(g->ctx, 1, next_pc, (u32)g->cycles, g->r[13]); }
     g->epoch++;
+    gba_irq_count++;
     g->bios_last = 0xE25EF004;          // BIOS read value during an IRQ
     u32 old = cpsr_full(g);
     gba_set_mode(g, M_IRQ);
@@ -1532,8 +1536,11 @@ u32 gba_verify_steps(gba_t *g, u32 pc, bool thumb, u32 n, u32 *end_pc)
 #endif
 
 u32 gba_jit_noresume;                   // A/B: 1 = native code only after a taken branch (old)
+u32 gba_dbg_breaks;                     // outer-loop passes (breaks): GBA_BREAKS, batch column
+u32 gba_irq_count;                      // v132: IRQs taken (batch column)
 #ifdef ODSI_DEV
-u32 gba_dbg_breaks;                     // DEV: outer-loop passes (breaks), GBA_BREAKS
+u32 gba_hle_ticks, gba_hle_calls, gba_hle_steps;   // DEV: bios_irq_hle time (prof_ticks units), calls, steps
+u32 gba_hle_sync, gba_hle_zero, gba_pass_cat[8], gba_interp_bios;   // DEV: IRQ path breakdown
 #endif
 
 // Resume in native code at *pc after a break (I/O access, sync, BIOS call),
@@ -1567,7 +1574,13 @@ GBA_HOTREL static u32 jit_resume(gba_t *g, u32 *pc, bool thumb, u32 left)
 // after a taken branch, stop at brk or the instruction limit). Scenes with an IRQ per
 // scanline spent most interpreter time here (FE8: 424 k of 553 k interpreted instructions).
 u32 gba_noirqhle;                        // A/B: the interpreter runs the stub (before v93)
+// v133: in ITCM (release), ARM, -Os: the IRQ path ran it cold from NWRAM (I-cache
+// misses after the game's native code: DSi DEV Jimmy Neutron ~450 cycles per BIOS step).
+#if defined(ARM9) && !defined(ODSI_DEV) && !defined(ODSI_RIRQNW)
+__attribute__((section(".itcm.text.irqhle"), target("arm"), noinline, optimize("Os"))) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32 left)
+#else
 GBA_NW __attribute__((noinline)) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32 left)
+#endif
 {
     static const u8 rl[6] = { 0, 1, 2, 3, 12, 14 };
     u32 pc = *ppc, n = 0;
@@ -1579,6 +1592,12 @@ GBA_NW __attribute__((noinline)) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32
         case 0x128: {
             u32 start = g->r[13] - 24, a = start;
             g->r[13] = start;
+            if ((start >> 24) == 3 && ((start + 20) >> 24) == 3) {   // v134: IWRAM stack (pipe_guard: never near 0x12C)
+                for (int i = 0; i < 6; i++) {
+                    CSIM(a, 1); g->mem_writes++;
+                    *(u32a *)&g->iwram[a & 0x7FFC] = g->r[rl[i]]; gba_rmark(a); a += 4;
+                }
+            } else
             for (int i = 0; i < 6; i++) { pipe_guard(g, pc, a, 4, false); wr32(g, a, g->r[rl[i]]); a += 4; }
             GBA_CYC(g, t_data(g, start, 6, true, 0, pc));
             break;
@@ -1586,7 +1605,8 @@ GBA_NW __attribute__((noinline)) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32
         case 0x12C: g->r[0] = 0x04000000; break;
         case 0x130: g->r[14] = 0x138; break;
         case 0x134: {
-            u32 a = 0x03FFFFFC, v = rot_read32(g, pc, a);
+            u32 a = 0x03FFFFFC, v = *(const u32a *)&g->iwram[0x7FFC];   // v134: = rot_read32 (IWRAM, aligned)
+            CSIM(a, 0);
             g->r[15] = v;
             GBA_CYC(g, t_data(g, a, 1, true, 1, pc));
             npc = v & ~3u;
@@ -1595,6 +1615,9 @@ GBA_NW __attribute__((noinline)) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32
         case 0x138: {
             u32 start = g->r[13], a = start;
             g->r[13] = start + 24;
+            if ((start >> 24) == 3 && ((start + 20) >> 24) == 3) {   // v134: IWRAM stack
+                for (int i = 0; i < 6; i++) { CSIM(a, 0); g->r[rl[i]] = *(const u32a *)&g->iwram[a & 0x7FFC]; a += 4; }
+            } else
             for (int i = 0; i < 6; i++) { g->r[rl[i]] = rd32(g, pc, a); a += 4; }
             GBA_CYC(g, t_data(g, start, 6, true, 1, pc));
             break;
@@ -1602,7 +1625,7 @@ GBA_NW __attribute__((noinline)) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32
         case 0x13C: {
             u32 r = g->r[14] - 4;
             g->r[15] = r;
-            set_cpsr(g, g->spsr);                            // exception return
+            { u32 v = g->spsr; g->nzcv = v; gba_set_mode(g, v & 0x1F); g->cpsr = v; }   // exception return (= set_cpsr, inline)
             g->bios_last = 0xE55EC002;
             npc = (g->cpsr & F_T) ? r & ~1u : r & ~3u;
             break;
@@ -1614,7 +1637,15 @@ GBA_NW __attribute__((noinline)) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32
         u32 fc = t_fetch(g, pc + 8, true);
         if (taken) fc += t_branch(g, npc, g->cpsr & F_T);
         if (fc > 1) GBA_CYC(g, fc - 1);
+#ifdef ODSI_DEV
+        if (taken && g->tick_pending + g->ins_pending >= g->next_event) {
+            extern u32 gba_hle_sync; u32 t0 = g->prof_ticks ? g->prof_ticks() : 0;
+            loop_sync(g);
+            if (g->prof_ticks) gba_hle_sync += g->prof_ticks() - t0;
+        }
+#else
         if (taken && g->tick_pending + g->ins_pending >= g->next_event) loop_sync(g);
+#endif
         pc = npc; n++;
         if (g->brk || !--left) break;
     }
@@ -1668,9 +1699,7 @@ GBA_HOT void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
         // these sets g->brk. So the checks above run once per break, not
         // once per instruction (identical result, see check.sh).
         g->brk = 0;
-#ifdef ODSI_DEV
-        gba_dbg_breaks++;
-#endif
+        gba_dbg_breaks++;                               // v132: release too (batch column: passes per frame)
         g->phase = GBA_PH_INTERP;                       // sampled by the DEV phase profiler
         IPCAUSE(0);                                     // IPROF: re-entry after a break (I/O, IRQ, halt, sync)
         // After a halt step (its tick may reach the frame limit) the old
@@ -1678,6 +1707,10 @@ GBA_HOT void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
         u64 room = max_instructions - g->instructions;
         u32 left = woke ? 1 : (room > 0x7FFFFFFFu ? 0x7FFFFFFFu : (u32)room);
         const bool thumb = g->cpsr & F_T;               // only BX changes it here (sets brk)
+#ifdef ODSI_DEV
+        gba_pass_cat[pc == 0x18 ? 0 : (pc >= 0x128 && pc < 0x140) ? 1 : pc < 0x4000 ? 2 :
+                     (pc >> 24) == 3 ? (thumb ? 4 : 3) : (pc >> 24) >= 8 ? (thumb ? 6 : 5) : 7]++;
+#endif
         if (trace) {                                    // trace: one instruction per inner run
             g->on_insn(g->ctx, pc, thumb ? rd16(g, pc, pc) : rd32(g, pc, pc), cpsr_full(g));
             left = 1;
@@ -1690,7 +1723,14 @@ GBA_HOT void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
         // v93: the BIOS IRQ stub without the interpreter (entry: 0x18..0x134, return: 0x138, 0x13c).
         if (!thumb && !trace && pc < 0x140 && pc >= 0x18 && !g->pipe_n && !gba_noirqhle &&
             (pc == 0x18 || (pc >= 0x128 && !(pc & 3))) && (g->cpsr & 0x1F) == M_IRQ) {
+#ifdef ODSI_DEV
+            u32 ht0 = g->prof_ticks ? g->prof_ticks() : 0;
             u32 hn = bios_irq_hle(g, &pc, left);
+            if (g->prof_ticks) { extern u32 gba_hle_ticks, gba_hle_calls, gba_hle_steps; gba_hle_ticks += g->prof_ticks() - ht0; gba_hle_calls++; gba_hle_steps += hn; }
+            if (!hn) gba_hle_zero++;
+#else
+            u32 hn = bios_irq_hle(g, &pc, left);
+#endif
             if (hn) {
                 gba_fold(g);
                 if (g->brk || hn >= left || (g->cpsr & F_T)) continue;   // loop top: limits, IRQ, new state
@@ -1707,6 +1747,9 @@ GBA_HOT void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
         if (fw.gen != g->rom_gen) fw.lim = 0;           // a ROM page load (sets brk) may evict
         {
             rstate_t st = { pc, left, valid_block, fw, max_instructions, trace, jit };
+#ifdef ODSI_DEV
+            if (pc < 0x4000) gba_interp_bios++;
+#endif
             if (thumb) run_thumb(g, &st); else run_arm(g, &st);
             pc = st.pc;
             valid_block = st.valid_block;

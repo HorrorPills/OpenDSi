@@ -1769,6 +1769,11 @@ static bool rom_word(const gba_t *g, u32 a, u32 *out)
 
 // Short backward Thumb loop: counter or store inside = real work (run it
 // natively); else a polling loop (leave it to the interpreter's spin skip).
+#ifdef ODSI_RLOOPALL
+#define XL_LOOPALL 1                    // A/B (upper bound for S1): every short backward loop native
+#else
+#define XL_LOOPALL 0
+#endif
 #ifdef ODSI_RNOCHASE
 #define XL_NOCHASE 1
 #else
@@ -1777,6 +1782,7 @@ static bool rom_word(const gba_t *g, u32 a, u32 *out)
 static int src_pre;                     // valid units before src[0] (Thumb: halfwords, ARM: words; loop checks)
 static bool tloop_has_counter(const u16 *src, int from, int to)
 {
+    if (XL_LOOPALL) return true;
     for (int i = from; i < to; i++) {
         u16 op = src[i];
         u32 top = op >> 8;
@@ -2777,6 +2783,7 @@ __attribute__((optimize("Os"))) GBA_M4AFAST static int m4a_head(const gba_t *g, 
 // cmp r1, #159; bne): 7.5 M VCOUNT reads through the C helper in 1800 frames.
 static bool aloop_has_work(const u32 *src, int from, int to)
 {
+    if (XL_LOOPALL) return true;
     for (int i = from; i < to; i++) {
         u32 op = src[i], rd = (op >> 12) & 15, rn = (op >> 16) & 15;
         if ((op >> 28) == 0xF) return true;
@@ -4948,6 +4955,13 @@ void jita_log(void)
     }
     TRAPLOG("GBA_JITA_IO", "hit=%lu miss=%lu vcount_fast=%lu", (unsigned long)jita_stats.io_hit, (unsigned long)jita_stats.io_miss, (unsigned long)xl_vcf_n);
     { extern u32 gba_dbg_breaks; TRAPLOG("GBA_BREAKS", "outer_passes=%lu io_hit_set_brk=%lu", (unsigned long)gba_dbg_breaks, (unsigned long)xl_io_brk); }
+    { extern u32 gba_hle_ticks, gba_hle_calls, gba_hle_steps, gba_irq_count;
+      TRAPLOG("GBA_IRQHLE", "irqs=%lu calls=%lu steps=%lu ticks=%lu", (unsigned long)gba_irq_count, (unsigned long)gba_hle_calls,
+              (unsigned long)gba_hle_steps, (unsigned long)gba_hle_ticks); }
+    { extern u32 gba_hle_sync, gba_hle_zero, gba_pass_cat[8], gba_interp_bios; u32 *c = gba_pass_cat;
+      TRAPLOG("GBA_IRQPATH", "hle_sync=%lu hle_zero=%lu interp_bios=%lu pass18=%lu pass128=%lu passbios=%lu iw_arm=%lu iw_thumb=%lu rom_arm=%lu rom_thumb=%lu other=%lu",
+              (unsigned long)gba_hle_sync, (unsigned long)gba_hle_zero, (unsigned long)gba_interp_bios, (unsigned long)c[0], (unsigned long)c[1],
+              (unsigned long)c[2], (unsigned long)c[3], (unsigned long)c[4], (unsigned long)c[5], (unsigned long)c[6], (unsigned long)c[7]); }
     for (int k = 0; k < 16; k++) {                    // top I/O misses (exits from native code)
         int b = -1;
         for (int i = 0; i < 128; i++) if (iom[i].n && (b < 0 || iom[i].n > iom[b].n)) b = i;
