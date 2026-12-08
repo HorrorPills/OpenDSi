@@ -342,6 +342,11 @@ u32 jita_tier_lo, jita_tier_hi;         // PC sampler (gba_video.c)
 volatile u32 jita_samp[8], jita_samp_w;
 static u32 jita_samp_r;
 static u16 amap[A_ARENA_WORDS / 64];
+#ifdef ODSI_RNOSTRPC
+#define XL_NOSTRPC 1
+#else
+#define XL_NOSTRPC 0
+#endif
 #ifndef TIER_HITS
 #define TIER_HITS 64                    // entries after translation before the move (24: 15,164 moves, 45 resets per Lazarus bench)
 #endif
@@ -1643,7 +1648,9 @@ static int classify(u32 op, bool map)
         if (rd == 15 && L && !(op & (1 << 22)) && !(wb && rn == 15) && cond != 0xF && (cond == 0xE || !gba_xlnocabx) &&
             !(I && rm == 15) && !gba_xlnoldpc && !gba_xlnoastate)
             return K_LDST;
-        if (rd == 15 || (rn == 15 && wb) || (I && rm == 15)) return K_NO;
+        // v129: STR / STRB pc stores the instruction + 12 (ARM7TDMI). Block Party's
+        // IWRAM mixer: strge pc, [r1, #-76] (threaded dispatch, 556k refusals / 1800 frames).
+        if ((rd == 15 && (L || XL_NOSTRPC)) || (rn == 15 && wb) || (I && rm == 15)) return K_NO;
         if (L && wb && (rn == rd || (I && rm == rd))) return K_NO;
         return K_LDST;
     }
@@ -2501,6 +2508,7 @@ static void emit_mem(const rec_t *rc, bool half)
         else { E(host_op[kind] | (SB << 12)); str_g(0xE, SB, rd * 4); }
     } else {
         if (mapped(rd)) E(host_op[kind] | (hmap[rd] << 12));
+        else if (rd == 15) { ldr_const(0xE, SB, pc + 12); E(host_op[kind] | (SB << 12)); }   // v129: STR pc
         else { ldr_g(SB, rd * 4); E(host_op[kind] | (SB << 12)); }
     }
     if (wb) {

@@ -1174,3 +1174,11 @@ v128 DSi A/B. Bench AW2/FE8/Lazarus: v128 48.0/71.6/84.5 (moves 1295/1223, 1 res
 
 v128 DSi (bench_v128.txt, prof_v128.tsv). 59-ROM list: 59/59 EXACT, median 36.9 (v123) / 40.9 (v126) / 41.4 (v128), mean +2.46 vs v123. Worst: Eragon 56.6 -> 55.0, MMZ4 57.5 -> 57.1.
 Bench vs v123 (all EXACT): Lazarus 82.0 -> 84.8, FireRed 100.0 -> 101.8, stress 30.8 -> 32.6, AW2 48.7 -> 48.2, gs2p 52.4 -> 55.1, FE8 72.2 -> 71.4, FE6 67.7 -> 69.8, Mother 3 81.0 -> 86.8. AW2/FE8 within the main-RAM layout effect (v124p, logging only: -1.0/-1.8). main = v128.
+
+Interpreter causes (DSi DEV v128 + release switches XLM4A XLTIER XLMRS XLRAMCHAIN, 1800 frames). Note: DEV defaults refuse MRS and short RAM Thumb blocks; use the release switches.
+- Block Party: IWRAM mixer threaded dispatch, `strge pc, [r1, #-76]` at 030000b4 refused (bad 5): 556k refusals. -> v129.
+- Xploder (128 KB ROM): strlen over ROM past the end (open bus 0x0806xxxx): 22.9M chain ends at a miss (n0). Fix needs open-bus pages for small ROMs (rom_size used in many core paths): deferred.
+- MMBN2: Nintendo nested IRQ handler (mrs spsr; msr cpsr_fc to SYS and back; bx lr to BIOS 0x138): 375k region ends, 1.49M outer-loop passes (830 per frame). IRQ path = next structural target.
+- JL Chronicles: miss pcs 080883bd/c9 (330k misses), interp 27 %.
+v129: STR/STRB pc translated (stores pc + 12). melonDS DEV XLVERIFY Block Party 900 frames: 0 mismatches, CRC = NONE. Pre-check 8/8 EXACT. DSi 10 ROMs (all CRCs equal): Block Party 21.8 -> 24.3; others -0.6..+0.1 except FE8 60.8 -> 59.3 (code layout: run_arm/io_write16/gba_xl_io moved +20 B in NWRAM).
+v130: GBA_NW functions aligned to 32 B (I-cache lines). A/B pending.
