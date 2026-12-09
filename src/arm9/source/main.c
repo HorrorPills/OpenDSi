@@ -545,6 +545,10 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnovid;
         gba_xlnovid = 1;
     }
+    else if (!strcmp(line, "XLNOVIMM")) {                // A/B: patched immediates count as code changes (before v142)
+        extern u32 gba_xlnovimm;
+        gba_xlnovimm = 1;
+    }
     else if (!strcmp(line, "XLNOHIGH")) {                // A/B: loads above 0x0FFFFFFF leave native code (before v140)
 #ifdef ODSI_DEV
         extern u32 gba_xlnohigh;

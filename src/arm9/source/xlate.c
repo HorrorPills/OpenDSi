@@ -254,7 +254,7 @@ typedef struct {
     u16 hits;                          // entries before translation, then runs (ITCM promotion)
     u8 bad, store, itcm;               // itcm: 1 = in ITCM, 2 = no room
     u8 fixed;                          // Thumb: fixed mapping, entered via tx_entry
-    u8 pflive;                         // Game Pak code with prefetch: stubs keep the credit
+    u8 pflive;                         // bit 0: Game Pak code with prefetch (stubs keep the credit); bit 1: v142 patched immediates (RAM)
     u8 careful;                        // careful copy (key | XL_CAREFUL): a budget check before every instruction
     u32 *lent;                         // linked entry (budget check for the first segment), NULL: not linkable
     u8 mru;                            // set[0] only: way used last
@@ -365,6 +365,32 @@ static u16 amap[A_ARENA_WORDS / 64];
 static u32 *tk_n[TK_MAX + 1];
 static u32 tier_nven, tier_moved, tier_resets, tier_reset_frame;
 #define XL_SMC_MAX 8                    // translations after source changes before a block is interpreted
+// v142: patched immediates. Sound mixers rewrite the immediate of an
+// instruction in their IWRAM loop for each call (CT Special Forces 03000990:
+// mov lr, #volume): every call a new source, after XL_SMC_MAX translations
+// the interpreter (40 % of its DSi time). Words that change only in the
+// immediate of a data-processing instruction (S = 0, no pc) are marked per
+// key; the translation reads that immediate from GBA memory at run time, and
+// the source compare ignores those 12 bits. Same result as interpreting it.
+u32 gba_xlnovimm;                        // A/B XLNOVIMM: patched immediates count as code changes (before v142)
+#define XV_IMM_N 16
+static struct { u32 key; u32 m[2]; } ximm[XV_IMM_N];   // word mask per block key (first 64 words)
+static u32 ximm_next;
+static u32 xl_vm[2], xl_vstart;          // during translation: the block's mask, its first word
+static void ximm_get(u32 key, u32 *m)
+{
+    m[0] = m[1] = 0;
+    for (u32 i = 0; i < XV_IMM_N; i++) if (ximm[i].key == key) { m[0] = ximm[i].m[0]; m[1] = ximm[i].m[1]; return; }
+}
+static void ximm_put(u32 key, const u32 *m)
+{
+    for (u32 i = 0; i < XV_IMM_N; i++) if (ximm[i].key == key) { ximm[i].m[0] = m[0]; ximm[i].m[1] = m[1]; return; }
+    u32 i = ximm_next++ % XV_IMM_N;
+    ximm[i].key = key; ximm[i].m[0] = m[0]; ximm[i].m[1] = m[1];
+}
+static inline bool vbit(const u32 *m, u32 i) { return i < 64 && ((m[i >> 5] >> (i & 31)) & 1); }
+// An ARM data-processing immediate that may change only in bits 0-11.
+static inline bool vimm_ok(u32 w) { u32 opc = (w >> 21) & 15; return (w & 0x0E100000) == 0x02000000 && (w >> 28) != 0xF && !(opc >= 8 && opc <= 11) && ((w >> 12) & 15) != 15 && ((w >> 16) & 15) != 15; }
 #define XL_SMC_FRAMES 600               // sweep period: counts and marks cleared (code that changes once per scene comes back)
 static u32 smc_marked;
 #ifndef XLB_HOST
@@ -2429,6 +2455,31 @@ static void emit_dp(const rec_t *rc)
     if (wrap) cb[skip] = b_word(inv(cond), skip, cn);
 }
 
+// v142: a patched data-processing immediate: the instruction word is read
+// from GBA memory (host copy) at run time, imm = imm8 ror (2 * rot), then the
+// register form. S = 0 (no flags); rn mapped or none (MOV/MVN).
+static void emit_dp_vimm(const rec_t *rc)
+{
+    u32 op = rc->op, cond = op >> 28, opc = (op >> 21) & 15;
+    u32 rn = (op >> 16) & 15, rd = (op >> 12) & 15;
+    bool nrn = opc == 13 || opc == 15;
+    u32 skip = 0;
+    if (cond != 0xE) { skip = cn; E(0); }
+    u32 pc = rc->pc;
+    const u8 *host = (pc >> 24) == 3 ? tg->iwram + (pc & 0x7FFC) : tg->ewram + (pc & 0x3FFFC);
+    ldr_const(0xE, SA, (u32)(uintptr_t)host);
+    E(0xE59BB000);                                  // ldr r11, [r11]          (the instruction now)
+    E(0xE20BEC0F);                                  // and lr, r11, #0xF00
+    E(0xE1A0E3AE);                                  // mov lr, lr, lsr #7      (2 * rot)
+    E(0xE20BB0FF);                                  // and r11, r11, #0xFF
+    E(0xE1A0BE7B);                                  // mov r11, r11, ror lr    (the immediate)
+    u32 hn = nrn ? 0 : mapped(rn) ? hmap[rn] : (ldr_g(SB, rn * 4), SB);
+    u32 hd = mapped(rd) ? hmap[rd] : SB;
+    E(0xE0000000 | (0xEu << 28) | (op & 0x01F00000) | (hn << 16) | (hd << 12) | SA);
+    if (!mapped(rd)) str_g(0xE, SB, rd * 4);
+    if (cond != 0xE) cb[skip] = b_word(inv(cond), skip, cn);
+}
+
 static void emit_mul(const rec_t *rc)
 {
     u32 op = rc->op, cond = op >> 28;
@@ -3053,6 +3104,8 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
         if (nunits > AMAX + 1) nunits = AMAX + 1;
     }
     src_done:
+    xl_vm[0] = xl_vm[1] = 0; xl_vstart = start;
+    if (!thumb && !rom && !gba_xlnovimm) ximm_get(start, xl_vm);   // v142: patched immediates of this key
     // A careful copy only has to reach the event, which is inside the first
     // segment of the normal block: a short prefix (less arena, less eviction).
     if (xl_careful && nunits > gba_xlcarefuln) nunits = gba_xlcarefuln;
@@ -3465,6 +3518,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
             break;
         }
         case K_DP:
+            if (!thumb && (xl_vm[0] | xl_vm[1]) && vbit(xl_vm, (rc->pc - xl_vstart) >> 2)) { emit_dp_vimm(rc); break; }
             emit_dp(rc);
             if (rc->extra && cond == 0xE) tseg(rc->extra);   // shift by register: internal cycle (Thumb only in T_PF)
             break;
@@ -3742,7 +3796,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
     if (!rom) {                                                  // RAM source copy (aligned words)
         const u32 *s = (const u32 *)((uintptr_t)src & ~(uintptr_t)3);
         nsrc = (end - start + (start & 2) + 3) / 4;
-        for (u32 i = 0; i < nsrc; i++) E(s[i]);
+        for (u32 i = 0; i < nsrc; i++) E((!thumb && vbit(xl_vm, i)) ? s[i] & ~0xFFFu : s[i]);   // v142: masked immediates
         u32 p0 = rpage(start), p1 = rpage(end - 1);
         for (u32 k = 0; k < 3; k++) E(p0 + k <= p1 ? rpage_gen(p0 + k) : 0);   // page generations
     }
@@ -3769,6 +3823,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
     b->code = cb + body_at;
     b->src = cb + code_words;
     b->nsrc = (u16)(rom ? 0 : (end - start));                    // bytes to compare
+    if (!thumb && !rom && (xl_vm[0] | xl_vm[1])) b->pflive |= 2;   // v142: masked source copy (vimm_cmp)
     b->maxc = (u16)maxc;
     b->store = store;
     b->nwords = (u16)cn;
@@ -4430,6 +4485,13 @@ GBA_NW __attribute__((noinline)) static void xv_save(const ablock_t *b)
     xvar[s].key = b->key; xv_take(&xvar[s], b);
     xvar_saves++;
 }
+GBA_NW __attribute__((noinline)) static u32 vimm_cmp(u32 key, const u32 *src, const u32 *cp, u32 nw)
+{
+    u32 m[2], d = 0;
+    ximm_get(key, m);
+    for (u32 i = 0; i < nw; i++) d |= (vbit(m, i) ? src[i] & ~0xFFFu : src[i]) ^ cp[i];
+    return d;
+}
 // A saved translation of b->key made from the current source: swapped with
 // b's (b then holds it). src: the current source (word aligned).
 GBA_NW __attribute__((noinline)) static bool xv_find(ablock_t *b, const u32 *src)
@@ -4465,6 +4527,18 @@ GBA_NW __attribute__((noinline)) static int xv_miss(ablock_t *b, const u32 *src,
         u32 nw2 = (b->nsrc + ((key & 2) ? 2 : 0) + 3) / 4, np2 = rpage(pc0 + b->nsrc - 1) - p0 + 1;
         if (rm_ok && !gba_xlnowg && np2 <= 3) for (u32 k = 0; k < np2; k++) b->src[nw2 + k] = rpage_gen(p0 + k);
         return 1;
+    }
+    if (!(key & 1) && !gba_xlnovimm && b->src && (key >> 24) >= 2 && (key >> 24) <= 3) {
+        // v142: only patched immediates changed: mark them, translate again (once).
+        u32 nw = (b->nsrc + 3) / 4, m[2], add = 0, other = 0;
+        ximm_get(key & ~XL_CAREFUL, m);
+        for (u32 i = 0; i < nw; i++) {
+            u32 old = b->src[i], now = vbit(m, i) ? src[i] & ~0xFFFu : src[i];
+            if (old == now) continue;
+            if (i < 64 && ((old ^ src[i]) & ~0xFFFu) == 0 && vimm_ok(src[i])) { m[i >> 5] |= 1u << (i & 31); add++; }
+            else other++;
+        }
+        if (add && !other) { ximm_put(key & ~XL_CAREFUL, m); jita_stats.retrans++; return 0; }
     }
     jita_stats.retrans++;                                        // code changed: translate again
     xv_save(b);
@@ -4566,6 +4640,7 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
         const u32 *src = (const u32 *)((uintptr_t)src_ptr(g, pc0, &maxb) & ~(uintptr_t)3);
         const u32 *cp = b->src;
         u32 i = 0;
+        if (__builtin_expect(b->pflive & 2, 0)) { d = vimm_cmp(b->key & ~XL_CAREFUL, src, cp, nw); i = nw; }   // v142: patched immediates masked
         for (; i + 4 <= nw; i += 4)                              // 4 words per step (ldm pairs)
             d |= (src[i] ^ cp[i]) | (src[i + 1] ^ cp[i + 1]) | (src[i + 2] ^ cp[i + 2]) | (src[i + 3] ^ cp[i + 3]);
         for (; i < nw; i++) d |= src[i] ^ cp[i];
@@ -4790,7 +4865,7 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
         link_slot = NULL; link_pcw = NULL; link_arm = false; link_seq = false;
         g->xl_slot = 0;
         g->phase = GBA_PH_NATIVE;
-        g->pf_live = b->pflive;
+        g->pf_live = b->pflive & 1;
         g->xl_lo = pc & ~3u; g->xl_hi = b->nsrc ? pc + b->nsrc : pc;     // RAM block: its source range (ROM: empty)
         if (g->on_trace) g->on_trace(g->ctx, 5, pc | t, (u32)(g->cycles + g->ins_pending + tn + tx), 0);   // start cycle
 #ifdef ODSI_DEV
