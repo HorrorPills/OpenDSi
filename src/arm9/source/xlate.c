@@ -49,6 +49,7 @@ u32 gba_xlapollio;                       // A/B XLAPOLLIO: I/O polling loops als
 u32 gba_xlnoaregc;                       // A/B XLNOAREGC: polling loops with a register compare also interpreted (v110-v112)
 u32 gba_xlnosavest;                      // A/B XLNOSAVEST: 8-bit stores to 0x0E through the C I/O helper (before v108)
 u32 gba_xlnovid;                         // A/B XLNOVID: palette/VRAM/OAM accesses through the C I/O helper (before v106)
+u32 gba_xlnohigh;                        // A/B XLNOHIGH: loads above 0x0FFFFFFF leave native code (before v140)
 u32 gba_xlnoopen;                        // A/B XLNOOPEN: wide SRAM loads and BIOS/unmapped loads leave native code (before v105)
 u32 gba_xlnobuspc;                      // A/B XLNOBUSPC: native slow reads leave g->bus_pc stale (before v103)
 u32 gba_xlnoldmpc;                      // A/B XLNOLDMPC: ARM LDM with pc ends the block untranslated (before v102)
@@ -127,6 +128,7 @@ u32 gba_xlnolink, gba_xlnotime, gba_xlramchain, gba_xlnodyn, gba_xlnoloopw, gba_
 #define gba_xlnoldmpc 0
 #define gba_xlnobuspc 0
 #define gba_xlnoopen 0
+#define gba_xlnohigh 0
 #define gba_xlnovid 0
 #define gba_xlnosavest 0
 #define gba_xlnoapoll 0
@@ -644,7 +646,9 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
     default: return 0;
     }
     if (unmapped && !store) return 0;
-    if ((a & (size - 1)) && (store || (a >> 24) < 0x0E)) return 0;   // v105: unaligned: only SRAM loads here
+    // v105: unaligned: only SRAM loads here; v140: and 32-bit loads above 0x0FFFFFFF
+    // (open bus, rotated below as the interpreter's LDR does).
+    if ((a & (size - 1)) && (store || ((a >> 24) < 0x0E || ((a >> 24) >= 0x10 && (size != 4 || gba_xlnohigh))))) return 0;
     if (store && !unmapped) {
         if (rt > 9) {
 #ifdef ODSI_DEV
@@ -721,10 +725,17 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
         // far from the next event (used: r10 = instructions + extra << 16).
         u32 used = (saved[9] + (saved[9] << 16)) >> 16;
         if ((s32)g->jit_dyn_lim >> 16 < (s32)(used + XL_IO_MARGIN)) return 0;   // (M3: lim may be negative)
-    } else if ((r == 0 || r == 1) && !store && !gba_xlnoopen) {
+    } else if ((r == 0 || r == 1 || (r >= 0x10 && !gba_xlnohigh)) && !store && !gba_xlnoopen) {
         // v105: BIOS (protected: last BIOS fetch) and unmapped 0x01 (open bus
         // from bus_pc, set below): plain reads with no time in them (Justice
         // League Chronicles walks a list through such addresses, ~4,000 per frame).
+        // v140: unmapped 0x10-0xFF too (the same list walk runs on past the save
+        // region: 2.4 M interpreted passes in 600 frames). Their time is the
+        // region (r & 15) one, as t_data: the save-region margin check too.
+        if (r >= 0x10) {
+            u32 used = (saved[9] + (saved[9] << 16)) >> 16;
+            if ((s32)g->jit_dyn_lim >> 16 < (s32)(used + XL_IO_MARGIN)) return 0;
+        }
     } else if (r < 5 || r > 7) {
         return 0;
     }
@@ -739,7 +750,9 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
         g->io_reads++;                                               // as gba_read16
     } else {
         xl_sink = size == 4 ? gba_read32(g, a) : size == 2 ? gba_read16(g, a) : gba_read8(g, a);
+        if (size == 4 && (a & 3)) { u32 sh = (a & 3) * 8; xl_sink = (xl_sink >> sh) | (xl_sink << (32 - sh)); }   // as rot_read32
     }
+    r &= 15;                             // as t_data (v140: regions above 0x0F)
     u32 d = (size == 4 ? g->tn32[r] : g->tn16[r]) + (store ? 0 : 1);   // t_data: loads + 1 internal cycle
     if (g->pf_live) {                    // Game Pak code with prefetch: it reads on meanwhile
         u32 c = g->pf_c + d;
