@@ -375,7 +375,7 @@ static u32 tier_nven, tier_moved, tier_resets, tier_reset_frame;
 u32 gba_xlnovimm;                        // A/B XLNOVIMM: patched immediates count as code changes (before v142)
 #define XV_IMM_N 16
 static struct { u32 key; u32 m[2]; } ximm[XV_IMM_N];   // word mask per block key (first 64 words)
-static u32 ximm_next, ximm_n;           // ximm_n: entries used (0: no compare work)
+static u32 ximm_next;
 static u32 xl_vm[2], xl_vstart;          // during translation: the block's mask, its first word
 static inline __attribute__((always_inline)) void ximm_get(u32 key, u32 *m)
 {
@@ -386,7 +386,6 @@ static void ximm_put(u32 key, const u32 *m)
 {
     for (u32 i = 0; i < XV_IMM_N; i++) if (ximm[i].key == key) { ximm[i].m[0] = m[0]; ximm[i].m[1] = m[1]; return; }
     u32 i = ximm_next++ % XV_IMM_N;
-    if (ximm_n < XV_IMM_N) ximm_n++;
     ximm[i].key = key; ximm[i].m[0] = m[0]; ximm[i].m[1] = m[1];
 }
 static inline __attribute__((always_inline)) bool vbit(const u32 *m, u32 i) { return i < 64 && ((m[i >> 5] >> (i & 31)) & 1); }
@@ -3816,6 +3815,7 @@ GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32
         for (u32 i = 0; i < nsrc; i++) E((!thumb && vbit(xl_vm, i)) ? s[i] & ~0xFFFu : s[i]);   // v142: masked immediates
         u32 p0 = rpage(start), p1 = rpage(end - 1);
         for (u32 k = 0; k < 3; k++) E(p0 + k <= p1 ? rpage_gen(p0 + k) : 0);   // page generations
+        if (!thumb) { E(xl_vm[0]); E(xl_vm[1]); }              // v142: the immediates masked in this copy (vimm_cmp)
     }
     if (ovf && ovf_cap && nr > 16) {             // too big for one block: half the records (else: arena reset, then refused)
         int keep = xl_nmax;
@@ -4501,10 +4501,13 @@ GBA_NW __attribute__((noinline)) static void xv_save(const ablock_t *b)
     xvar[s].key = b->key; xv_take(&xvar[s], b);
     xvar_saves++;
 }
-static u32 vimm_cmp(u32 key, const u32 *src, const u32 *cp, u32 nw)
+// v142: source compare with the immediates masked that THIS copy masked
+// (its mask follows the page generations): a copy made before a word was
+// marked has that immediate as a constant in its code, so it must compare whole.
+static u32 vimm_cmp(const u32 *src, const u32 *cp, u32 nw)
 {
-    u32 m[2], d = 0;
-    ximm_get(key, m);
+    const u32 *m = cp + nw + 3;
+    u32 d = 0;
     for (u32 i = 0; i < nw; i++) d |= (vbit(m, i) ? src[i] & ~0xFFFu : src[i]) ^ cp[i];
     return d;
 }
@@ -4539,7 +4542,9 @@ GBA_NW __attribute__((noinline)) static bool xv_find(ablock_t *b, const u32 *src
 GBA_NW __attribute__((noinline)) static int xv_miss(ablock_t *b, const u32 *src, u32 pc0, u32 p0)
 {
     u32 key = b->key;
-    if ((!(key & 1) && ximm_n && !vimm_cmp(key & ~XL_CAREFUL, src, b->src, (b->nsrc + 3) / 4)) || xv_find(b, src)) {   // v142: masked immediates equal
+    u32 nwa = (b->nsrc + 3) / 4;                                 // (ARM)
+    bool vm = !(key & 1) && b->src && (b->src[nwa + 3] | b->src[nwa + 4]);
+    if ((vm && !vimm_cmp(src, b->src, nwa)) || xv_find(b, src)) {   // v142: equal but for this copy's masked immediates
         u32 nw2 = (b->nsrc + ((key & 2) ? 2 : 0) + 3) / 4, np2 = rpage(pc0 + b->nsrc - 1) - p0 + 1;
         if (rm_ok && !gba_xlnowg && np2 <= 3) for (u32 k = 0; k < np2; k++) b->src[nw2 + k] = rpage_gen(p0 + k);
         return 1;
@@ -4548,10 +4553,12 @@ GBA_NW __attribute__((noinline)) static int xv_miss(ablock_t *b, const u32 *src,
         // v142: only patched immediates changed: mark them, translate again (once).
         // Only when the saved variants fail (else: the interpreter): a few
         // values (FE6) run faster as variants with constant immediates.
-        u32 nw = (b->nsrc + 3) / 4, m[2], add = 0, other = 0;
+        u32 nw = nwa, m[2], add = 0, other = 0;
+        const u32 *bm = b->src + nw + 3;                         // masked in this copy
         ximm_get(key & ~XL_CAREFUL, m);
+        m[0] |= bm[0]; m[1] |= bm[1];
         for (u32 i = 0; i < nw; i++) {
-            u32 old = b->src[i], now = vbit(m, i) ? src[i] & ~0xFFFu : src[i];
+            u32 old = b->src[i], now = vbit(bm, i) ? src[i] & ~0xFFFu : src[i];
             if (old == now) continue;
             if (i < 64 && ((old ^ src[i]) & ~0xFFFu) == 0 && vimm_ok(src[i])) { m[i >> 5] |= 1u << (i & 31); add++; }
             else other++;
