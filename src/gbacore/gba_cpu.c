@@ -841,6 +841,20 @@ GBA_HOTREL static void fwin_fill(gba_t *g, fwin_t *w, u32 pc)   // release ITCM;
 // the true cost of each skipped pass, and one real pass always remains before
 // the next event: it overwrites rd and the flags before anything can see them.
 // Returns true when the loop has this shape (the general skip does not apply).
+// v139: the DISPSTAT / VCOUNT wait forms read only their register (registers
+// otherwise). A pass that an event came into (other epoch) is still a
+// clean measure when it took the same instructions and the same cycles as
+// the last clean pass of this loop: the next passes are the same again, so
+// the skip can start after it (was: one more measured pass per event).
+// Both forms also skip up to the event now (was: one real pass left before it).
+u32 gba_spin_noclean;                   // A/B: 1 = old rules (DSi autorun SPINNOCLEAN, probe env NOSPINCLEAN)
+static u32 spin_cpc, spin_cC;
+// No IRQ pending: an event at the loop branch (loop_sync before the check)
+// can raise one; it is taken at the next break, so no skip may come first.
+static inline bool spin_clean(gba_t *g, u32 npc, u32 C)
+{
+    return !gba_spin_noclean && C && npc == spin_cpc && C == spin_cC && !(IO16(g, 0x200) & IO16(g, 0x202) & 0x3FFF);
+}
 u32 gba_spin_notimer;                   // A/B: 1 = timer delay loops run every pass
 
 static bool spin_timer(gba_t *g, u32 npc, u64 max_instructions)
@@ -926,21 +940,26 @@ static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
     } else return false;
     if (rd == rb || rm == rb || rm == rd) return false;
     if (g->r[rb] + ((op >> 6) & 31) * 2 != 0x04000004 || g->r[rm] != 1) return false;
-    bool one = g->spin_pc == npc && g->instructions - g->spin_ins == n &&
-               (n == 3 ? g->epoch - g->spin_epoch == 1 : g->epoch - g->spin_epoch <= 1) &&   // v111 form: its pass may change nothing
-               g->mem_writes == g->spin_writes;
     u32 C = (u32)(g->cycles - g->spin_cycles);
+    bool one = g->spin_pc == npc && g->instructions - g->spin_ins == n &&
+               (n == 3 ? g->epoch - g->spin_epoch == 1 : g->epoch - g->spin_epoch <= 1 ||   // v111 form: its pass may change nothing
+                spin_clean(g, npc, C)) &&
+               g->mem_writes == g->spin_writes;
+    if (one && !gba_spin_noclean) { spin_cpc = npc; spin_cC = C; }
     g->spin_pc = npc;                                        // next pass: measured from here
     g->spin_epoch = g->epoch;
     g->spin_writes = g->mem_writes;
     g->spin_cycles = g->cycles;
     g->spin_ins = g->instructions;
     u32 t_exit = gba_vbl_dist(g, br == 0xD0FC);              // BEQ: loops while the flag is 0
+#ifdef GBA_IORHIST
+    { extern u32 gba_svb[8], gba_sck_on; if (gba_sck_on) gba_svb[!one ? 0 : !C ? 1 : !t_exit ? 2 : (g->tick_pending + 1 >= t_exit) ? 3 : (g->tick_pending + C >= g->next_event) ? 4 : 5]++; }
+#endif
     if (!one || !C || !t_exit) return true;
     u32 p = g->tick_pending;
-    if (p + 1 >= t_exit || p + 2 * C >= g->next_event) return true;
+    if (p + 1 >= t_exit || p + (gba_spin_noclean ? 2 * C : C) >= g->next_event) return true;
     u32 k = (t_exit - 1 - p) / C;                            // pass k reads before p + k*C < t_exit
-    u32 ke = (g->next_event - 1 - p) / C - 1;                // one real pass left before the event
+    u32 ke = (g->next_event - 1 - p) / C - gba_spin_noclean;   // v139: up to the event (exact; was one real pass left before it)
     if (ke < k) k = ke;
     u64 room = max_instructions - g->instructions;
     if ((u64)(k + 1) * n >= room) k = room > 2 * n ? (u32)((room - 1) / n) - 1 : 0;
@@ -976,10 +995,11 @@ GBA_NW __attribute__((noinline)) static bool spin_vcount(gba_t *g, u32 npc, u64 
     u32 cmp = rd16(g, npc, npc + 2), br = rd16(g, npc, npc + 4), c = (br >> 8) & 15;
     if ((cmp & 0xFF00) != (0x2800 | rd << 8) || (br & 0xF0FF) != 0xD0FC || c == 6 || c == 7 || c >= 0xE) return false;
     const u32 n = 3;
-    bool one = g->spin_pc == npc && g->instructions - g->spin_ins == n &&
-               g->epoch - g->spin_epoch <= 1 &&   // a VCOUNT read may not count an epoch
-               g->mem_writes == g->spin_writes;
     u32 C = (u32)(g->cycles - g->spin_cycles);
+    bool one = g->spin_pc == npc && g->instructions - g->spin_ins == n &&
+               (g->epoch - g->spin_epoch <= 1 || spin_clean(g, npc, C)) &&   // a VCOUNT read may not count an epoch
+               g->mem_writes == g->spin_writes;
+    if (one && !gba_spin_noclean) { spin_cpc = npc; spin_cC = C; }
     g->spin_pc = npc;                                        // next pass: measured from here
     g->spin_epoch = g->epoch;
     g->spin_writes = g->mem_writes;
@@ -988,9 +1008,9 @@ GBA_NW __attribute__((noinline)) static bool spin_vcount(gba_t *g, u32 npc, u64 
     u32 t_exit = gba_vcnt_dist(g, cmp & 0xFF, c);
     if (!one || !C || !t_exit) return true;
     u32 p = g->tick_pending;
-    if (p + 1 >= t_exit || p + 2 * C >= g->next_event) return true;
+    if (p + 1 >= t_exit || p + (gba_spin_noclean ? 2 * C : C) >= g->next_event) return true;
     u32 k = (t_exit - 1 - p) / C;                            // pass k reads before p + k*C < t_exit
-    u32 ke = (g->next_event - 1 - p) / C - 1;                // one real pass left before the event
+    u32 ke = (g->next_event - 1 - p) / C - gba_spin_noclean;   // v139: up to the event (exact; was one real pass left before it)
     if (ke < k) k = ke;
     u64 room = max_instructions - g->instructions;
     if ((u64)(k + 1) * n >= room) k = room > 2 * n ? (u32)((room - 1) / n) - 1 : 0;
@@ -1013,6 +1033,7 @@ GBA_NW __attribute__((noinline)) static bool spin_vcount(gba_t *g, u32 npc, u64 
 // iterations (cycles + instructions) up to just before it. Identical state.
 #ifdef GBA_IORHIST
 u32 gba_sck_pc[64], gba_sck_n[64], gba_sck_on;  // Mac probe: spin_check calls per loop address
+u32 gba_svb[8];                         // Mac probe: spin_vblank outcomes
 #endif
 u32 gba_spin_io8;                       // A/B SPINIO8: an I/O poll whose registers changed (a new VCOUNT value) keeps the old snapshot up to 8 passes (before v125)
 u32 gba_spin_old8;                      // A/B: a mismatch keeps the old snapshot up to 8 passes also when only memory changed (old)
@@ -1145,8 +1166,11 @@ static inline u32 iprof_cidx(u32 c)
     return iprof_idx(c);
 }
 u64 gba_iprof_cls[4];                                         // interpreted: 0 after a break, 1 after a native exit, 2 other
+u32 gba_iprof_pcmode;                                         // IPROFPC: only instructions after a break, bucket = their pc
 #define IPROF(p) do { gba_iprof_cls[g->iprof_cause == 0 ? 0 : (g->iprof_cause >> 28) == 1 ? 2 : 1]++;                \
-                      if (__builtin_expect(g->iprof != NULL, 0)) g->iprof[iprof_cidx(g->iprof_cause)]++; } while (0)
+                      if (__builtin_expect(g->iprof != NULL, 0)) {                                                     \
+                          if (!gba_iprof_pcmode) g->iprof[iprof_cidx(g->iprof_cause)]++;                              \
+                          else if (!g->iprof_cause) g->iprof[iprof_cidx(p)]++; } } while (0)
 #define IPCAUSE(v) (g->iprof_cause = (v))
 #else
 #define IPROF(p) do { } while (0)

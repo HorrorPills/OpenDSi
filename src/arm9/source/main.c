@@ -483,6 +483,7 @@ static void autorun_one(const char *line)
         gba_xlm4akeep = 1;
     }
     else if (!strcmp(line, "SPINIO8")) { extern u32 gba_spin_io8; gba_spin_io8 = 1; }   // A/B: I/O polls keep the old spin snapshot up to 8 passes (v124)
+    else if (!strcmp(line, "SPINNOCLEAN")) { extern u32 gba_spin_noclean; gba_spin_noclean = 1; }   // A/B: v139 clean-pass rule off
     else if (!strcmp(line, "SPINNOVCNT")) { extern u32 gba_spin_novcnt; gba_spin_novcnt = 1; }   // A/B: VCOUNT compare loops use the general skip (before v137)
     else if (!strcmp(line, "SPINOLD8")) {                // A/B: spin skip re-detection after memory-only changes as before v86
         extern u32 gba_spin_old8;
@@ -838,6 +839,11 @@ static void autorun_one(const char *line)
     else if (!strncmp(line, "XLMASK ", 7)) {
         extern u32 xl_mask;
         xl_mask = (u32)atoi(line + 7);
+    }
+    else if (!strncmp(line, "IPROFPC", 7)) {
+#ifdef ODSI_IPROF
+        extern uint32_t gba_iprof_pcmode; gba_iprof_pcmode = 1;
+#endif
     }
     else if (!strncmp(line, "IPROF ", 6)) {
         char *sp = strchr(line + 6, ' ');

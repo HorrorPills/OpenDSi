@@ -98,7 +98,7 @@ static const char *io_name(u32 off)
 static int linew_on;
 static u32 linew_n, linew_frames, linew_lastf = ~0u, linew_reg[0x2B], linew_dmaf, linew_dmareg[0x2B];
 extern u32 gba_iorh[0x200], gba_iorh_on;
-extern u32 gba_sck_pc[64], gba_sck_n[64], gba_sck_on;
+extern u32 gba_sck_pc[64], gba_sck_n[64], gba_sck_on, gba_svb[8];
 static u32 ioh_lo, ioh_hi, ioh_n[0x400], ioh_pc[0x400];  // IOHIST=lo,hi: I/O writes per register in frames [lo, hi)
 static void on_io(void *ctx, u32 addr, u32 value, int size, u32 pc)
 {
@@ -504,6 +504,7 @@ int main(int argc, char **argv)
         if (getenv("NOIRQHLE")) { extern u32 gba_noirqhle; gba_noirqhle = 1; }   // the interpreter runs the BIOS IRQ stub (old)
         if (getenv("NOVBLSKIP")) { extern u32 gba_spin_novbl; gba_spin_novbl = 1; }   // VBlank polling: general skip only
         if (getenv("NOVCNTSKIP")) { extern u32 gba_spin_novcnt; gba_spin_novcnt = 1; }   // v137: VCOUNT compare loops: general skip only
+        if (getenv("NOSPINCLEAN")) { extern u32 gba_spin_noclean; gba_spin_noclean = 1; }   // v139: clean-pass rule off
         if (getenv("M4A")) { g.jit_arm = m4a_jit; g.xl_thr = 2; }
         if (getenv("EVCHECK")) gba_evcache_check = 1;    // cached next event compared with the full computation
     }
@@ -535,6 +536,7 @@ int main(int argc, char **argv)
 #endif
     for (int i = 0; i < 64 && ioh_hi; i++)
         if (gba_sck_n[i]) printf("SPINCK pc=%08x calls=%u per_frame=%u\n", gba_sck_pc[i], gba_sck_n[i], gba_sck_n[i] / (ioh_hi - ioh_lo));
+    printf("SVB notone=%u noC=%u noexit=%u exitnear=%u eventnear=%u skip=%u\n", gba_svb[0], gba_svb[1], gba_svb[2], gba_svb[3], gba_svb[4], gba_svb[5]);
     for (u32 o = 0; o < 0x400 && ioh_hi; o += 2)
         if (gba_iorh[o >> 1]) printf("IORHIST off=%03x reg=%s reads=%u per_frame=%u\n", o, io_name(o) ? io_name(o) : "?",
                                      gba_iorh[o >> 1], gba_iorh[o >> 1] / (ioh_hi - ioh_lo));
