@@ -259,7 +259,11 @@ SECTIONS
 
     __tbss_size = __tbss_end - __tbss_start ;
 
-    __bss_vma = . ;
+    /* OpenDSi v142: the BSS on a 4 KB boundary. The .nwram load copy is
+       before it: without this, each change of NWRAM code size moved all hot
+       data (dispatch tables, page generations), and with it the D-cache
+       conflicts (FE6 -1.2 % from +0x528 bytes of code, v139 -> v142). */
+    __bss_vma = ALIGN(0x1000) ;
 
     .dtcm __dtcm_data_start :
     {
