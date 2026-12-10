@@ -526,7 +526,7 @@ static u32 xl_sink;                      // loads read it, stores write it away
 // Cycles not yet ticked before the current instruction: the interpreter's
 // pending ones, the blocks already run (g->xl_used), the running block's
 // counts (r10) and the counts its miss exit would add (not yet flushed).
-GBA_NW __attribute__((target("arm"), optimize("O2"))) static u32 xl_pending(const gba_t *g, const u32 *saved, const u32 *site)
+GBA_NWS(xl_pending) __attribute__((target("arm"), optimize("O2"))) static u32 xl_pending(const gba_t *g, const u32 *saved, const u32 *site)
 {
     u32 r10 = saved[9], p = (r10 & 0xFFFF) + (r10 >> 16), b = site[0];
     if ((b & 0xFF000000u) != 0xEA000000u) return ~0u;
@@ -543,7 +543,7 @@ GBA_NW __attribute__((target("arm"), optimize("O2"))) static u32 xl_pending(cons
 // v109: the helper stores only the site (g->bus_site); gba_bus_fix decodes it
 // when open bus is read or before translated code goes (v103 decoded it at
 // every read: -2.5 to -4.3 fps in helper-heavy games).
-GBA_NW __attribute__((target("arm"), optimize("O2"))) static u32 xl_site_pc(const u32 *site)
+GBA_NWS(xl_site_pc) __attribute__((target("arm"), optimize("O2"))) static u32 xl_site_pc(const u32 *site)
 {
     u32 b = site[0];
     if ((b & 0xFF000000u) != 0xEA000000u) return 0;
@@ -567,7 +567,7 @@ u32 xl_sgw[5];                          // DEV: v108 save gate: unknown exit, ev
 // v108: the checks of xl_io_do for a stub's native 0x0E byte access (no
 // event due at it, far from the next event); loads also set g->bus_pc (as
 // rd8). Returns 0 = the helper / interpreter. r10 = the block's counts.
-GBA_NW __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate(gba_t *g, u32 r10, const u32 *site, bool load)
+GBA_NWS(xl_save_gate) __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate(gba_t *g, u32 r10, const u32 *site, bool load)
 {
 #ifdef ODSI_DEV
     if (g->xvj_ptr) return 0;           // XLVERIFY: as xl_io_do
@@ -587,8 +587,8 @@ GBA_NW __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_g
     if (load && !gba_xlnobuspc) g->bus_site = (u32)(uintptr_t)site;
     return 1;
 }
-GBA_NW __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate_ld(gba_t *g, u32 r10, const u32 *site) { return xl_save_gate(g, r10, site, true); }
-GBA_NW __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate_st(gba_t *g, u32 r10, const u32 *site) { return xl_save_gate(g, r10, site, false); }
+GBA_NWS(xl_save_gate_ld) __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate_ld(gba_t *g, u32 r10, const u32 *site) { return xl_save_gate(g, r10, site, true); }
+GBA_NWS(xl_save_gate_st) __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate_st(gba_t *g, u32 r10, const u32 *site) { return xl_save_gate(g, r10, site, false); }
 
 // TM2CNT_H / TM3CNT_H (16-bit), enable changing (start or stop), no
 // cascade (in it or in TM3 counting TM2). Stop: the timer first advances by
@@ -645,7 +645,7 @@ static u64 xl_timer_ctl(gba_t *g, u32 off, u16 v, const u32 *saved, const u32 *s
 
 // v140: a load from unmapped 0x10-0xFF (open bus): rotated as the
 // interpreter's LDR, the time of region r & 15 (t_data). Out of line (rare).
-GBA_NW __attribute__((noinline)) static u64 xl_io_high(gba_t *g, u32 a, u32 size, const u32 *site)
+GBA_NWS(xl_io_high) __attribute__((noinline)) static u64 xl_io_high(gba_t *g, u32 a, u32 size, const u32 *site)
 {
     if (!gba_xlnobuspc) g->bus_site = (u32)(uintptr_t)site;
     u32 v = size == 4 ? gba_read32(g, a) : size == 2 ? gba_read16(g, a) : gba_read8(g, a);
@@ -824,7 +824,7 @@ static __attribute__((noinline)) void iom_note(u32 a, const u32 *site, int hit)
 #endif
 
 u64 gba_xl_io(gba_t *g, u32 a, const u32 *saved, const u32 *site);
-GBA_NW __attribute__((used, noinline, target("arm"), optimize("O2"))) u64 gba_xl_io(gba_t *g, u32 a, const u32 *saved, const u32 *site)
+GBA_NWS(gba_xl_io) __attribute__((used, noinline, target("arm"), optimize("O2"))) u64 gba_xl_io(gba_t *g, u32 a, const u32 *saved, const u32 *site)
 {
 #ifdef ODSI_DEV
     u8 brk0 = g->brk;
@@ -2988,7 +2988,7 @@ static bool aloop_reads_io(const gba_t *g, const u32 *src, u32 start, int pre, i
     return false;
 }
 
-GBA_NW static int scan(const gba_t *g, u32 start, bool thumb, bool rom, const void *src, u32 nunits, bool map)
+GBA_NWS(scan) static int scan(const gba_t *g, u32 start, bool thumb, bool rom, const void *src, u32 nunits, bool map)
 {
     int nr = 0;
     u32 maxfwd = start;
@@ -3076,7 +3076,7 @@ static u32 rec_w(const rec_t *rc)
     return w;
 }
 
-GBA_NW __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32 key, ablock_t *b, bool to_itcm)
+GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32 key, ablock_t *b, bool to_itcm)
 {
     bool thumb = key & 1;
     u32 start = key & ~1u;
@@ -4213,7 +4213,7 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
 
 // Link an exit slot to block b (once per slot: NWRAM, out of the ITCM).
 #define LENT_SEQ 6                      // v124: words of the due check at the start of every linked entry
-GBA_NW __attribute__((noinline)) static void xl_link(ablock_t *b, u32 pc, u32 t, u32 *link_slot, u32 *link_pcw, bool link_arm, bool seq)
+GBA_NWS(xl_link) __attribute__((noinline)) static void xl_link(ablock_t *b, u32 pc, u32 t, u32 *link_slot, u32 *link_pcw, bool link_arm, bool seq)
 {
     const u32 *lent = b->lent + (seq ? LENT_SEQ : 0);  // v124: a sequential exit skips the due check
     if (link_arm) {                                         // v61: ARM slot -> ARM block (not the MP2K mixer head)
@@ -4233,7 +4233,7 @@ GBA_NW __attribute__((noinline)) static void xl_link(ablock_t *b, u32 pc, u32 t,
 // v68: a block left with CPSR changed (next pc tagged with bit 0; it set brk):
 // the new state, and true when an IRQ can be taken now (the chain stops; the
 // interpreter's outer loop takes it, as after an interpreted CPSR write).
-GBA_NW __attribute__((noinline)) static bool xl_cpsr_changed(gba_t *g, u32 *t)
+GBA_NWS(xl_cpsr_changed) __attribute__((noinline)) static bool xl_cpsr_changed(gba_t *g, u32 *t)
 {
     g->brk = 1;                                             // as the interpreter's BX / MSR: leave its inner loop
     *t = (g->cpsr >> 5) & 1;
@@ -4459,7 +4459,7 @@ u32 jita_block_at(u32 h, u32 *start)
 // Every XL_SMC_FRAMES frames (gba_run.c on_frame): self-modifying-code counts
 // and marks cleared; a marked block counts up to XL_HOT again, then is
 // translated (and marked again if it still changes).
-GBA_NW void jita_smc_sweep(gba_t *g)
+GBA_NWS(jita_smc_sweep) void jita_smc_sweep(gba_t *g)
 {
     if (!jita_m4a_found && !gba_xlm4akeep && jita_m4a_on) {   // v47: no MP2K mixer loop in this run
         jita_m4a_on = 0;
@@ -4488,7 +4488,7 @@ static inline void xv_take(ablock_t *to, const ablock_t *from)
     to->careful = from->careful; to->lent = from->lent; to->nwords = from->nwords;
 }
 // Keep b's current translation (before it is replaced or dropped).
-GBA_NW __attribute__((noinline)) static void xv_save(const ablock_t *b)
+GBA_NWS(xv_save) __attribute__((noinline)) static void xv_save(const ablock_t *b)
 {
     // v65: ARM RAM blocks with a linked entry too (v61-v64 refused them: every
     // patch of a self-modifying mixer was a new translation, then the
@@ -4513,7 +4513,7 @@ static u32 vimm_cmp(const u32 *src, const u32 *cp, u32 nw)
 }
 // A saved translation of b->key made from the current source: swapped with
 // b's (b then holds it). src: the current source (word aligned).
-GBA_NW __attribute__((noinline)) static bool xv_find(ablock_t *b, const u32 *src)
+GBA_NWS(xv_find) __attribute__((noinline)) static bool xv_find(ablock_t *b, const u32 *src)
 {
     if (gba_xlnovar) return false;
     u32 key = b->key;
@@ -4539,7 +4539,7 @@ GBA_NW __attribute__((noinline)) static bool xv_find(ablock_t *b, const u32 *src
 // after XL_SMC_MAX new translations in a sweep period the interpreter runs
 // it (RAM and ARM blocks are no link targets: always entered through
 // get_block); 0: translate again (the old translation is saved).
-GBA_NW __attribute__((noinline)) static int xv_miss(ablock_t *b, const u32 *src, u32 pc0, u32 p0)
+GBA_NWS(xv_miss) __attribute__((noinline)) static int xv_miss(ablock_t *b, const u32 *src, u32 pc0, u32 p0)
 {
     u32 key = b->key;
     u32 nwa = (b->nsrc + 3) / 4;                                 // (ARM)
@@ -4586,7 +4586,7 @@ static u16 bad_gen(u32 key)
     return (u16)(rpage_gen(p) + rpage_gen(q));
 }
 
-GBA_NW __attribute__((noinline)) static void samp_promote(gba_t *g)
+GBA_NWS(samp_promote) __attribute__((noinline)) static void samp_promote(gba_t *g)
 {
     u32 w = jita_samp_w;
     if (w - jita_samp_r > 8) jita_samp_r = w - 8;

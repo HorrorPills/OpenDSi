@@ -20,6 +20,8 @@ typedef struct {
 
 // Runs the GBA core for max_frames frames, no input (test runs; B stops).
 // Returns true when the frame limit was reached without a fault.
+extern char gba_state_file[128];
+extern uint32_t gba_measure_from;   // autorun MEASURE n     // savestate for the next run ("": none)
 bool gba_run_probe(const char *path, uint32_t max_frames, int save_type, gba_run_result_t *out);
 
 // Plays a game: DS buttons -> GBA buttons, <rom>.sav loaded and written back

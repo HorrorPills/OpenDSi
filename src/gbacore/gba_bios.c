@@ -262,6 +262,7 @@ static s32 bios_atan_r(s32 i, s32 *r1, s32 *r3)
     return mul32(i, b) >> 16;
 }
 static s32 atan_r1, atan_r3;             // registers the last bios_atan left
+GBA_NWTAIL void *gba_atan_state(u32 i, u32 *n) { *n = 4; return i ? (void *)&atan_r3 : (void *)&atan_r1; }   // savestate (gba_state.c)
 static s32 bios_atan(s32 i) { return bios_atan_r(i, &atan_r1, &atan_r3); }
 static s32 div32(s32 n, s32 d) { return (n == (s32)0x80000000 && d == -1) ? n : n / d; }
 

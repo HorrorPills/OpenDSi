@@ -47,7 +47,7 @@ static u32 psg_notes, psg_cmds;
 #define PSG_BUF_NOISE  (32 + PSG_NOISE7_LEN + 4)            // word aligned
 #define PSG_BUF_SIZE   (PSG_BUF_NOISE + PSG_NOISE15_LEN)
 
-GBA_NW static void psg_send(const psg_out_t out[4])
+GBA_NWS(psg_send) static void psg_send(const psg_out_t out[4])
 {
     odsi_mbox_t *m = ODSI_MBOX;
     for (int c = 0; c < 4; c++) {
@@ -165,7 +165,7 @@ static void start(void)
             m->snd_vol[0], m->snd_vol[1], m->snd_pan[0], m->snd_pan[1]);
 }
 
-GBA_NW void gbaa_sample(void *ctx, int ch, s8 v)
+GBA_NWS(gbaa_sample) void gbaa_sample(void *ctx, int ch, s8 v)
 {
     (void)ctx;
     if (!started) {

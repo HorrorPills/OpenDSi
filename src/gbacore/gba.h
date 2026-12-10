@@ -40,9 +40,17 @@
 #else
 #define GBA_NW __attribute__((section(".nwram.text")))
 #endif
+// v144: one section per NWRAM function: the linker script pins each one in
+// its own slot (src/tools/hotlayout.py), so a change in one cannot move the others.
+#define GBA_NWS(f) __attribute__((section(".nwram.text." #f), aligned(32)))
+#define GBA_NWTAIL __attribute__((section(".nwtail"), aligned(32)))   // v144: NWRAM, after all GBA_NW code (see odsi_arm9.ld)
+#define GBA_COLD __attribute__((section(".coldtail"), noinline))      // v144: cold main-RAM code, fixed area at the end of .text
 #define GBA_ARMFN __attribute__((target("arm")))   // ARM code (faster per instruction than Thumb)
 #else
 #define GBA_NW
+#define GBA_NWS(f)
+#define GBA_NWTAIL
+#define GBA_COLD
 #define GBA_ARMFN
 #define GBA_HOTREL
 #define GBA_M4AFAST
@@ -287,6 +295,18 @@ u32 gba_m4a_fast(gba_t *g, u32 pc, int at, u32 avail, u32 left, u32 *n, u32 *x);
 void gba_rtc_reset(gba_t *g);                // from gba_reset
 void gba_eeprom_reset(void);                 // from gba_reset (save type EEPROM)
 void gba_dma_reset(void);                    // from gba_reset: DMA latches
+// Savestates (gba_state.c). Same format on the host and the DSi (fields one
+// by one, little-endian; no pointers). Save after gba_run returned; load
+// after gba_reset with the same ROM, before the translator runs any code.
+#define GBA_STATE_MAX (GBA_EWRAM_SIZE + GBA_IWRAM_SIZE + GBA_VRAM_SIZE + GBA_SRAM_SIZE + 8 * 1024)
+u32 gba_state_save(const gba_t *g, u8 *out, u32 cap);        // bytes written, 0: too small
+int gba_state_load(gba_t *g, const u8 *in, u32 n);          // 0 ok; < 0: bad file, other ROM, other version
+int gba_state_load_fn(gba_t *g, u32 (*rd)(void *ctx, void *dst, u32 n), void *ctx);   // the same, from a stream
+u32 gba_rom_id(gba_t *g);                                    // CRC of the ROM header (0xA0-0xBF): which ROM a state is for
+void *gba_dma_state(u32 *n);
+void *gba_eeprom_state(u32 *n);
+void *gba_spin_state(u32 i, u32 *n);
+void *gba_atan_state(u32 i, u32 *n);
 void gba_rtc_write(gba_t *g, u32 a, u16 v);  // port write (0x080000C4-C9)
 void gba_rtc_patch(gba_t *g, u8 *page0);     // port values into a (re)loaded ROM page 0
 u8 *gba_rom_page0(gba_t *g);                 // ROM page 0 (loads it)

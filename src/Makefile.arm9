@@ -189,7 +189,7 @@ DEPS		:= $(OBJS:.o=.d)
 
 all: $(ELF)
 
-$(ELF): $(OBJS)
+$(ELF): $(OBJS) arm9/ld/odsi_arm9.ld
 	@echo "  LD.9    $@"
 	$(V)$(LD) -o $@ $(OBJS) $(LDFLAGS)
 

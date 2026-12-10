@@ -46,7 +46,7 @@ static u32 crc32_words(const u32 *w, int n)
 }
 
 // Is the loop at IWRAM address o (its outer head)?
-GBA_NW bool gba_m4a_at(const gba_t *g, u32 o)
+GBA_NWS(gba_m4a_at) bool gba_m4a_at(const gba_t *g, u32 o)
 {
     if ((o >> 24) != 3 || (o & 3)) return false;
     u32 off = o & 0x7FFF;
@@ -92,7 +92,7 @@ static inline u32 mul_m(u32 v)
     return 4u - ((u32)__builtin_clz(v | 0xFF) >> 3);
 }
 
-GBA_NW static inline u32 sub_flags(u32 a, u32 b)          // NZCV of a - b
+GBA_NWS(sub_flags) static inline u32 sub_flags(u32 a, u32 b)          // NZCV of a - b
 {
     u32 r = a - b;
     return (r & 0x80000000u) | (r == 0 ? 0x40000000u : 0) | (a >= b ? 0x20000000u : 0)

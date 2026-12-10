@@ -73,7 +73,7 @@ static void set_cpsr(gba_t *g, u32 v)
 // v68: MSR CPSR from translated code (xlate.c), exactly as the
 // interpreter's MSR: field mask, user-mode limit, set_cpsr (banks, brk).
 // The caller stored the GBA registers and flags in g first.
-GBA_NW GBA_ARMFN __attribute__((noinline)) void gba_msr_cpsr(gba_t *g, u32 v, u32 op)
+GBA_NWS(gba_msr_cpsr) GBA_ARMFN __attribute__((noinline)) void gba_msr_cpsr(gba_t *g, u32 v, u32 op)
 {
     u32 mask = 0;
     if (op & (1 << 16)) mask |= 0x000000FF;
@@ -155,7 +155,7 @@ static void cond_lut_init(void)
         }
 }
 
-GBA_NW static inline u32 cond_ok(u32 cpsr, u32 c) { return (cond_lut[c] >> (cpsr >> 28)) & 1; }
+GBA_NWS(cond_ok) static inline u32 cond_ok(u32 cpsr, u32 c) { return (cond_lut[c] >> (cpsr >> 28)) & 1; }
 
 __attribute__((unused)) static inline u32 cond_ok_slow(u32 cpsr, u32 c)
 {
@@ -172,7 +172,7 @@ __attribute__((unused)) static inline u32 cond_ok_slow(u32 cpsr, u32 c)
     }
 }
 
-GBA_NW static inline void set_nz(gba_t *g, u32 r)
+GBA_NWS(set_nz) static inline void set_nz(gba_t *g, u32 r)
 {
     g->nzcv = (g->nzcv & ~(F_N | F_Z)) | (r & F_N) | (r ? 0 : F_Z);
 }
@@ -254,7 +254,7 @@ void gba_cachesim(u32 a, int w);        // Mac probe only: DSi D-cache model (to
 #define CSIM(a, w) ((void)0)
 #endif
 
-GBA_NW static inline u32 rd32(gba_t *g, u32 pc, u32 a)
+GBA_NWS(rd32) static inline u32 rd32(gba_t *g, u32 pc, u32 a)
 {
     CSIM(a, 0);
     u32 ua = a;                         // unaligned: save bus byte lane
@@ -272,7 +272,7 @@ GBA_NW static inline u32 rd32(gba_t *g, u32 pc, u32 a)
     return gba_read32(g, ua);
 }
 
-GBA_NW static inline u32 rd16(gba_t *g, u32 pc, u32 a)
+GBA_NWS(rd16) static inline u32 rd16(gba_t *g, u32 pc, u32 a)
 {
     CSIM(a, 0);
     u32 ua = a;                         // unaligned: save bus byte lane
@@ -290,7 +290,7 @@ GBA_NW static inline u32 rd16(gba_t *g, u32 pc, u32 a)
     return gba_read16(g, ua);
 }
 
-GBA_NW static inline u32 rd8(gba_t *g, u32 pc, u32 a)
+GBA_NWS(rd8) static inline u32 rd8(gba_t *g, u32 pc, u32 a)
 {
     CSIM(a, 0);
     switch (a >> 24) {
@@ -301,7 +301,7 @@ GBA_NW static inline u32 rd8(gba_t *g, u32 pc, u32 a)
     return gba_read8(g, a);
 }
 
-GBA_NW static inline void wr32(gba_t *g, u32 a, u32 v)
+GBA_NWS(wr32) static inline void wr32(gba_t *g, u32 a, u32 v)
 {
     CSIM(a, 1);
     g->mem_writes++;
@@ -314,7 +314,7 @@ GBA_NW static inline void wr32(gba_t *g, u32 a, u32 v)
     gba_write32(g, ua, v);
 }
 
-GBA_NW static inline void wr16(gba_t *g, u32 a, u32 v)
+GBA_NWS(wr16) static inline void wr16(gba_t *g, u32 a, u32 v)
 {
     CSIM(a, 1);
     g->mem_writes++;
@@ -327,7 +327,7 @@ GBA_NW static inline void wr16(gba_t *g, u32 a, u32 v)
     gba_write16(g, ua, (u16)v);
 }
 
-GBA_NW static inline void wr8(gba_t *g, u32 a, u32 v)
+GBA_NWS(wr8) static inline void wr8(gba_t *g, u32 a, u32 v)
 {
     CSIM(a, 1);
     g->mem_writes++;
@@ -390,7 +390,7 @@ static void stop(gba_t *g, stop_t why, u32 pc, u32 op, const char *text)
     snprintf(g->stop_text, sizeof(g->stop_text), "%s", text);
 }
 
-GBA_NW static bool pc_valid(u32 pc)
+GBA_NWS(pc_valid) static bool pc_valid(u32 pc)
 {
     u32 r = pc >> 24;
     // Code may run from BIOS, EWRAM, IWRAM, PAL, VRAM, OAM and ROM.
@@ -849,6 +849,7 @@ GBA_HOTREL static void fwin_fill(gba_t *g, fwin_t *w, u32 pc)   // release ITCM;
 // Both forms also skip up to the event now (was: one real pass left before it).
 u32 gba_spin_noclean;                   // A/B: 1 = old rules (DSi autorun SPINNOCLEAN, probe env NOSPINCLEAN)
 static u32 spin_cpc, spin_cC;
+GBA_NWTAIL void *gba_spin_state(u32 i, u32 *n) { *n = 4; return i ? &spin_cC : &spin_cpc; }   // savestate (gba_state.c)
 // No IRQ pending: an event at the loop branch (loop_sync before the check)
 // can raise one; it is taken at the next break, so no skip may come first.
 static inline bool spin_clean(gba_t *g, u32 npc, u32 C)
@@ -985,7 +986,7 @@ static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
 u32 gba_vcnt_skips;                     // passes skipped by spin_vcount (probe statistic)
 u32 gba_spin_novcnt;                    // A/B: VCOUNT compare loops use the general skip only (old)
 u32 gba_vcnt_dist(gba_t *g, u32 k, u32 c);   // gba_mem.c
-GBA_NW __attribute__((noinline)) static bool spin_vcount(gba_t *g, u32 npc, u64 max_instructions)
+GBA_NWS(spin_vcount) __attribute__((noinline)) static bool spin_vcount(gba_t *g, u32 npc, u64 max_instructions)
 {
     if (!(g->cpsr & F_T) || gba_spin_novcnt) return false;
     u32 op = rd16(g, npc, npc);
@@ -1038,7 +1039,7 @@ u32 gba_svb[8];                         // Mac probe: spin_vblank outcomes
 #endif
 u32 gba_spin_io8;                       // A/B SPINIO8: an I/O poll whose registers changed (a new VCOUNT value) keeps the old snapshot up to 8 passes (before v125)
 u32 gba_spin_old8;                      // A/B: a mismatch keeps the old snapshot up to 8 passes also when only memory changed (old)
-GBA_NW GBA_WARM static void spin_check(gba_t *g, u32 npc, u64 max_instructions)
+GBA_NWS(spin_check) GBA_WARM static void spin_check(gba_t *g, u32 npc, u64 max_instructions)
 {
 #ifdef GBA_IORHIST
     if (gba_sck_on) for (int i = 0; i < 64; i++) if (gba_sck_pc[i] == npc || !gba_sck_n[i]) { gba_sck_pc[i] = npc; gba_sck_n[i]++; break; }
@@ -1502,7 +1503,7 @@ fn_out:
 #ifdef ARM9
 __attribute__((target("arm"), noinline))
 #endif
-GBA_NW static void run_arm(gba_t *g, rstate_t *st)
+GBA_NWS(run_arm) static void run_arm(gba_t *g, rstate_t *st)
 {
     u32 pc = st->pc, left = st->left, valid_block = st->valid_block;
     fwin_t fw = st->fw;
@@ -1658,7 +1659,7 @@ u32 gba_noirqhle;                        // A/B: the interpreter runs the stub (
 #if defined(ARM9) && !defined(ODSI_DEV) && !defined(ODSI_RIRQNW)
 __attribute__((section(".itcm.text.irqhle"), target("arm"), noinline, optimize("Os"))) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32 left)
 #else
-GBA_NW __attribute__((noinline)) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32 left)
+GBA_NWS(bios_irq_hle) __attribute__((noinline)) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32 left)
 #endif
 {
     static const u8 rl[6] = { 0, 1, 2, 3, 12, 14 };

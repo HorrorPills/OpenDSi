@@ -215,6 +215,7 @@ static bool afterrun_reboot;
 #define BATCH_POS ODSI_DIR "/batch.pos"
 #define BATCH_OUT ODSI_DIR "/logs/batch.tsv"
 static int batch_idx = -1;
+static bool batch_loop;                 // BATCH1: all ROMs in one boot
 static char (*autorun_lines)[256];
 static int autorun_n;
 static void batch_result(const char *path, const gba_run_result_t *r)
@@ -305,6 +306,49 @@ found:
     afterrun_restart(false);                                 // header check failed etc.: next ROM
 }
 
+// Autorun BATCH1 <frames> <list>: the library test in ONE boot (BATCH: one
+// ROM per boot, ~60 s of reboot, Wi-Fi join and file checks per ROM). A list
+// line: "path" or "path<TAB>savestate<TAB>end frame" (the run loads the state,
+// measures from its frame to the end frame). The radio stays off from the
+// first run to the end (a rejoin right after a run froze the ARM7 before);
+// then one reboot: the Mac pulls logs/batch.tsv. batch.pos advances before
+// each run and autorun.txt keeps this line: after a hang (watchdog restart)
+// the batch goes on with the next ROM.
+GBA_COLD static void batch_all(uint32_t frames, const char *list)
+{
+    batch_loop = true;
+    FILE *f = fopen(ODSI_DIR "/autorun.txt", "w");          // a restart goes on with this batch
+    if (f) { for (int k = 0; k < autorun_n; k++) fprintf(f, "%s\n", autorun_lines[k]); fclose(f); }
+    for (;;) {
+        int pos = 0;
+        f = fopen(BATCH_POS, "r");
+        if (f) { if (fscanf(f, "%d", &pos) != 1) pos = 0; fclose(f); }
+        char line[400] = "";
+        FILE *l = fopen(list, "r");
+        bool found = false;
+        for (int i = 0; l && i <= pos && fgets(line, sizeof(line), l); i++) if (i == pos) found = true;
+        if (l) fclose(l);
+        if (!found) break;
+        for (size_t k = strlen(line); k && (line[k - 1] == '\n' || line[k - 1] == '\r');) line[--k] = 0;
+        f = fopen(BATCH_POS, "w");
+        if (f) { fprintf(f, "%d\n", pos + 1); fclose(f); }
+        char *st = strchr(line, '\t'), *ef = NULL;
+        if (st) { *st++ = 0; ef = strchr(st, '\t'); if (ef) *ef++ = 0; }
+        snprintf(gba_state_file, sizeof(gba_state_file), "%s", st ? st : "");
+        uint32_t end = ef ? (uint32_t)atoi(ef) : frames;
+        BOOTLOG("BATCH_ITEM", "idx=%d path=%s state=%s end=%lu", pos, line, gba_state_file, (unsigned long)end);
+        tm_flush();
+        batch_idx = pos;
+        run_gba(line, false, end);
+        gba_state_file[0] = 0;
+    }
+    remove(BATCH_POS);
+    remove(ODSI_DIR "/autorun.txt");                          // done: the next boot is a normal one
+    BOOTLOG("BATCH_DONE", "one_boot=1");
+    batch_loop = false;
+    afterrun_restart(true);                                   // fresh boot: Wi-Fi join, the Mac pulls the results
+}
+
 static void afterrun_restart(bool ok)
 {
     BOOTLOG("AFTERRUN", "reboot ok=%d", ok);
@@ -350,6 +394,7 @@ static void run_gba_inner(const char *path, bool examine_only, uint32_t frames)
         if (play_wifi_off) net_pause();                 // no Wi-Fi next to SD reads (ARM7 freeze class)
         ok = gba_run_probe(path, frames, st, &r);
         if (batch_idx >= 0) batch_result(path, &r);
+        if (batch_loop) return;                         // BATCH1: radio stays off, next ROM in this boot
         if (afterrun_reboot) afterrun_restart(ok);      // test runs: restart, no radio rejoin (does not return)
         net_resume();
     } else {                                            // play
@@ -923,6 +968,18 @@ static void autorun_one(const char *line)
         static char ks[256];
         snprintf(ks, sizeof(ks), "%s", line + 5);
         gba_key_script = ks;
+    }
+    else if (!strcmp(line, "V144OFF")) {                // A/B: v144 line tables + display DMA off (release too)
+        extern uint32_t gbav_lnold, gba_dmadisp_off;
+        gbav_lnold = 1; gba_dmadisp_off = 1;
+    }
+    else if (!strcmp(line, "LNOLD")) { extern uint32_t gbav_lnold; gbav_lnold = 1; }          // A/B: v143 line tables only
+    else if (!strcmp(line, "DISPOFF")) { extern uint32_t gba_dmadisp_off; gba_dmadisp_off = 1; } // A/B: display DMA off only
+    else if (!strncmp(line, "MEASURE ", 8))            // fps from GBA frame n (release too)
+        gba_measure_from = (uint32_t)atoi(line + 8);
+    else if (!strncmp(line, "BATCH1 ", 7)) {            // BATCH1 <frames> <list path>: all ROMs in one boot (release too)
+        char *sp = strchr(line + 7, ' ');
+        if (sp) batch_all((uint32_t)atoi(line + 7), sp + 1);
     }
     else if (!strncmp(line, "BATCH ", 6)) {             // BATCH <frames> <list path> (release too)
         char *sp = strchr(line + 6, ' ');

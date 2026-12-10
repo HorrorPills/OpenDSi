@@ -98,6 +98,42 @@ SECTIONS
 
     .text :   /* ALIGN (4): */
     {
+        /* HOT_MAIN_BEGIN (src/tools/hotlayout.py: do not edit by hand) */
+        __hot_main_start = .;
+        . = ALIGN(32); __hm_0 = .; *libgcc.a:_udivsi3.o(.text) . = MAX(., __hm_0 + 0x240);
+        . = ALIGN(32); __hm_1 = .; *libgcc.a:_divsi3.o(.text) . = MAX(., __hm_1 + 0x280);
+        . = ALIGN(32); __hm_2 = .; *libgcc.a:_udivmoddi4.o(.text) . = MAX(., __hm_2 + 0x1e0);
+        . = ALIGN(32); __hm_3 = .; *(.text.gbaa_frame) . = MAX(., __hm_3 + 0x360);
+        . = ALIGN(32); __hm_4 = .; *(.text.rd32) . = MAX(., __hm_4 + 0x60);
+        . = ALIGN(32); __hm_5 = .; *(.text.page_miss) . = MAX(., __hm_5 + 0x140);
+        . = ALIGN(32); __hm_6 = .; *(.text.script_keys) . = MAX(., __hm_6 + 0x300);
+        . = ALIGN(32); __hm_7 = .; *(.text.on_frame_body) . = MAX(., __hm_7 + 0x320);
+        . = ALIGN(32); __hm_8 = .; *(.text.psg_frame) . = MAX(., __hm_8 + 0x460);
+        . = ALIGN(32); __hm_9 = .; *(.text.gbav_stop) . = MAX(., __hm_9 + 0xc0);
+        . = ALIGN(32); __hm_10 = .; *(.text.E) . = MAX(., __hm_10 + 0xa0);
+        . = ALIGN(32); __hm_11 = .; *(.text.classify) . = MAX(., __hm_11 + 0x420);
+        . = ALIGN(32); __hm_12 = .; *(.text.rom_thumb) . = MAX(., __hm_12 + 0xa0);
+        . = ALIGN(32); __hm_13 = .; *(.text.slots_evict) . = MAX(., __hm_13 + 0x100);
+        . = ALIGN(32); __hm_14 = .; *(.text.bad_gen) . = MAX(., __hm_14 + 0x80);
+        . = ALIGN(32); __hm_15 = .; *(.text.xl_timer_ctl) . = MAX(., __hm_15 + 0x180);
+        . = ALIGN(32); __hm_16 = .; *(.text.reach) . = MAX(., __hm_16 + 0xe0);
+        . = ALIGN(32); __hm_17 = .; *(.text.cart_read16) . = MAX(., __hm_17 + 0xc0);
+        . = ALIGN(32); __hm_18 = .; *(.text.plain_span) . = MAX(., __hm_18 + 0x160);
+        . = ALIGN(32); __hm_19 = .; *(.text.do_swi) . = MAX(., __hm_19 + 0x120);
+        . = ALIGN(32); __hm_20 = .; *(.text.rot_read32) . = MAX(., __hm_20 + 0x100);
+        . = ALIGN(32); __hm_21 = .; *(.text.lz77) . = MAX(., __hm_21 + 0x320);
+        . = ALIGN(32); __hm_22 = .; *(.text.gba_hle_swi) . = MAX(., __hm_22 + 0xe20);
+        . = ALIGN(32); __hm_23 = .; *(.text.cothread_yield_irq) . = MAX(., __hm_23 + 0xe0);
+        . = ALIGN(32); __hm_24 = .; *(.text.cothread_start) . = MAX(., __hm_24 + 0x1a0);
+        . = ALIGN(32); __hm_25 = .; *(.text.timerStart) . = MAX(., __hm_25 + 0xa0);
+        . = ALIGN(32); __hm_26 = .; *(.text.timerStop) . = MAX(., __hm_26 + 0x80);
+        . = ALIGN(32); __hm_27 = .; *(.text.cpuStartTiming) . = MAX(., __hm_27 + 0xa0);
+        . = ALIGN(32); __hm_28 = .; *(.text.cpuGetTiming) . = MAX(., __hm_28 + 0x80);
+        . = ALIGN(32); __hm_29 = .; *(.text.irqSet) . = MAX(., __hm_29 + 0xe0);
+        . = ALIGN(32); __hm_30 = .; *(.text.strtoul) . = MAX(., __hm_30 + 0x180);
+        . = ALIGN(32);
+        __hot_main_end = .;
+        /* HOT_MAIN_END */
         *(EXCLUDE_FILE(*.itcm* *.twl*) .text)
         *(EXCLUDE_FILE(*.itcm* *.twl*) .stub)
         *(EXCLUDE_FILE(*.itcm* *.twl*) .text.*)
@@ -107,7 +143,16 @@ SECTIONS
         *(.glue_7)
         *(.glue_7t)
         . = ALIGN(4);  /* REQUIRED. LD is flaky without it. */
+        /* OpenDSi v144: cold main-RAM code (GBA_COLD: tests, savestates) in a
+           fixed 4 KB area at the end: new cold code does not move the hot code
+           before it, and all after it moves by exactly 4 KB (same cache sets). */
+        __cold_start = .;
+        *(.coldtail)
+        . = ALIGN(4);
+        __cold_end = .;
+        . = __cold_start + 0x1000;
     } >ewram :main = 0xff
+    ASSERT(__cold_end <= __cold_start + 0x1000, "OpenDSi: .coldtail is over 4 KB (raise the area by 4 KB)")
 
     .fini           :
     {
@@ -242,11 +287,75 @@ SECTIONS
     .nwram :
     {
         __nwram_start = ABSOLUTE(.);
+        /* NW_BEGIN (src/tools/hotlayout.py: do not edit by hand) */
+        . = ALIGN(32); __nw_0 = .; *(.nwram.text.odsi_xl_io) . = MAX(., __nw_0 + 0xc0);
+        . = ALIGN(32); __nw_1 = .; *(.nwram.text.psg_send) . = MAX(., __nw_1 + 0xc0);
+        . = ALIGN(32); __nw_2 = .; *(.nwram.text.gbaa_sample) . = MAX(., __nw_2 + 0x280);
+        . = ALIGN(32); __nw_3 = .; *(.nwram.text.on_io) . = MAX(., __nw_3 + 0xc0);
+        . = ALIGN(32); __nw_4 = .; *(.nwram.text.on_frame) . = MAX(., __nw_4 + 0x80);
+        . = ALIGN(32); __nw_5 = .; *(.nwram.text.stage_tiles) . = MAX(., __nw_5 + 0x340);
+        . = ALIGN(32); __nw_6 = .; *(.nwram.text.gbav_present) . = MAX(., __nw_6 + 0x3c0);
+        . = ALIGN(32); __nw_7 = .; *(.nwram.text.xl_pending) . = MAX(., __nw_7 + 0xe0);
+        . = ALIGN(32); __nw_8 = .; *(.nwram.text.xl_site_pc) . = MAX(., __nw_8 + 0x100);
+        . = ALIGN(32); __nw_9 = .; *(.nwram.text.xl_link) . = MAX(., __nw_9 + 0x100);
+        . = ALIGN(32); __nw_10 = .; *(.nwram.text.xl_cpsr_changed) . = MAX(., __nw_10 + 0xa0);
+        . = ALIGN(32); __nw_11 = .; *(.nwram.text.xv_save) . = MAX(., __nw_11 + 0xe0);
+        . = ALIGN(32); __nw_12 = .; *(.nwram.text.xl_io_high) . = MAX(., __nw_12 + 0xc0);
+        . = ALIGN(32); __nw_13 = .; *(.nwram.text.scan) . = MAX(., __nw_13 + 0xc40);
+        . = ALIGN(32); __nw_14 = .; *(.nwram.text.xv_find) . = MAX(., __nw_14 + 0x160);
+        . = ALIGN(32); __nw_15 = .; *(.nwram.text.xv_miss) . = MAX(., __nw_15 + 0x2e0);
+        . = ALIGN(32); __nw_16 = .; *(.nwram.text.xl_save_gate_ld) . = MAX(., __nw_16 + 0x160);
+        . = ALIGN(32); __nw_17 = .; *(.nwram.text.xl_save_gate_st) . = MAX(., __nw_17 + 0x160);
+        . = ALIGN(32); __nw_18 = .; *(.nwram.text.xtranslate) . = MAX(., __nw_18 + 0x2fc0);
+        . = ALIGN(32); __nw_19 = .; *(.nwram.text.samp_promote) . = MAX(., __nw_19 + 0x120);
+        . = ALIGN(32); __nw_20 = .; *(.nwram.text.xl_save_gate) . = MAX(., __nw_20 + 0x1c0);
+        . = ALIGN(32); __nw_21 = .; *(.nwram.text.gba_xl_io) . = MAX(., __nw_21 + 0x8c0);
+        . = ALIGN(32); __nw_22 = .; *(.nwram.text.jita_smc_sweep) . = MAX(., __nw_22 + 0xe0);
+        . = ALIGN(32); __nw_23 = .; *(.nwram.text.io_notify) . = MAX(., __nw_23 + 0x120);
+        . = ALIGN(32); __nw_24 = .; *(.nwram.text.lnlog_hbpal) . = MAX(., __nw_24 + 0xc0);
+        . = ALIGN(32); __nw_25 = .; *(.nwram.text.lnlog_dma) . = MAX(., __nw_25 + 0x140);
+        . = ALIGN(32); __nw_26 = .; *(.nwram.text.save_write8) . = MAX(., __nw_26 + 0x220);
+        . = ALIGN(32); __nw_27 = .; *(.nwram.text.dma_fast) . = MAX(., __nw_27 + 0xa80);
+        . = ALIGN(32); __nw_28 = .; *(.nwram.text.gba_timer_advance) . = MAX(., __nw_28 + 0x140);
+        . = ALIGN(32); __nw_29 = .; *(.nwram.text.gba_obs_dist) . = MAX(., __nw_29 + 0x240);
+        . = ALIGN(32); __nw_30 = .; *(.nwram.text.gba_vbl_dist) . = MAX(., __nw_30 + 0xa0);
+        . = ALIGN(32); __nw_31 = .; *(.nwram.text.gba_vcnt_dist) . = MAX(., __nw_31 + 0x180);
+        . = ALIGN(32); __nw_32 = .; *(.nwram.text.io_write16) . = MAX(., __nw_32 + 0x980);
+        . = ALIGN(32); __nw_33 = .; *(.nwram.text.open_bus) . = MAX(., __nw_33 + 0x220);
+        . = ALIGN(32); __nw_34 = .; *(.nwram.text.open_bus16) . = MAX(., __nw_34 + 0x60);
+        . = ALIGN(32); __nw_35 = .; *(.nwram.text.unmapped16) . = MAX(., __nw_35 + 0x60);
+        . = ALIGN(32); __nw_36 = .; *(.nwram.text.io_read_cpu) . = MAX(., __nw_36 + 0x400);
+        . = ALIGN(32); __nw_37 = .; *(.nwram.text.gba_write8) . = MAX(., __nw_37 + 0x380);
+        . = ALIGN(32); __nw_38 = .; *(.nwram.text.cond_ok) . = MAX(., __nw_38 + 0x60);
+        . = ALIGN(32); __nw_39 = .; *(.nwram.text.set_nz) . = MAX(., __nw_39 + 0x80);
+        . = ALIGN(32); __nw_40 = .; *(.nwram.text.pc_valid) . = MAX(., __nw_40 + 0x80);
+        . = ALIGN(32); __nw_41 = .; *(.nwram.text.rd32) . = MAX(., __nw_41 + 0x100);
+        . = ALIGN(32); __nw_42 = .; *(.nwram.text.wr32) . = MAX(., __nw_42 + 0xc0);
+        . = ALIGN(32); __nw_43 = .; *(.nwram.text.wr8) . = MAX(., __nw_43 + 0xc0);
+        . = ALIGN(32); __nw_44 = .; *(.nwram.text.rd8) . = MAX(., __nw_44 + 0x80);
+        . = ALIGN(32); __nw_45 = .; *(.nwram.text.wr16) . = MAX(., __nw_45 + 0xc0);
+        . = ALIGN(32); __nw_46 = .; *(.nwram.text.rd16) . = MAX(., __nw_46 + 0x100);
+        . = ALIGN(32); __nw_47 = .; *(.nwram.text.spin_vcount) . = MAX(., __nw_47 + 0x600);
+        . = ALIGN(32); __nw_48 = .; *(.nwram.text.spin_check) . = MAX(., __nw_48 + 0x1760);
+        . = ALIGN(32); __nw_49 = .; *(.nwram.text.run_arm) . = MAX(., __nw_49 + 0x2880);
+        . = ALIGN(32); __nw_50 = .; *(.nwram.text.gba_msr_cpsr) . = MAX(., __nw_50 + 0xc0);
+        . = ALIGN(32); __nw_51 = .; *(.nwram.text.sub_flags) . = MAX(., __nw_51 + 0x80);
+        . = ALIGN(32); __nw_52 = .; *(.nwram.text.gba_m4a_at) . = MAX(., __nw_52 + 0x280);
+        /* NW_END */
         *(.nwram .nwram.*)
+        . = ALIGN(32);              /* .nwtail (32-byte aligned) starts here: same distance in both copies */
+    } >nwram AT>ewram :nwram = 0xff
+    /* v144: new or grown cold NWRAM code after .nwram and its call stubs:
+       the hot code and the stubs keep their addresses. One copy (nwcode.c):
+       its load copy follows .nwram's at the same distance (ASSERT below). */
+    .nwtail :
+    {
+        *(.nwtail)
         . = ALIGN(4);
         __nwram_end = ABSOLUTE(.);
     } >nwram AT>ewram :nwram = 0xff
     __nwram_lma = LOADADDR(.nwram);
+    ASSERT(LOADADDR(.nwtail) - LOADADDR(.nwram) == ADDR(.nwtail) - ADDR(.nwram), "OpenDSi: .nwtail load copy not contiguous with .nwram")
 
     .tbss :
     {

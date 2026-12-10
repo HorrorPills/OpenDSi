@@ -509,7 +509,23 @@ int main(int argc, char **argv)
         if (getenv("EVCHECK")) gba_evcache_check = 1;    // cached next event compared with the full computation
     }
     if (getenv("TRACEW")) { tr_lo = (u32)atoi(getenv("TRACEW")); tr_hi = (u32)atoi(strchr(getenv("TRACEW"), ',') + 1); g.on_trace = on_trace; }
+    if (getenv("LOADSTATE")) {                       // LOADSTATE=path: continue from a savestate (gba_state.c)
+        FILE *sf = fopen(getenv("LOADSTATE"), "rb");
+        static u8 sbuf[GBA_STATE_MAX];
+        u32 sn = sf ? (u32)fread(sbuf, 1, sizeof(sbuf), sf) : 0;
+        if (sf) fclose(sf);
+        int r = gba_state_load(&g, sbuf, sn);
+        printf("LOADSTATE file=%s bytes=%u result=%d frame=%u\n", getenv("LOADSTATE"), sn, r, g.frames);
+        if (r) return 1;
+    }
     gba_run(&g, frames, 4000000000ull);
+    if (getenv("SAVESTATE")) {                       // SAVESTATE=path: the state at the end
+        static u8 sbuf[GBA_STATE_MAX];
+        u32 sn = gba_state_save(&g, sbuf, sizeof(sbuf));
+        FILE *sf = fopen(getenv("SAVESTATE"), "wb");
+        if (sf) { fwrite(sbuf, 1, sn, sf); fclose(sf); }
+        printf("SAVESTATE file=%s bytes=%u frame=%u\n", getenv("SAVESTATE"), sn, g.frames);
+    }
     { extern u32 gba_evcache_check, gba_evcache_bad, gba_evcache_early; if (gba_evcache_check) printf("EVCHECK bad=%u early=%u\n", gba_evcache_bad, gba_evcache_early); }
     { extern u32 gba_vcnt_skips; printf("VCNT_SKIPS %u\n", gba_vcnt_skips); }
     printf("PROBE_END stop=%s pc=%08x opcode=%08x thumb=%d mode=%02x text=\"%s\" frames=%u "

@@ -34,6 +34,7 @@ typedef struct {
     u32 miss_ms;
     u32 t0;
     u32 win_ms, min_x10;        // 60-frame windows: last end, slowest fps x10
+    u32 f0;                     // first frame of this run (savestate: its frame; else 0)
     u32 last_dispcnt;
     u32 dispcnt_logged;
     u32 forced_blank_frames;
@@ -163,7 +164,7 @@ static u8 *page_miss_body(void *ctx, u32 page)
     return dst;
 }
 
-GBA_NW static void on_io(void *ctx, u32 addr, u32 value, int size, u32 pc)
+GBA_NWS(on_io) static void on_io(void *ctx, u32 addr, u32 value, int size, u32 pc)
 {
     run_t *r = ctx;
     if ((addr & 0x3FF) == 0 && (value & 0xFFFF) != r->last_dispcnt) {
@@ -209,6 +210,8 @@ static void save_flush(run_t *r)
             (unsigned long)r->save_bytes, n == r->save_bytes, (unsigned long)crc, (unsigned long)(tm_ms() - t));
 }
 
+char gba_state_file[128];       // savestate to load before the run ("": none; main.c batch)
+u32 gba_measure_from;           // autorun MEASURE n: fps from GBA frame n (multiple of 60; the frames before warm the translator)
 #ifdef ODSI_DEV
 const char *gba_shot_frames;   // SHOTS autorun: ",600,1200,"
 u32 gba_crash_at;              // CRASHAT autorun: data abort test at this GBA frame (DEV)
@@ -294,7 +297,7 @@ static void on_trace(void *ctx, int kind, u32 a, u32 b, u32 c)
 
 static void on_frame_body(void *ctx, u32 frame);
 static void on_frame_aux(void *a) { cb_args_t *c = a; on_frame_body(c->ctx, c->arg); }
-GBA_NW static void on_frame(void *ctx, u32 frame)
+GBA_NWS(on_frame) static void on_frame(void *ctx, u32 frame)
 {
     if (aux_top && !on_aux) {
         cb_args_t ca = { ctx, frame, NULL };
@@ -304,6 +307,15 @@ GBA_NW static void on_frame(void *ctx, u32 frame)
         return;
     }
     on_frame_body(ctx, frame);
+}
+
+// MEASURE n: the fps of the result count from frame n (translator warm).
+GBA_COLD static void measure_restart(run_t *r)
+{
+    r->t0 = tm_ms();
+    r->f0 = r->g->frames;
+    r->win_ms = 0;
+    r->min_x10 = 0;
 }
 
 static void on_frame_body(void *ctx, u32 frame)
@@ -409,8 +421,9 @@ static void on_frame_body(void *ctx, u32 frame)
     }
 #endif
     if (frame % 60 == 0) {
+        if (__builtin_expect(frame == gba_measure_from, 0)) measure_restart(r);   // after the warm-up: time from here
         u32 ms = tm_ms() - r->t0;
-        if (frame >= 120 && ms > r->win_ms) {
+        if (frame >= r->f0 + 120 && ms > r->win_ms) {
             u32 w = 600000u / (ms - r->win_ms);
             if (!r->min_x10 || w < r->min_x10) r->min_x10 = w;
         }
@@ -475,6 +488,28 @@ static u64 clock_now(void *ctx)
     (void)ctx;
     time_t t = time(NULL);
     return t > 946684800 ? (u64)(t - 946684800) : 0;
+}
+
+GBA_COLD static u32 state_rd(void *ctx, void *dst, u32 n) { return (u32)fread(dst, 1, n, (FILE *)ctx); }
+// Savestate before the run (BATCH1 lists): false = not loaded (run ends).
+GBA_COLD static bool state_begin(run_t *r, gba_run_result_t *out)
+{
+    gba_t *g = r->g;
+    FILE *sf = fopen(gba_state_file, "rb");
+    u32 sn = 0;
+    if (sf) { fseek(sf, 0, SEEK_END); sn = (u32)ftell(sf); fseek(sf, 0, SEEK_SET); }
+    int rc = sf ? gba_state_load_fn(g, state_rd, sf) : -9;
+    if (sf) fclose(sf);
+    TRAPLOG("GBA_STATE_LOAD", "file=%s bytes=%lu result=%d frame=%lu", gba_state_file, (unsigned long)sn, rc,
+            (unsigned long)g->frames);
+    if (!rc) { r->f0 = g->frames; return true; }
+    snprintf(out->reason, sizeof(out->reason), "state_load_%d", rc);
+    gbav_stop();
+    gbaa_end();
+    gba_mem_free(g);
+    free(r->slot_page);
+    fclose(r->f);
+    return false;
 }
 
 static bool run_common(const char *path, u32 max_frames, int save_type, bool play, gba_run_result_t *out)
@@ -586,6 +621,7 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
         g->rtc = &rtc_state;
     }
     gba_reset(g);
+    if (gba_state_file[0] && !state_begin(&r, out)) return false;   // savestate (batch: measure a scene, not the boot)
     gba_long_beat = run_long_beat;      // long BIOS calls keep the watchdog quiet
     // DSi mode: ARM9 at 134 MHz for the run (restored after).
     bool old_clock = isDSiMode() ? setCpuClock(true) : false;
@@ -750,7 +786,7 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
     out->frames = g->frames;
     out->instructions = g->instructions;
     out->real_ms = ms;
-    out->fps_x10 = ms ? (u32)(g->frames * 10000ull / ms) : 0;
+    out->fps_x10 = ms ? (u32)((g->frames - r.f0) * 10000ull / ms) : 0;   // frames run here (not those of a savestate)
     out->stop = g->stop;
     out->stop_pc = g->stop_pc;
     out->page_misses = r.misses;
