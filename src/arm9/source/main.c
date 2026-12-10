@@ -986,10 +986,6 @@ static void autorun_one(const char *line)
         extern uint32_t gbav_pc_phase;
         gbav_pc_phase = (uint32_t)strtoul(line + 8, NULL, 10);
     }
-    else if (!strncmp(line, "PACE ", 5)) {               // frame lock: frames of debt without waits (0: v145)
-        extern uint32_t gba_pace_debt;
-        gba_pace_debt = (uint32_t)atoi(line + 5);
-    }
     else if (!strcmp(line, "PCWIN AUTO")) {             // batch: sample only each ROM's measure window (5th field .. end)
         pcwin_auto = true;
     }
