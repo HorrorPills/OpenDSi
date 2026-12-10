@@ -345,7 +345,6 @@ GBA_NW static void ln_build(gba_t *g, u16 dc, u32 mode)
         if (off + 2 > hi[k]) hi[k] = off + 2;
     }
     u32 w[2], sb = ln_stage, k = 0;
-    u16 *row[2];
     for (int q = 0; q < 2; q++) {
         lo[q] &= ~3u;
         w[q] = hi[q] > lo[q] ? (hi[q] - lo[q] + 3) >> 2 : 0;
@@ -357,6 +356,21 @@ GBA_NW static void ln_build(gba_t *g, u16 dc, u32 mode)
         rx[b] = sx28(cur[(o + 8) >> 1], cur[(o + 10) >> 1]);
         ry[b] = sx28(cur[(o + 12) >> 1], cur[(o + 14) >> 1]);
     }
+    // v144: one row of DS values per group, kept from line to line. A line
+    // recomputes only the registers written before it and the affine
+    // reference points (they move by PB / PD on every line), then copies the
+    // row (was: every register of every line, 160 x up to 36 values;
+    // Beckham ln_build 11.8 % of DSi time).
+    u16 rv[2][24] __attribute__((aligned(4)));
+    u32 dm[2], rm[2] = { 0, 0 };                              // dirty / reference point values (bit = halfword)
+    for (u32 q = 0; q < 2; q++) {
+        u32 nh = 2 * w[q];
+        dm[q] = nh ? (nh >= 32 ? ~0u : (1u << nh) - 1) : 0;
+        for (u32 j = 0; j < nh; j++) {
+            u32 o = lo[q] + 2 * j;
+            if ((o >= 0x28 && o < 0x30) || (o >= 0x38 && o < 0x40)) rm[q] |= 1u << j;
+        }
+    }
     for (u32 y = 0; y < 160; y++) {
         if (y) {
             s16 pb2 = (s16)cur[0x22 >> 1], pd2 = (s16)cur[0x26 >> 1];
@@ -367,20 +381,22 @@ GBA_NW static void ln_build(gba_t *g, u16 dc, u32 mode)
                 cur[off >> 1] = (u16)e[k];
                 if (off >= 0x28 && off < 0x30) ref |= 1;
                 if (off >= 0x38 && off < 0x40) ref |= 2;
+                u32 q = off >= 0x40, j = (off - lo[q]) >> 1;
+                if (off < 0x58 && off >= lo[q] && j < 2 * w[q]) dm[q] |= 1u << j;
                 k += 2;
             }
             if (ref & 1) { rx[0] = sx28(cur[0x28 >> 1], cur[0x2A >> 1]); ry[0] = sx28(cur[0x2C >> 1], cur[0x2E >> 1]); }
             else { rx[0] += pb2; ry[0] += pd2; }
             if (ref & 2) { rx[1] = sx28(cur[0x38 >> 1], cur[0x3A >> 1]); ry[1] = sx28(cur[0x3C >> 1], cur[0x3E >> 1]); }
             else { rx[1] += pb3; ry[1] += pd3; }
+            dm[0] |= rm[0]; dm[1] |= rm[1];
         }
         u32 r = y + DY;                                       // DS line of GBA line y
         ln_tc[sb][r] = cur[0x2C];
-        row[0] = (u16 *)(ln_ta[sb] + r * w[0]);
-        row[1] = (u16 *)(ln_tb[sb] + r * w[1]);
         for (u32 q = 0; q < 2; q++) {
-            u16 *d = row[q];
-            for (u32 o = lo[q], end = lo[q] + 4 * w[q]; o < end; o += 2) {
+            if (!w[q]) continue;
+            for (u32 m = dm[q]; m; m &= m - 1) {
+                u32 j = (u32)__builtin_ctz(m), o = lo[q] + 2 * j;
                 u16 v;
                 if (o < 0x20) {                               // text BG scroll
                     u32 i = (o - 0x10) >> 2;
@@ -401,8 +417,12 @@ GBA_NW static void ln_build(gba_t *g, u16 dc, u32 mode)
                 else if (o == 0x4A) v = win ? cur[o >> 1] : 0;
                 else if (o == 0x4E || o == 0x56) v = 0;
                 else v = cur[o >> 1];                         // mosaic, blend
-                *d++ = v;
+                rv[q][j] = v;
             }
+            dm[q] = 0;
+            u32 *d = (q ? ln_tb[sb] : ln_ta[sb]) + r * w[q];
+            const u32a *sw = (const u32a *)(const void *)rv[q];
+            for (u32 i = 0; i < w[q]; i++) d[i] = sw[i];
         }
     }
     if (bd) {                                                 // group C: border lines, flush

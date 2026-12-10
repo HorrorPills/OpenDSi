@@ -85,6 +85,7 @@ static u32 dma_latch[4];
 void gba_dma_reset(void) { memset(dma_latch, 0, sizeof(dma_latch)); }
 
 static bool dma_fast(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl, int dctl);
+static bool dma_disp(gba_t *g, int n, u32 *ps, u32 *pd, u32 count, bool word, int sctl, int dctl);
 u32 gba_dma_slow;                       // A/B: 1 = no contiguous DMA path (per-halfword loop)
 // DMA duration (GBATEK DMA Transfers): 2N + 2(n-1)S + xI with each side's
 // wait states, xI = 2 (4 if both are Game Pak); a Game Pak read that crosses
@@ -129,6 +130,7 @@ GBA_HOT static void dma_run(gba_t *g, int n)
         if (word) dma_latch[n] = gba_read32(g, last & ~3u);
         else { u32 v = gba_read16(g, last & ~1u); dma_latch[n] = v | v << 16; }
     }
+    if (!bulk && !fifo && (d >> 24) == 0x04) bulk = dma_disp(g, n, &s, &d, count, word, sctl, dctl);
     for (u32 i = 0; !bulk && i < count; i++) {
         // A source the DMA cannot read (BIOS, unused areas; DMA0: the
         // cartridge, its address is cut to 27 bits): the channel's latch.
@@ -762,8 +764,14 @@ GBA_NW GBA_ARMFN static void io_write16(gba_t *g, u32 off, u16 v)
         // chain): a reload write, or a control write that leaves the timer
         // stopped, cannot move it (Flash save loops: 3 of 5 timer writes).
         u32 o = off & 0x3FE;
+        // v144: a FIFO A/B write changes only the FIFO level, an input only
+        // when a sound DMA feeds a FIFO (DMA1/2 start mode 3, sound on; their
+        // enable and SOUNDCNT_X writes invalidate): CPU-fed FIFOs (Eragon:
+        // 137 writes per frame, event_dist_full 6 % of DSi time) keep it.
         bool keep = !gba_evcache_wide && (o == 0x108 || o == 0x10C ||
-                    ((o == 0x10A || o == 0x10E) && !((IO16(g, o) | v) & 0x80)));
+                    ((o == 0x10A || o == 0x10E) && !((IO16(g, o) | v) & 0x80)) ||
+                    ((o & 0x3F8) == 0xA0 && !((IO16(g, 0x84) & 0x80) &&
+                                              ((IO16(g, 0xC6) & 0x3000) == 0x3000 || (IO16(g, 0xD2) & 0x3000) == 0x3000))));
         if (!keep) g->ev_ok = 0;
     }
     off &= 0x3FE;
@@ -1058,6 +1066,46 @@ GBA_NW static bool dma_fast(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, in
         s += (u32)ds; d += (u32)dd;
     }
     (void)dmask;
+    *ps = s; *pd = d;
+    return true;
+}
+
+// v144: DMA from EWRAM / IWRAM into display registers (HBlank DMA: scroll,
+// affine, windows, blending on every line). The per-unit loop did
+// gba_read + gba_write + lnlog_dma calls per unit (Beckham: dma_run,
+// gba_read16, gba_write16, lnlog_dma 16 % of DSi time). Same effects as
+// gba_write16/32 for these registers (see there): value, epoch, mem_writes,
+// latch, line log. false: other cases (the per-unit loop).
+GBA_NW __attribute__((noinline)) static bool dma_disp(gba_t *g, int n, u32 *ps, u32 *pd, u32 count, bool word, int sctl, int dctl)
+{
+    u32 s = *ps, d = *pd, sr = s >> 24, step = word ? 4 : 2;
+    if ((sr != 2 && sr != 3) || (sctl != 0 && sctl != 2) || dctl == 1 || !count) return false;
+    s32 dd = dctl == 2 ? 0 : (s32)step, ds = sctl == 2 ? 0 : (s32)step;
+    u32 d_end = d + (u32)dd * (count - 1), s_end = s + (u32)ds * (count - 1);
+    u32 lim = word ? 0x54 : 0x56, m = word ? 0x3FC : 0x3FE;
+    if ((d_end >> 24) != 0x04 || (d & 0x00FFFFFF) >= 0x400 || (d_end & 0x00FFFFFF) >= 0x400 ||
+        (d & m) < 0x08 || (d_end & m) >= lim || (s_end >> 24) != sr) return false;
+    const u8 *base = sr == 2 ? g->ewram : g->iwram;
+    u32 smask = sr == 2 ? 0x3FFFF : 0x7FFF;
+    u32 *lg = gba_lnlog, ln = gba_lnlog_n, lmax = gba_lnlog_max;
+    bool log = lg && g->vcount < 160;
+    u32 vc = (u32)g->vcount << 24;
+    for (u32 i = 0; i < count; i++, s += (u32)ds, d += (u32)dd) {
+        u32 off = d & m, v;
+        if (word) { v = *(const u32a *)&base[(s & ~3u) & smask]; dma_latch[n] = v; }
+        else { v = *(const u16a *)&base[(s & ~1u) & smask]; dma_latch[n] = v | v << 16; }
+        g->mem_writes++;
+        for (u32 h = 0; h < (word ? 2u : 1u); h++, off += 2, v >>= 16) {
+            if (log && off >= 0x10 && off < 0x58 && ln + 2 <= lmax) {
+                lg[ln] = vc | off << 16 | (v & 0xFFFF);
+                lg[ln + 1] = IO16(g, off);
+                ln += 2;
+            }
+            IO16(g, off) = (u16)v;
+            g->epoch++;
+        }
+    }
+    gba_lnlog_n = ln;
     *ps = s; *pd = d;
     return true;
 }
