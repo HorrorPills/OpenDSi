@@ -333,7 +333,7 @@ GBA_COLD static void batch_all(uint32_t frames, const char *list)
         int pos = 0;
         f = fopen(BATCH_POS, "r");
         if (f) { if (fscanf(f, "%d", &pos) != 1) pos = 0; fclose(f); }
-        char line[400] = "";
+        char line[512] = "";
         FILE *l = fopen(list, "r");
         bool found = false;
         for (int i = 0; l && i <= pos && fgets(line, sizeof(line), l); i++) if (i == pos) found = true;
@@ -342,8 +342,16 @@ GBA_COLD static void batch_all(uint32_t frames, const char *list)
         for (size_t k = strlen(line); k && (line[k - 1] == '\n' || line[k - 1] == '\r');) line[--k] = 0;
         f = fopen(BATCH_POS, "w");
         if (f) { fprintf(f, "%d\n", pos + 1); fclose(f); }
-        char *st = strchr(line, '\t'), *ef = NULL;
-        if (st) { *st++ = 0; ef = strchr(st, '\t'); if (ef) *ef++ = 0; }
+        char *st = strchr(line, '\t'), *ef = NULL, *ks = NULL;
+        char *ms = NULL;                                        // 5th field: this ROM's MEASURE frame
+        if (st) { *st++ = 0; ef = strchr(st, '\t'); if (ef) { *ef++ = 0; ks = strchr(ef, '\t'); if (ks) { *ks++ = 0; ms = strchr(ks, '\t'); if (ms) *ms++ = 0; } } }
+        static uint32_t mdef; static bool mdef_set;
+        if (!mdef_set) { mdef = gba_measure_from; mdef_set = true; }
+        gba_measure_from = ms && *ms ? (uint32_t)atoi(ms) : mdef;
+        static char kbuf[256];                                  // 4th field: this ROM's key script (else autorun KEYS)
+        static const char *kdef; static bool kdef_set;
+        if (!kdef_set) { kdef = gba_key_script; kdef_set = true; }
+        if (ks && *ks) { snprintf(kbuf, sizeof(kbuf), "%s", ks); gba_key_script = kbuf; } else gba_key_script = kdef;
         snprintf(gba_state_file, sizeof(gba_state_file), "%s", st ? st : "");
         uint32_t end = ef ? (uint32_t)atoi(ef) : frames;
         BOOTLOG("BATCH_ITEM", "idx=%d path=%s state=%s end=%lu", pos, line, gba_state_file, (unsigned long)end);
