@@ -225,6 +225,7 @@ u32 gba_iprof_lo, gba_iprof_hi;   // IPROF lo hi [window]
 u32 gba_romslots;                 // DEV ROMSLOTS n: ROM cache limited to n pages (0 = all)
 #endif
 u32 gba_iprof_win;
+u32 gba_iprof_res[24][2], gba_iprof_res_n, gba_iprof_res_cls[3];   // last IPROF result (batch output)
 u32 gba_xl_thr;                // XLHOT n (0 = default)
 bool gba_main_stack;           // MAINSTACK: whole run on the main-RAM stack (A/B)
 #endif
@@ -362,6 +363,7 @@ static void on_frame_body(void *ctx, u32 frame)
 #ifdef ODSI_IPROF
     if (frame == gba_iprof_hi && gba_iprof_lo) {
         extern u64 gba_iprof_cls[4];
+        for (int k = 0; k < 3; k++) gba_iprof_res_cls[k] = (u32)gba_iprof_cls[k];   // batchpcs.txt (GBA_IPROF)
         TRAPLOG("IPROF_CLS", "after_break=%llu after_native=%llu other=%llu",
                 (unsigned long long)gba_iprof_cls[0], (unsigned long long)gba_iprof_cls[1], (unsigned long long)gba_iprof_cls[2]);
         extern u32 gba_bus_cnt[2][16];
@@ -383,9 +385,10 @@ static void on_frame_body(void *ctx, u32 frame)
                         : bi < 0x20480 ? 0x02000000 + ((bi - 0x20080) << 8) : bi == 0x20480 ? 0
                         : gba_iprof_win + ((bi - 0x20481) << 1);
                 TRAPLOG("IPROF", "pc=%08lx count=%lu", (unsigned long)pcb, (unsigned long)best);
+                gba_iprof_res[k][0] = pcb; gba_iprof_res[k][1] = best; gba_iprof_res_n = k + 1;
                 g->iprof[bi] = 0;
             }
-            free(g->iprof); g->iprof = NULL; gba_iprof_lo = 0;
+            free(g->iprof); g->iprof = NULL;   // lo stays: the next batch ROM profiles too
         }
     }
 #endif

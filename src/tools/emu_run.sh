@@ -76,4 +76,7 @@ pkill -x melonDS 2>/dev/null
 if [ "${EMU_DSI:-0}" = 1 ] && [ -f "$(dirname "$0")/../../emu/dsi/melonDS.toml.ds" ]; then
     cp "$(dirname "$0")/../../emu/dsi/melonDS.toml.ds" "$CFG"     # back to DS mode
 fi
+# melonDS (DSi mode) copies the booted .nds to the SD root: remove it, or the
+# 256 MB SD folder fills up and the next runs get no logs (no checksum).
+python3 -c "import glob,os,sys; [os.remove(f) for f in glob.glob(os.path.join(sys.argv[1], '*.nds'))]" "$EMU_SD"
 true

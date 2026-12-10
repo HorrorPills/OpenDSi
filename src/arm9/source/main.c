@@ -262,6 +262,16 @@ static void batch_result(const char *path, const gba_run_result_t *r)
         u32 fr = r->frames ? r->frames : 1;
         fprintf(f, "GBA_RATES irqs_pf=%lu passes_pf=%lu\n", (unsigned long)(gba_irq_count / fr), (unsigned long)(gba_dbg_breaks / fr));
     }
+#ifdef ODSI_IPROF
+    {   // IPROF lo hi in a batch: interpreted instructions per ROM (top pcs, causes)
+        extern u32 gba_iprof_res[24][2], gba_iprof_res_n, gba_iprof_res_cls[3];
+        fprintf(f, "GBA_IPROF_CLS after_break=%lu after_native=%lu other=%lu\nGBA_IPROF", (unsigned long)gba_iprof_res_cls[0],
+                (unsigned long)gba_iprof_res_cls[1], (unsigned long)gba_iprof_res_cls[2]);
+        for (u32 i = 0; i < gba_iprof_res_n; i++) fprintf(f, " %08lx:%lu", (unsigned long)gba_iprof_res[i][0], (unsigned long)gba_iprof_res[i][1]);
+        fprintf(f, "\n");
+        gba_iprof_res_n = 0; gba_iprof_res_cls[0] = gba_iprof_res_cls[1] = gba_iprof_res_cls[2] = 0;
+    }
+#endif
     fclose(f);
 #endif
 }
@@ -973,6 +983,7 @@ static void autorun_one(const char *line)
         extern uint32_t gbav_lnold, gba_dmadisp_off;
         gbav_lnold = 1; gba_dmadisp_off = 1;
     }
+    else if (!strcmp(line, "LNNEW")) { extern uint32_t gbav_lnold; gbav_lnold = 0; }          // A/B: v144 incremental line tables
     else if (!strcmp(line, "LNOLD")) { extern uint32_t gbav_lnold; gbav_lnold = 1; }          // A/B: v143 line tables only
     else if (!strcmp(line, "DISPOFF")) { extern uint32_t gba_dmadisp_off; gba_dmadisp_off = 1; } // A/B: display DMA off only
     else if (!strncmp(line, "MEASURE ", 8))            // fps from GBA frame n (release too)

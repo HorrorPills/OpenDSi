@@ -323,7 +323,7 @@ GBA_NWS(stage_tiles) static void stage_tiles(gba_t *g, u16 dc, u32 mode)   // NW
 // follow the GBA rule: reloaded on a write, else + PB / PD after each line.
 static s32 sx28(u32 lo, u32 hi) { return (s32)((lo | hi << 16) << 4) >> 4; }
 // A/B (autorun V144OFF): the line tables as before v144 (every register of every line).
-u32 gbav_lnold;
+u32 gbav_lnold = 1;                     // v144j: v143 line tables (DSi A/B: new build -0.43 %); LNNEW = 0
 GBA_NWTAIL static void ln_build_old(gba_t *g, u16 dc, u32 mode)
 {
     u32 n = gba_lnlog_n;
