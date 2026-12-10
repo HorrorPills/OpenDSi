@@ -262,6 +262,9 @@ static void batch_result(const char *path, const gba_run_result_t *r)
         extern u32 gba_irq_count, gba_dbg_breaks;
         u32 fr = r->frames ? r->frames : 1;
         fprintf(f, "GBA_RATES irqs_pf=%lu passes_pf=%lu\n", (unsigned long)(gba_irq_count / fr), (unsigned long)(gba_dbg_breaks / fr));
+#ifdef ODSI_DEV
+        { extern void jita_rates(void *fp, int reset); jita_rates(f, 0); }   // dispatcher counters (measure window)
+#endif
     }
 #ifdef ODSI_IPROF
     {   // IPROF lo hi in a batch: interpreted instructions per ROM (top pcs, causes)

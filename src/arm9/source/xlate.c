@@ -5045,6 +5045,48 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 }
 
 #ifdef ODSI_DEV
+// DEV batch: dispatcher counters of one ROM's measure window (batchpcs.txt
+// GBA_XLRATES; reset = 1 at the measure start, 0 prints them).
+void jita_rates(void *fp, int reset)
+{
+    static u32 b0[5];
+    u32 now[5] = { jita_stats.blocks, jita_stats.evicted, jita_stats.flushes, tier_moved, tier_resets };
+    if (reset) {
+        memset(xe_n, 0, sizeof(xe_n)); memset(rk_n, 0, sizeof(rk_n)); memset(lk_n, 0, sizeof(lk_n));
+        memset(nbw, 0, sizeof(nbw)); memset(rk_pc, 0, sizeof(rk_pc)); memset(rk_c, 0, sizeof(rk_c));
+        memcpy(b0, now, sizeof(b0));
+        return;
+    }
+    FILE *f = fp;
+    fprintf(f, "GBA_XLRATES enter=%lu end_region=%lu end_noblock=%lu end_budget=%lu end_declined=%lu end_n0=%lu end_chain64=%lu runs=%lu slot_exits=%lu"
+            " | rk_none=%lu rk_cpsr=%lu rk_arm_dyn=%lu rk_arm_slot=%lu rk_t_dyn=%lu rk_t_static=%lu rk_n0=%lu rk_miss=%lu"
+            " | lk_no_lent=%lu lk_full=%lu lk_dyn_arm=%lu lk_dyn_new=%lu lk_dyn_retarget=%lu lk_static=%lu"
+            " | blocks=%lu evicted=%lu flushes=%lu tier_moved=%lu tier_resets=%lu slots=%lu\n",
+            (unsigned long)xe_n[0], (unsigned long)xe_n[1], (unsigned long)xe_n[2], (unsigned long)xe_n[3], (unsigned long)xe_n[4],
+            (unsigned long)xe_n[5], (unsigned long)xe_n[6], (unsigned long)xe_n[7], (unsigned long)xe_n[8],
+            (unsigned long)rk_n[0], (unsigned long)rk_n[1], (unsigned long)rk_n[2], (unsigned long)rk_n[3], (unsigned long)rk_n[4],
+            (unsigned long)rk_n[5], (unsigned long)rk_n[6], (unsigned long)rk_n[7],
+            (unsigned long)lk_n[0], (unsigned long)lk_n[1], (unsigned long)lk_n[2], (unsigned long)lk_n[3], (unsigned long)lk_n[4], (unsigned long)lk_n[5],
+            (unsigned long)(now[0] - b0[0]), (unsigned long)(now[1] - b0[1]), (unsigned long)(now[2] - b0[2]), (unsigned long)(now[3] - b0[3]),
+            (unsigned long)(now[4] - b0[4]), (unsigned long)nslots);
+    fprintf(f, "GBA_XLNB");                                       // chain ends at "no block": key n why (0 new, 1 bad, 100 set full, else bad code)
+    for (int t2 = 0; t2 < 8; t2++) {
+        u32 best = 0, bi = 0;
+        for (u32 i = 0; i < 4096; i++) if (nbw[i].n > best) { best = nbw[i].n; bi = i; }
+        if (!best) break;
+        fprintf(f, " %08lx:%lu:%u", (unsigned long)nbw[bi].key, (unsigned long)nbw[bi].n, nbw[bi].why);
+        nbw[bi].n = 0;
+    }
+    fprintf(f, "\nGBA_XLRUNPC");                                  // slot-less / miss run exits: pc n (bit 31: miss)
+    for (int t2 = 0; t2 < 8; t2++) {
+        u32 best = 0, bi = 0;
+        for (u32 i = 0; i < 32; i++) if (rk_c[i] > best) { best = rk_c[i]; bi = i; }
+        if (!best) break;
+        fprintf(f, " %08lx:%lu", (unsigned long)rk_pc[bi], (unsigned long)rk_c[bi]);
+        rk_c[bi] = 0;
+    }
+    fprintf(f, "\n");
+}
 // Log the busiest blocks and the most frequent exit pcs (bit 0 = Thumb).
 void jita_log(void)
 {

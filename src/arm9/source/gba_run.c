@@ -317,6 +317,9 @@ GBA_COLD static void measure_restart(run_t *r)
     r->f0 = r->g->frames;
     r->win_ms = 0;
     r->min_x10 = 0;
+#ifdef ODSI_DEV
+    { extern void jita_rates(void *fp, int reset); jita_rates(NULL, 1); }   // DEV: dispatcher counters from here
+#endif
 }
 
 static void on_frame_body(void *ctx, u32 frame)
