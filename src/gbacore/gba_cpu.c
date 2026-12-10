@@ -1005,8 +1005,9 @@ GBA_NW __attribute__((noinline)) static bool spin_vcount(gba_t *g, u32 npc, u64 
     g->spin_writes = g->mem_writes;
     g->spin_cycles = g->cycles;
     g->spin_ins = g->instructions;
-    u32 t_exit = gba_vcnt_dist(g, cmp & 0xFF, c);
-    if (!one || !C || !t_exit) return true;
+    if (!one || !C) return true;
+    u32 t_exit = gba_vcnt_dist(g, cmp & 0xFF, c);           // v143: only when a skip can follow (was every pass: MKDA 4.5 %)
+    if (!t_exit) return true;
     u32 p = g->tick_pending;
     if (p + 1 >= t_exit || p + (gba_spin_noclean ? 2 * C : C) >= g->next_event) return true;
     u32 k = (t_exit - 1 - p) / C;                            // pass k reads before p + k*C < t_exit
