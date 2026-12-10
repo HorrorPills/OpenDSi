@@ -7,7 +7,7 @@ pictures (playcheck.py) before adding a row to playkeys.tsv.
 Usage: playsearch.py [list] [out=device_logs/play/search.tsv] [names filter substring]"""
 import sys, os, subprocess, tempfile, shutil
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from playcheck_png import png_read
 import playkeys
 lst = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else 'device_logs/library/prof_list.txt'
@@ -32,7 +32,7 @@ def MENU(S):
     }
 import random
 def RANDMENU(S, seed):
-    """RANDOM=n: n random menu phases (periodic presses of random buttons), deterministic per seed."""
+    """NRAND=n: n random menu phases (periodic presses of random buttons), deterministic per seed."""
     r = random.Random(seed); E = S - 200; parts = []
     for _ in range(r.randint(3, 6)):
         b = r.choices(['A', 'START', 'DOWN', 'RIGHT', 'B', 'UP', 'LEFT'], [40, 15, 15, 10, 8, 6, 6])[0]
@@ -71,21 +71,26 @@ def score(n, spec, S):
         shutil.rmtree(d, ignore_errors=True)
 roms = [os.path.basename(l.rstrip('\n')) for l in open(lst) if l.strip() and flt in l]
 SS = [int(x) for x in os.environ.get('STARTS', '1380,2400,3600').split(',')]
-NR = int(os.environ.get('RANDOM', '0'))
+NR = int(os.environ.get('NRAND', '0'))
 MK = (lambda S: {f'r{i:02d}': RANDMENU(S, i) for i in range(NR)}) if NR else MENU
 jobs = [(n, mk, pk, S) for S in SS for n in roms for mk in MK(S) for pk in PLAY(S)]
 def run(j):
     n, mk, pk, S = j; spec = MK(S)[mk] + ',' + PLAY(S)[pk]
     assert len(spec) < 256, spec
     r, m = score(n, spec, S); return n, mk + str(S), pk, spec, r, m
-res = list(ThreadPoolExecutor(8).map(run, jobs))
-best = {}
-for n, mk, pk, spec, r, m in res:
-    s = r + 0.2 * m
-    if n not in best or s > best[n][0]: best[n] = (s, mk, pk, spec, r, m)
-with open(out, 'w') as f:
-    for n in roms:
-        s, mk, pk, spec, r, m = best[n]
-        f.write(f'{n}\t{spec}\t{mk[3:] if NR else mk[2:]}\t{s:.2f}\n')
-        allr = ' '.join(f'{x[1][:3]}{x[2][1]}@{x[1][3:]}:{x[4]:.2f}' for x in res if x[0] == n and x[4] >= 0.3)
-        print(f'{s:4.2f} resp {r:4.2f} mot {m:4.2f} {mk}+{pk}  {n[:40]}\n      {allr}')
+res = []
+if __name__ == '__main__':
+    with ProcessPoolExecutor(os.cpu_count() or 8) as ex, open(out + '.part', 'a') as pf:   # processes: the PNG decode is pure Python
+        for x in ex.map(run, jobs, chunksize=4):
+            res.append(x); pf.write('\t'.join(map(str, x)) + '\n'); pf.flush()
+if __name__ == '__main__':
+    best = {}
+    for n, mk, pk, spec, r, m in res:
+        s = r + 0.2 * m
+        if n not in best or s > best[n][0]: best[n] = (s, mk, pk, spec, r, m)
+    with open(out, 'w') as f:
+        for n in roms:
+            s, mk, pk, spec, r, m = best[n]
+            f.write(f'{n}\t{spec}\t{mk[3:] if NR else mk[2:]}\t{s:.2f}\n')
+            allr = ' '.join(f'{x[1][:3]}{x[2][1]}@{x[1][3:]}:{x[4]:.2f}' for x in res if x[0] == n and x[4] >= 0.3)
+            print(f'{s:4.2f} resp {r:4.2f} mot {m:4.2f} {mk}+{pk}  {n[:40]}\n      {allr}')
