@@ -13,7 +13,7 @@
 #include <string.h>
 
 #define ST_MAGIC 0x5353444Fu            // "ODSS"
-#define ST_VERSION 1
+#define ST_VERSION 2   // 2: EEPROM buffer 112 bits
 
 // gba_t fields that are GBA state (everything else: host pointers, callbacks,
 // translator state, diagnostics, caches).

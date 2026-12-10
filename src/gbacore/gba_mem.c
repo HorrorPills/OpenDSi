@@ -893,12 +893,24 @@ static u8 save_read8(gba_t *g, u32 a)
     }
 }
 
+// An "EEPROM" game (header tag) that sends an EEPROM command by DMA3 to
+// 0x0E000000 (16-bit units, command length 9/17/73/81) is an SRAM-patched
+// dump (e.g. Denki Blocks [E]): SRAM from now on. Not: CPU stores (SRAM
+// probes), stray DMAs over the region (Super Monkey Ball Jr: 0x0FFFFFFC).
+GBA_COLD static void save_eeprom_dma(gba_t *g, u32 a, u8 v)
+{
+    if (a != 0x0E000000 || (IO16(g, 0xDE) & 0x400)) return;
+    u16 c = IO16(g, 0xDC);
+    if (c == 9 || c == 17 || c == 73 || c == 81) { g->save_type = GBA_SAVE_SRAM; g->epoch++; g->sram[0] = v; }
+}
+
 GBA_NWS(save_write8) GBA_ARMFN static void save_write8(gba_t *g, u32 a, u8 v)
 {
     g->save_dirty = 1;
     switch (g->save_type) {
     case GBA_SAVE_SRAM: g->epoch++; g->sram[a & 0x7FFF] = v; return;
     case GBA_SAVE_FLASH64: case GBA_SAVE_FLASH128: flash_write(g, a, v); return;
+    case GBA_SAVE_EEPROM: if (g->in_dma) save_eeprom_dma(g, a, v); return;
     default: return;
     }
 }
@@ -1172,7 +1184,7 @@ GBA_HOT u8 gba_read8(gba_t *g, u32 a)
 // 1 (ready). A command is complete when the game reads: its length gives the
 // address width (6: 512 B, 14: 8 KB). Data in g->sram. Writes finish at once.
 // All of it runs from main RAM (rare; ITCM is full).
-static struct { u8 n, rpos, reading; u16 raddr; u8 in[96]; } ee;
+static struct { u8 n, rpos, reading; u16 raddr; u8 in[112]; } ee;   // in: up to two commands (write + read request: 98 bits)
 
 void gba_eeprom_reset(void) { memset(&ee, 0, sizeof(ee)); }
 GBA_NWTAIL void *gba_eeprom_state(u32 *n) { *n = sizeof(ee); return &ee; }
@@ -1182,27 +1194,48 @@ static bool ee_at(const gba_t *g, u32 a)
     return g->save_type == GBA_SAVE_EEPROM && (a >> 24) == 0x0D && (g->rom_size <= 0x1000000 || a >= 0x0DFFFF00);
 }
 
+// Length of the command at bit p for address width w (0: not one).
+static u32 ee_len(u32 p, u32 n, u32 w)
+{
+    if (n - p < 2) return 0;
+    u32 cmd = ee.in[p] << 1 | ee.in[p + 1], l = cmd == 3 ? w + 3 : cmd == 2 ? w + 67 : 0;
+    return l && l <= n - p ? l : 0;
+}
+// Can bits p..n be split into whole commands of width w? (a read request only last)
+static bool ee_split(u32 p, u32 n, u32 w)
+{
+    while (p < n) {
+        u32 l = ee_len(p, n, w);
+        if (!l || (ee.in[p] && ee.in[p + 1] && p + l != n)) return false;
+        p += l;
+    }
+    return true;
+}
+// Runs the bits written since the last read. Usually one command; a game
+// that polls "ready" elsewhere (Denki Blocks: at 0x0E000000) sends a write
+// and then a read request before it reads: both run, in order.
 __attribute__((noinline)) static void ee_command(gba_t *g)
 {
     u32 n = ee.n;
     ee.n = 0;
-    if (n < 2) return;
-    u32 cmd = ee.in[0] << 1 | ee.in[1];
-    u32 abits = cmd == 3 ? n - 3 : cmd == 2 ? n - 67 : 0;
-    if (abits != 6 && abits != 14) return;          // not a command
-    u32 addr = 0;
-    for (u32 i = 0; i < abits; i++) addr = addr << 1 | ee.in[2 + i];
-    addr &= 0x3FF;
-    if (cmd == 3) {                                 // read request
-        ee.raddr = (u16)addr; ee.reading = 1; ee.rpos = 0;
-        return;
+    u32 w = ee_split(0, n, 6) ? 6 : ee_split(0, n, 14) ? 14 : 0;
+    if (!w) return;                                 // not a command
+    for (u32 p = 0, l; p < n; p += l) {
+        l = ee_len(p, n, w);
+        u32 addr = 0;
+        for (u32 i = 0; i < w; i++) addr = addr << 1 | ee.in[p + 2 + i];
+        addr &= 0x3FF;
+        if (ee.in[p + 1]) {                         // "11": read request
+            ee.raddr = (u16)addr; ee.reading = 1; ee.rpos = 0;
+            continue;
+        }
+        for (u32 b = 0; b < 8; b++) {               // "10": write
+            u8 v = 0;
+            for (u32 i = 0; i < 8; i++) v = (u8)(v << 1 | ee.in[p + 2 + w + 8 * b + i]);
+            g->sram[(addr * 8 + b) & 0x1FFF] = v;
+        }
+        g->save_dirty = 1;
     }
-    for (u32 b = 0; b < 8; b++) {                   // write
-        u8 v = 0;
-        for (u32 i = 0; i < 8; i++) v = (u8)(v << 1 | ee.in[2 + abits + 8 * b + i]);
-        g->sram[(addr * 8 + b) & 0x1FFF] = v;
-    }
-    g->save_dirty = 1;
 }
 
 __attribute__((noinline)) static void ee_write_bit(u32 bit)
