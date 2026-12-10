@@ -218,6 +218,7 @@ static int batch_idx = -1;
 static bool batch_loop;                 // BATCH1: all ROMs in one boot
 static char (*autorun_lines)[256];
 static int autorun_n;
+static bool pcwin_auto;                                  // PCWIN AUTO (autorun)
 static void batch_result(const char *path, const gba_run_result_t *r)
 {
     FILE *f = fopen(BATCH_OUT, "a");
@@ -348,12 +349,16 @@ GBA_COLD static void batch_all(uint32_t frames, const char *list)
         static uint32_t mdef; static bool mdef_set;
         if (!mdef_set) { mdef = gba_measure_from; mdef_set = true; }
         gba_measure_from = ms && *ms ? (uint32_t)atoi(ms) : mdef;
+#ifdef ODSI_IPROF
+        { extern uint32_t gba_iprof_auto; if (gba_iprof_auto) { gba_iprof_lo = gba_measure_from; gba_iprof_hi = ef ? (uint32_t)atoi(ef) : frames; } }   // IPROF AUTO: this ROM's window
+#endif
         static char kbuf[256];                                  // 4th field: this ROM's key script (else autorun KEYS)
         static const char *kdef; static bool kdef_set;
         if (!kdef_set) { kdef = gba_key_script; kdef_set = true; }
         if (ks && *ks) { snprintf(kbuf, sizeof(kbuf), "%s", ks); gba_key_script = kbuf; } else gba_key_script = kdef;
         snprintf(gba_state_file, sizeof(gba_state_file), "%s", st ? st : "");
         uint32_t end = ef ? (uint32_t)atoi(ef) : frames;
+        if (pcwin_auto) { extern uint32_t gbav_pc_lo, gbav_pc_hi; gbav_pc_lo = gba_measure_from; gbav_pc_hi = end; }   // PCWIN AUTO: profile this ROM's measure window
         BOOTLOG("BATCH_ITEM", "idx=%d path=%s state=%s end=%lu", pos, line, gba_state_file, (unsigned long)end);
         tm_flush();
         batch_idx = pos;
@@ -918,6 +923,11 @@ static void autorun_one(const char *line)
         extern uint32_t gba_iprof_pcmode; gba_iprof_pcmode = 1;
 #endif
     }
+    else if (!strcmp(line, "IPROF AUTO")) {
+#ifdef ODSI_IPROF
+        extern uint32_t gba_iprof_auto; gba_iprof_auto = 1;
+#endif
+    }
     else if (!strncmp(line, "IPROF ", 6)) {
         char *sp = strchr(line + 6, ' ');
         gba_iprof_lo = (uint32_t)atoi(line + 6);
@@ -975,6 +985,9 @@ static void autorun_one(const char *line)
     else if (!strncmp(line, "PCPHASE ", 8)) {           // pc samples only in one phase (GBA_PH_* + 1; release too)
         extern uint32_t gbav_pc_phase;
         gbav_pc_phase = (uint32_t)strtoul(line + 8, NULL, 10);
+    }
+    else if (!strcmp(line, "PCWIN AUTO")) {             // batch: sample only each ROM's measure window (5th field .. end)
+        pcwin_auto = true;
     }
     else if (!strncmp(line, "PCWIN ", 6)) {             // sample the pc only in GBA frames [lo, hi) (release builds too)
         extern uint32_t gbav_pc_lo, gbav_pc_hi;

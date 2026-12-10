@@ -9,6 +9,7 @@
 # S..S+420, fps counted from S+120 (the frames before warm the translator);
 # the DSi state CRC at S+420 must equal the Mac's continuous run.
 # OLDKEYS=1: the old global keys and S=1380 for every ROM (results before v144j).
+# PCWIN AUTO: the PC/phase profile covers only each ROM's measure window (older builds: all frames).
 # EXTRA="LINE;LINE": more autorun lines (A/B switches: same binary, same layout)
 # Output: device_logs/fast/<label>.tsv (batch.tsv columns) and a summary.
 # Only one DSi job at a time: a lock directory (device_logs/dsi.lock) guards it.
@@ -58,7 +59,7 @@ while IFS=$'\t' read -r rom sd end keys meas; do
   f="$ST/$(basename "$sd" | sed "s/^p_//")"
   grep -qxF "$sd" "$ST/pushed.txt" 2>/dev/null || PUSH+=("push:$f:$sd")
 done < "$L"
-{ printf 'WIFIOFF ON\nKEYS START@300/90*36:4,A@330/45*72:4\nMEASURE 1500\n'; [ -n "${EXTRA:-}" ] && echo "$EXTRA" | tr ';' '\n'; printf 'BATCH1 1800 /OpenDSi/fast_list.txt\n'; } > "$OUT/autorun.txt"
+{ printf 'WIFIOFF ON\nKEYS START@300/90*36:4,A@330/45*72:4\nMEASURE 1500\nPCWIN AUTO\n'; [ -n "${EXTRA:-}" ] && echo "$EXTRA" | tr ';' '\n'; printf 'BATCH1 1800 /OpenDSi/fast_list.txt\n'; } > "$OUT/autorun.txt"
 : > "$OUT/empty.tsv"; printf '0\n' > "$OUT/pos0.txt"
 python3 src/tools/opendsi.py --wait 400 ping > /dev/null || { echo "DSi not reachable (ping)"; exit 2; }
 timeout 1200 python3 -u src/tools/opendsi.py --wait 300 ping mkdir:/OpenDSi/states ${PUSH[@]+"${PUSH[@]}"} push:"$NDS":/OpenDSi.nds push:"$NDS":/boot.nds \
