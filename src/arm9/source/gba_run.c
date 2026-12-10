@@ -211,6 +211,7 @@ static void save_flush(run_t *r)
 }
 
 char gba_state_file[128];       // savestate to load before the run ("": none; main.c batch)
+u32 gba_pace_debt = 3;          // autorun PACE n: frames of debt a late game may catch up without waits (0: v145 lock)
 u32 gba_measure_from;           // autorun MEASURE n: fps from GBA frame n (multiple of 60; the frames before warm the translator)
 #ifdef ODSI_DEV
 const char *gba_shot_frames;   // SHOTS autorun: ",600,1200,"
@@ -276,16 +277,23 @@ static void play_frame(run_t *r, u32 frame)
     // absorbs the 0.17 %). Early: sleep until the next VBlank (CPU halted,
     // other threads run). Late (a VBlank already passed): no wait, and no
     // catch-up burst afterwards.
+    // v146: last_vbl is the VBlank this frame is due at. A late game keeps
+    // up to gba_pace_debt frames of debt: the next (light) frames do not
+    // wait, so a game below 60 fps loses no time in the wait (heavy/light
+    // frame pairs lost 3-7 %). Debt 0: the v145 lock (wait after every late frame).
     (void)frame;
-    if (gbav_vblanks != r->last_vbl) {
+    u32 now = gbav_vblanks;
+    r->last_vbl++;
+    if ((s32)(now - r->last_vbl) >= 0) {
         r->late++;
+        if (now - r->last_vbl > gba_pace_debt) r->last_vbl = now;   // too far behind: forget the debt
     } else if (gbaa_wants_more()) {
         r->refill++;                                    // early, sound buffer low: catch up (no wait)
+        r->last_vbl = now;
     } else {
         r->waits++;
-        while (gbav_vblanks == r->last_vbl) cothread_yield_irq(IRQ_VBLANK);
+        while ((s32)(gbav_vblanks - r->last_vbl) < 0) cothread_yield_irq(IRQ_VBLANK);
     }
-    r->last_vbl = gbav_vblanks;
 }
 
 static void on_trace(void *ctx, int kind, u32 a, u32 b, u32 c)
