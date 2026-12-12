@@ -120,7 +120,8 @@ if os.path.exists(pcs):
     if none: print(f'WARNING: stubs not in ITCM for {none} ROMs (ITCM full)')
 P
 # crash rows: pull the device logs now (the next bench boot may overwrite them)
-if grep -q "	crash_" "$OUT/$LABEL.tsv" 2>/dev/null; then
+# PULLLOGS=1: always pull them (DEV counter runs: GBA_JITA_IOHIT etc. are in TRAP.LOG)
+if [ -n "${PULLLOGS:-}" ] || grep -q "	crash_" "$OUT/$LABEL.tsv" 2>/dev/null; then
   mkdir -p "$OUT/$LABEL.logs"
   timeout 180 python3 -u src/tools/opendsi.py --wait 60 ping logs:"$OUT/$LABEL.logs" > "$OUT/$LABEL.logs/pull.log" 2>&1 \
     && echo "crash logs: $OUT/$LABEL.logs" || echo "WARNING: crash logs not pulled"

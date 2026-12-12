@@ -49,6 +49,9 @@ u32 gba_xlapollio;                       // A/B XLAPOLLIO: I/O polling loops als
 u32 gba_xlnoaregc;                       // A/B XLNOAREGC: polling loops with a register compare also interpreted (v110-v112)
 u32 gba_xlnosavest;                      // A/B XLNOSAVEST: 8-bit stores to 0x0E through the C I/O helper (before v108)
 u32 gba_xlnovid;                         // A/B XLNOVID: palette/VRAM/OAM accesses through the C I/O helper (before v106)
+u32 gba_xlnodisps;                      // A/B XLNODISPS: DISPCNT stores leave native code (before v148v)
+u32 gba_xlnoirqd;                       // A/B XLNOIRQD: IE/IF/IME stores through gba_write16 (sync, brk; before v148v)
+u32 gba_xlnodmald;                      // A/B XLNODMALD: DMA count/control loads and DISPCNT stores leave native code (before v148v)
 u32 gba_xlnodmax;                       // A/B XLNODMAX: a DMA start (immediate) leaves native code (before v146c)
 u32 gba_xlnohigh;                        // A/B XLNOHIGH: loads above 0x0FFFFFFF leave native code (before v140)
 u32 gba_xlnoopen;                        // A/B XLNOOPEN: wide SRAM loads and BIOS/unmapped loads leave native code (before v105)
@@ -147,6 +150,9 @@ u32 gba_xlm4a = 1;                      // DEV default = release (M4AFAST=1, v14
 #define gba_xlnoopen 0
 #define gba_xlnohigh 0
 #define gba_xlnodmax 0
+#define gba_xlnodmald 0
+#define gba_xlnoirqd 0
+#define gba_xlnodisps 0
 #define gba_xlnovid 0
 #define gba_xlnosavest 0
 #define gba_xlnoapoll 0
@@ -684,18 +690,29 @@ GBA_NWS(xl_io_high) __attribute__((noinline)) static u64 xl_io_high(gba_t *g, u3
 // palette / VRAM / OAM: xl_io_do runs it (gba_write: the same copy, latch and
 // time) and moves its cycles into the store's cost (the block's budget sees
 // them) instead of g->cycles. Returns the channel, or -1: the interpreter.
+extern bool gba_fast;                   // fast mode (gba_run.c)
+#ifdef ODSI_DEV
+static u32 xl_dmr[8];                                // v148v DEV: DMA start refusals: 0 no enable 1 was on 2 timing/IRQ 3 dest 4 src 5 count 6 budget
+#endif
 __attribute__((noinline, cold)) static int xl_dma_ok(gba_t *g, u32 off, u32 size, u32 val, u32 saved9)
 {
     int n = (int)(off - 0xB0) / 12;
     u16 v = (u16)(size == 4 ? val >> 16 : val), old = IO16(g, 0xBA + 12 * n);
-    if (!(v & 0x8000) || (old & 0x8000) || (v & 0x7000)) return -1;   // no edge, not immediate, or IRQ
+#ifdef ODSI_DEV
+#define DMR(k) do { xl_dmr[k]++; return -1; } while (0)
+#else
+#define DMR(k) return -1
+#endif
+    if (!(v & 0x8000)) DMR(0);
+    if (old & 0x8000) DMR(1);
+    if (v & 0x7000) DMR(2);                                  // not immediate, or IRQ
     u32 sad = *(const u32 *)&g->io[0xB0 + 12 * n] & (n == 0 ? 0x07FFFFFFu : 0x0FFFFFFFu);
     u32 dad = *(const u32 *)&g->io[0xB4 + 12 * n] & (n == 3 ? 0x0FFFFFFFu : 0x07FFFFFFu);
     u32 sr = sad >> 24, dr = dad >> 24;
-    if (dr < 5 || dr > 7) return -1;                        // palette, VRAM, OAM only
-    if (sr < 2 || sr == 4 || sr >= 0xD) return -1;          // EWRAM, IWRAM, video, Game Pak (no EEPROM)
+    if (dr < 5 || dr > 7) DMR(3);                           // palette, VRAM, OAM only
+    if (sr < 2 || sr == 4 || sr >= 0xD) DMR(4);             // EWRAM, IWRAM, video, Game Pak (no EEPROM)
     u32 cntl = (size == 4 ? val : IO16(g, 0xB8 + 12 * n)) & (n == 3 ? 0xFFFFu : 0x3FFFu);
-    if (!cntl || cntl > 1024) return -1;                    // r10 keeps extra cycles in 16 bits
+    if (!cntl || cntl > 1024) DMR(5);                       // r10 keeps extra cycles in 16 bits
     // Its time (gba_mem.c dma_time; bound: + a ROM page step per 128 KB) must
     // fit in this block's budget: the interpreter takes an event that comes
     // inside the DMA right after the store, native code would run on.
@@ -704,7 +721,8 @@ __attribute__((noinline, cold)) static int xl_dma_ok(gba_t *g, u32 off, u32 size
             (cntl - 1) * (w ? g->ts32[sr] + g->ts32[dr] : g->ts16[sr] + g->ts16[dr]);
     if (sr >= 8) c += ((cntl << (w ? 2 : 1)) / 0x20000 + 1) * (w ? g->tn32[sr] : g->tn16[sr]);
     u32 used = (saved9 + (saved9 << 16)) >> 16;
-    if ((s32)g->jit_dyn_lim >> 16 < (s32)(used + c + XL_IO_MARGIN)) return -1;
+    if ((s32)g->jit_dyn_lim >> 16 < (s32)(used + c + XL_IO_MARGIN)) DMR(6);
+#undef DMR
     return n;
 }
 // v146c: the store that starts it; returns the DMA's cycles (taken out of g).
@@ -762,6 +780,8 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
     }
     u32 r = a >> 24;
     u32 dma_c = 0;                       // v146c: cycles of a DMA this store ran
+    bool irq_direct = false;             // v148v: IE/IF/IME store done here
+    bool io_ns = false;                  // v148w: load without sync (gba_io_read_ns)
     s32 dma_n = -1;
     if (r == 4) {
         u32 off = a & 0x00FFFFFF, end = off + size - 1;
@@ -784,7 +804,16 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
                 // DISPCNT (only CPU writes change it): no time in them.
                 vc_val = off == 0x130 ? (s32)g->keys : (s32)IO16(g, 0x000);
                 g->io_mask |= 4;                 // as io_read16
+            } else if (!gba_xlnodmald && !gba_fast && !gba_xlnoiox && off >= 0xB8 && end < 0xE0 && (off - 0xB0) % 12 >= 8 &&
+                       (off - 0xB0) / 12 == (end - 0xB0) / 12) {
+                // v148v: DMA count/control (busy polls: DBZ 87 k exits per 300 frames). Only CPU
+                // stores and DMA ends change them; no DMA end lies in the cycles not yet ticked
+                // (xl_pending above: no event due), immediate DMAs end inside their store.
+                // Exact mode only: in fast mode a native DMA poll loop runs away (Batman Begins:
+                // 16,674 frames of line ends in one tick span, fast_line why[5]; open, v148y).
+                io_ns = !gba_xlnoirqd;
             } else if (!irq_regs) return 0;   // others change with time (timers) or are rare
+            else io_ns = !gba_xlnoirqd;      // v148w: IE/IF/IME change at events and CPU stores only
         } else if (irq_regs) {           // no IRQ may become pending in the block
             u32 ie = IO16(g, 0x200), iff = IO16(g, 0x202), ime = IO16(g, 0x208);
             for (u32 k = 0; k < size; k++) {
@@ -794,6 +823,15 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
                 else if ((b & ~1u) == 0x208) ime = (ime & ~(0xFFu << sh)) | (v << sh);
             }
             if ((ime & 1) && (ie & iff & 0x3FFF) && !(g->cpsr & 0x80)) return 0;
+            if (!gba_xlnoirqd && ((size == 2 && off != 0x20A) || (size == 4 && off == 0x200))) {
+                // v148v: the store as io_write16 does it, without gba_write16's sync, brk and
+                // next-event pass: no event is due in the cycles not yet ticked (xl_pending
+                // above), IE/IF/IME do not move the next event (io_write16), and no IRQ becomes
+                // pending (checked above). io_notify: nothing for these (on_io: DISPCNT only).
+                IO16(g, 0x200) = (u16)ie; IO16(g, 0x202) = (u16)iff; IO16(g, 0x208) = (u16)ime;
+                g->mem_writes++; g->epoch++;
+                irq_direct = true;
+            }
         } else if (size == 2 && (off == 0x10A || off == 0x10E)) {
             return xl_timer_ctl(g, off, (u16)val, saved, site);
         } else if (!gba_xlnoiox && off >= 0xB0 && end < 0xE0 && (off - 0xB0) / 12 == (end - 0xB0) / 12
@@ -808,6 +846,10 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
             // is drawn from them at VBlank).
             // DMA source / destination (and the 16-bit count): stored only;
             // the channel latches them when its control enables it.
+        } else if (!gba_xlnodmald && !gba_xlnodisps && !gba_fast && !gba_xlnoiox && size == 2 && off == 0x000) {
+            // (exact mode only: fast-mode runaway in Digimon Battle Spirit 2, v148z)
+            // v148v: DISPCNT: a plain store in the core; read only at VBlank (gba_render, an event)
+            // and by VRAM byte stores (the C helper, at run time). Colin McRae: 64 k exits / 300 frames.
         } else if (size == 2 && (off == 0x108 || off == 0x10C)) {
             // TM2/TM3 reload. A running timer could overflow in the cycles
             // not yet ticked, with the old value: only when its next overflow
@@ -850,7 +892,8 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
     }
     if (!store && !gba_xlnobuspc) g->bus_site = (u32)(uintptr_t)site;   // v109: bus_pc resolved when used (gba_bus_fix)
     if (store) {
-        if (__builtin_expect(dma_n >= 0, 0)) dma_c = xl_dma_store(g, a, size, val);   // v146c
+        if (irq_direct) { }
+        else if (__builtin_expect(dma_n >= 0, 0)) dma_c = xl_dma_store(g, a, size, val);   // v146c
         else {
         g->mem_writes++;                 // as the interpreter's wr8/16/32
         if (size == 4) gba_write32(g, a, val);
@@ -861,7 +904,8 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
         xl_sink = (u32)vc_val;                                       // VCOUNT (computed above)
         g->io_reads++;                                               // as gba_read16
     } else {
-        xl_sink = size == 4 ? gba_read32(g, a) : size == 2 ? gba_read16(g, a) : gba_read8(g, a);
+        if (io_ns) xl_sink = gba_io_read_ns(g, a, size);
+        else xl_sink = size == 4 ? gba_read32(g, a) : size == 2 ? gba_read16(g, a) : gba_read8(g, a);
     }
     u32 d = (size == 4 ? g->tn32[r] : g->tn16[r]) + (store ? 0 : 1) + dma_c;   // t_data: loads + 1 internal cycle (+ v146c DMA)
     if (g->pf_live) {                    // Game Pak code with prefetch: it reads on meanwhile
@@ -875,6 +919,7 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
 // DEV: which accesses leave native code (key: bit 31 store, bits 30-28 size,
 // bits 27-24 region, low bits the I/O offset). Small open table.
 static struct { u32 key, n; } iom[128], iomh[128];   // misses, hits (W3 step 1)
+static u32 xio_ticks, xio_calls;                     // v148v DEV: time inside gba_xl_io (BUS_CLOCK ticks), calls
 static __attribute__((noinline)) void iom_note(u32 a, const u32 *site, int hit)
 {
     u32 insn = site[1];
@@ -897,8 +942,12 @@ GBA_NWS(gba_xl_io) __attribute__((used, noinline, target("arm"), optimize("O2"))
 #ifdef ODSI_DEV
     u8 brk0 = g->brk;
 #endif
+#ifdef ODSI_DEV
+    u32 xio_t0 = cpuGetTiming();
+#endif
     u64 r = xl_io_do(g, a, saved, site);
 #ifdef ODSI_DEV
+    xio_ticks += cpuGetTiming() - xio_t0; xio_calls++;
     if (r) { jita_stats.io_hit++; iom_note(a, site, 1); } else { jita_stats.io_miss++; iom_note(a, site, 0); }
     if (r && !brk0 && g->brk) xl_io_brk++;          // a native hit that set brk (one more outer-loop pass)
 #endif
@@ -5265,9 +5314,26 @@ void jita_rates(void *fp, int reset)
         memset(xe_n, 0, sizeof(xe_n)); memset(rk_n, 0, sizeof(rk_n)); memset(lk_n, 0, sizeof(lk_n));
         memset(nbw, 0, sizeof(nbw)); memset(xw, 0, sizeof(xw)); nb_calls = 0; memset(rk_pc, 0, sizeof(rk_pc)); memset(rk_c, 0, sizeof(rk_c));
         memcpy(b0, now, sizeof(b0));
+        memset(iom, 0, sizeof(iom)); memset(iomh, 0, sizeof(iomh));   // v148v: I/O access counts of the window
+        xio_ticks = xio_calls = 0; memset(xl_dmr, 0, sizeof(xl_dmr));
         return;
     }
     FILE *f = fp;
+    fprintf(f, "GBA_XLIOTIME calls=%lu ticks=%lu\n", (unsigned long)xio_calls, (unsigned long)xio_ticks);
+    fprintf(f, "GBA_XLDMAREF noen=%lu wason=%lu timing=%lu dest=%lu src=%lu count=%lu budget=%lu\n", (unsigned long)xl_dmr[0], (unsigned long)xl_dmr[1],
+            (unsigned long)xl_dmr[2], (unsigned long)xl_dmr[3], (unsigned long)xl_dmr[4], (unsigned long)xl_dmr[5], (unsigned long)xl_dmr[6]);
+    for (int pass = 0; pass < 2; pass++) {                        // v148v: top I/O addresses from native code (hits: gba_xl_io served; misses: left native)
+        fprintf(f, pass ? "GBA_IOMISS" : "GBA_IOHIT");
+        for (int k = 0; k < 12; k++) {
+            int b = -1;
+            for (int i = 0; i < 128; i++) { u32 n = pass ? iom[i].n : iomh[i].n; if (n && (b < 0 || n > (pass ? iom[b].n : iomh[b].n))) b = i; }
+            if (b < 0) break;
+            u32 key = pass ? iom[b].key : iomh[b].key, n = pass ? iom[b].n : iomh[b].n;
+            fprintf(f, " %s%lu:%07lx:%lu", key >> 31 ? "st" : "ld", (unsigned long)((key >> 28) & 7), (unsigned long)(key & 0x0F0003FF), (unsigned long)n);
+            if (pass) iom[b].n = 0; else iomh[b].n = 0;
+        }
+        fprintf(f, "\n");
+    }
     fprintf(f, "GBA_XLRATES enter=%lu end_region=%lu end_noblock=%lu end_budget=%lu end_declined=%lu end_n0=%lu end_chain64=%lu runs=%lu slot_exits=%lu end_cpsr=%lu"
             " | rk_none=%lu rk_cpsr=%lu rk_arm_dyn=%lu rk_arm_slot=%lu rk_t_dyn=%lu rk_t_static=%lu rk_n0=%lu rk_miss=%lu"
             " | lk_no_lent=%lu lk_full=%lu lk_dyn_arm=%lu lk_dyn_new=%lu lk_dyn_retarget=%lu lk_static=%lu"
@@ -5355,6 +5421,7 @@ void jita_log(void)
     { extern u32 gba_ptr[64][4], gba_ptr_n;
       for (u32 i = 0; i < gba_ptr_n; i++) TRAPLOG("GBA_PTR", "%02lu pc=%08lx cpsr=%08lx hle=%08lx jr=%08lx", (unsigned long)i, (unsigned long)gba_ptr[i][0],
               (unsigned long)gba_ptr[i][1], (unsigned long)gba_ptr[i][2], (unsigned long)gba_ptr[i][3]); }
+    int sv[16], nsv = 0; u32 svn[16];
     for (int k = 0; k < 16; k++) {                    // top I/O misses (exits from native code)
         int b = -1;
         for (int i = 0; i < 128; i++) if (iom[i].n && (b < 0 || iom[i].n > iom[b].n)) b = i;
@@ -5362,8 +5429,10 @@ void jita_log(void)
         u32 key = iom[b].key;
         TRAPLOG("GBA_JITA_IOMISS", "%s%lu addr=%08lx n=%lu", key >> 31 ? "st" : "ld", (unsigned long)((key >> 28) & 7),
                 (unsigned long)(key & 0x0F0003FF), (unsigned long)iom[b].n);
-        iom[b].n = 0;
+        sv[k] = b; svn[k] = iom[b].n; nsv = k + 1; iom[b].n = 0;
     }
+    for (int k = 0; k < nsv; k++) iom[sv[k]].n = svn[k];   // v148v: keep the counts for the batch line
+    nsv = 0;
     for (int k = 0; k < 16; k++) {                    // top I/O hits (served natively through gba_xl_io)
         int b = -1;
         for (int i = 0; i < 128; i++) if (iomh[i].n && (b < 0 || iomh[i].n > iomh[b].n)) b = i;
@@ -5371,8 +5440,10 @@ void jita_log(void)
         u32 key = iomh[b].key;
         TRAPLOG("GBA_JITA_IOHIT", "%s%lu addr=%08lx n=%lu", key >> 31 ? "st" : "ld", (unsigned long)((key >> 28) & 7),
                 (unsigned long)(key & 0x0F0003FF), (unsigned long)iomh[b].n);
-        iomh[b].n = 0;
+        sv[k] = b; svn[k] = iomh[b].n; nsv = k + 1; iomh[b].n = 0;
     }
+    for (int k = 0; k < nsv; k++) iomh[sv[k]].n = svn[k];   // v148v: keep the counts for the batch line
+    nsv = 0;
     TRAPLOG("GBA_JITA_M4A", "instructions_k=%lu", (unsigned long)(jita_stats.m4a / 1000));
     TRAPLOG("GBA_XL_SAVEGATE", "unknown=%lu due=%lu form=%lu near=%lu ok=%lu", (unsigned long)xl_sgw[0], (unsigned long)xl_sgw[1], (unsigned long)xl_sgw[2], (unsigned long)xl_sgw[3], (unsigned long)xl_sgw[4]);
     for (int i = 0; i < 64; i++) if (n0c[i] > 20000) TRAPLOG("GBA_XL_N0", "key=%08lx n=%lu (bit31: left at a miss)", (unsigned long)n0k[i], (unsigned long)n0c[i]);

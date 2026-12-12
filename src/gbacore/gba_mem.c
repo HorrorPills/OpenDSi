@@ -1351,6 +1351,19 @@ __attribute__((noinline)) static void cart_write16(gba_t *g, u32 a, u16 v)
     else if (g->rtc) gba_rtc_write(g, a, v);
 }
 
+// v148v: a CPU I/O load without gba_sync / brk (translated code, xl_io_do): only for
+// registers that change at events alone (IE, IF, IME, DMA control), with no event due
+// in the cycles not yet ticked (the caller checks). Same value and io_reads count as
+// gba_read8/16/32.
+GBA_NWS(gba_io_read_ns) u32 gba_io_read_ns(gba_t *g, u32 a, u32 size)
+{
+    a &= 0x3FF;
+    if (size == 4) { a &= ~3u; g->io_reads += 2; return io_read_cpu(g, a) | (u32)io_read_cpu(g, a + 2) << 16; }
+    g->io_reads++;
+    u16 v = io_read_cpu(g, a & ~1u);
+    return size == 2 ? v : (a & 1) ? v >> 8 : v & 0xFF;
+}
+
 GBA_HOT u16 gba_read16(gba_t *g, u32 a)
 {
     BUSCNT(0, a);

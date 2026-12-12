@@ -7,4 +7,6 @@ Denki Blocks [E].gba	tutorial
 Supercampeones [J].gba	menu
 Wario Ware-inc.gba	gameplay
 Mortal Kombat Deadly Alliance.gba	gameplay
-1942.gba	gameplay, BG garbled (PocketNES render bug)
+1942.gba	menu? PocketNES: plain blue picture after its game menu in the bench window (picrate 0; Mac render)
+Chessmaster [E].gba	menu: board waits for the first move (script cannot move a piece; picrate 0)
+Iridion 3D.gba	menu: black screen after the title from frame ~1300 (picrate 0; possible core hang)

@@ -222,6 +222,7 @@ static u32 hash(const u8 *d, size_t n)
     return h;
 }
 
+static unsigned pr_changes, pr_frames;            // PICRATE
 static uLong fbh_crc; static unsigned long long fbh_ns; static unsigned fbh_n;
 
 static u32 tr_lo, tr_hi;
@@ -269,6 +270,16 @@ static void on_frame(void *ctx, u32 frame)
         fbh_ns += (t1.tv_sec - t0.tv_sec) * 1000000000ull + (t1.tv_nsec - t0.tv_nsec);
         fbh_n++;
         fbh_crc = crc32(fbh_crc, (const Bytef *)fbh, sizeof(fbh));
+    }
+    // PICRATE=lo,hi: render frames lo..hi-1 and count those whose picture differs
+    // from the frame before (the game's own picture rate in that window).
+    static int pr_lo = -2, pr_hi;
+    if (pr_lo == -2) { const char *e = getenv("PICRATE"); pr_lo = e ? atoi(e) : -1; pr_hi = e && strchr(e, ',') ? atoi(strchr(e, ',') + 1) : 0; }
+    if (pr_lo >= 0 && frame >= (u32)pr_lo && frame < (u32)pr_hi) {
+        static u16 pb[2][240 * 160]; static int cur;
+        gba_render(g, pb[cur], 240, 0);
+        if (frame > (u32)pr_lo && memcmp(pb[0], pb[1], sizeof(pb[0]))) pr_changes++;
+        pr_frames++; cur ^= 1;
     }
     if (key_script) {   // KEYS=frame:BTN[+BTN]:len,...  (hold from frame for len frames)
         static const char *names[10] = { "A", "B", "SELECT", "START", "RIGHT", "LEFT", "UP", "DOWN", "R", "L" };
@@ -580,6 +591,7 @@ int main(int argc, char **argv)
         if (sf) { fwrite(g.sram, 1, GBA_SRAM_SIZE, sf); fclose(sf); }
     }
         printf("STATE_HASH crc=%08lx cycles=%llu\n", (unsigned long)h, (unsigned long long)g.cycles);
+        if (pr_frames) printf("PICRATE frames=%u changes=%u rate=%.1f\n", pr_frames, pr_changes, pr_frames > 1 ? 59.7275 * pr_changes / (pr_frames - 1) : 0.0);
         if (fbh_n) printf("FB_HASH crc=%08lx renders=%u us_per_render=%llu\n", (unsigned long)fbh_crc, fbh_n, fbh_ns / fbh_n / 1000);
         fprintf(stderr, "SPIN_SKIPPED %llu\n", (unsigned long long)g.spin_skipped);
     }

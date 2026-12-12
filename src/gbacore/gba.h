@@ -274,6 +274,7 @@ void gba_tick(gba_t *g, u32 cycles);
 u32  gba_event_dist(gba_t *g);
 u32  gba_obs_dist(gba_t *g);    // cycles to the next change visible by an I/O read
 u32  gba_line_dist(gba_t *g, bool hblank);  // cycles to the next line end (or HBlank start)  // cycles to the next video/timer event (>= 1)
+u32 gba_io_read_ns(gba_t *g, u32 a, u32 size);   // v148v: I/O load without sync (event-only registers)
 void gba_sync(gba_t *g);        // give pending cycles to gba_tick now       // video, timers, DMA timing, IRQ flags
 bool gba_irq_pending(gba_t *g);
 

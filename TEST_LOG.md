@@ -1592,3 +1592,83 @@ So the ARM->Thumb link HIT itself is wrong (a hit needs a fill; no fill = no hit
 Sanity check: 8 melonDS runs on this target; gain not measurable until fixed (estimate +3-5 % for ~12 HBlank-IRQ games: ~900 of ~1500 dispatcher entries per frame are cross-state BX). PARKED. Next attempt: XL_RING with a larger ring and a stop at the first hit in IRQ mode; compare g->r[13] / banked SP before and after the hit with the miss path.
 DEV tools kept: XL_RING, XLNOFILL4, XLNOXGATE, dtab_x (release: compiled out, links off).
 v148u release check: gate GAMES EXACT; DSi 14 ROMs EXACT, 30.26 fps (v148t 30.29). Results database: src/tools/resdb.py, device_logs/results.db (local).
+
+### Review #8: measurement + sanity check + results DB
+
+| Question | Answer | Action |
+|---|---|---|
+| Data gap | DEV counter runs: TRAP.LOG is lost to the reboot after the bench | DEV counters go into batchpcs (GBA_IOHIT/IOMISS, GBA_XLIOTIME); fastbench PULLLOGS=1 |
+| Data gap | DEV builds have cross-state links ON by default (crash): every DEV DSi run needs XLNOXLINK | noted; DEV default should follow release (todo) |
+| Data gap | gba_xl_io: 6-7 % of exact time in IRQ games, but only ~2-70 calls per 300-frame window counted | GBA_XLIOTIME (calls + ticks inside gba_xl_io) running |
+| Sanity | cross-state links: 8 runs, parked (crash narrowed) | moved to I/O (targets: io 16 % weighted) |
+| Native render rate | web: Doom II variable, Colin McRae unverified, SMB Jr unverified (has an in-game fps display) | resdb games table; most GBA games have no published number |
+
+### v148v/v148w: I/O hits (IRQ-bound games) — BREAKTHROUGH +11 %
+
+| Step | Finding |
+|---|---|
+| DEV counters | ~2,000 gba_xl_io calls/frame; hits are IE/IF/IME (0x200/0x202/0x208) in per-line IRQ handlers; misses: DMA3 control polls (DBZ 87 k / 300 frames), DISPCNT stores (Colin 64 k) |
+| Cost | each I/O store went through gba_write16: gba_sync + brk = 1 (extra outer-loop pass) + next-event pass: ~570 cycles |
+| v148v | DMA count/control loads and DISPCNT 16-bit stores served natively |
+| v148w | IE/IF/IME stores (16-bit, 32-bit IE+IF) done directly in xl_io_do (no IRQ becomes pending: checked; no event due: xl_pending) |
+| Tool error | A/B knobs are `#define 0` in release: EXTRA="XLNO..." runs the same code. Compare frozen builds instead |
+
+Same session, 8 IRQ games, exact mode, all EXACT (melonDS GAMES EXACT):
+
+| Game | v148u | v148w |
+|---|---|---|
+| DBZ Taiketsu | 33.5 | 39.5 |
+| Colin McRae | 13.0 | 14.9 |
+| Contra | 23.7 | 26.9 |
+| ISS | 15.7 | 17.5 |
+| Van Helsing | 20.2 | 22.3 |
+| Jimmy Neutron | 24.1 | 26.3 |
+| Sword of Mana | 13.8 | 14.4 |
+| Frogger | 19.9 | 20.5 |
+| mean | 20.5 | 22.8 |
+
+### Review #9: measurement + sanity + results DB + native rate
+
+| Question | Answer | Action |
+|---|---|---|
+| Tool error | release A/B with EXTRA="XLNO..." ran the same code (knobs are `#define 0`); v148v "no gain" was false | compare frozen builds in one session (base148u vs v148w) |
+| Tool error | resdb `sql` did not commit (a delete was lost) | fixed |
+| Data gap | native render rates: web has no numbers for 7 of 7 games checked | new `picrate.py`: Mac probe renders the bench window, counts picture changes; `games.measured` |
+| Data gap | picrate 0 (still picture in all 300 window frames): Iridion 3D, 1942, Chessmaster, Xploder | play windows to check (Iridion moves at 780-1080) |
+| Sanity | I/O target: +11 % in 2 runs | continue: IE/IF/IME + DMA control loads without sync (v148x, gate EXACT, DSi queued) |
+
+picrate (59 ROMs, exact core, play keys): 31 ROMs >= 57 (picture every frame), 3D / racing 15-31
+(NFS U 14.6, NFS MW 18.6, Stuntman 19.8, Eragon 26.6, Doom 2 27.4, GT Racers 30.8, Driver 2 31.0),
+Contra 34, Sword of Mana 36, Van Helsing 42. This is an upper bound of the game's own rate.
+
+### v148w full run; fast-mode runaway; v148x/v148y
+
+| Run | Result |
+|---|---|
+| v148w exact, 59 ROMs | 59/59 EXACT, mean 32.99 fps (v148t 31.99) |
+| v148w fast, 59 ROMs | 6 ROMs ~1000 fps (runaway: ~16,700 frames of line ends in one tick span), Driver 2 crash UNDEF 02046614 |
+| bisect (DEV knobs, fast) | cause: native DMA control loads (not DISPCNT, not IRQ stores); with the v148x no-sync loads only Batman Begins still runs away |
+| v148x (IE/IF/IME + DMA control loads without sync) | irq8 exact 22.8 -> 23.45 (+3 %), 8/8 EXACT, gate EXACT |
+| v148y | DMA control loads native in exact mode only; full exact + fast run queued |
+
+### v148y full run; Digimon bisect; v148z
+
+| Check | Result |
+|---|---|
+| v148y exact, 59 | 59/59 EXACT, 33.05 fps (v148t 31.99) |
+| v148y fast, 59 | 47 >= 59.8, mean 107.8, no crash (Driver 2 OK); Digimon BS2 1024 fps (runaway), Wario Ware 954 (as v148t) |
+| Digimon (DEV fast) | runaway from the native DISPCNT store (XLNODISPS: 64 fps) |
+| Tang Tang 43.1 | one-off (2x2 repeats: 52.8-53.2) |
+| Iridion 3D | 28.1-28.3 in v148w and v148y (v148t 30.1): -6 %, open |
+| v148z | DISPCNT native store exact-only too; full run queued |
+
+### Play-window check (picrate 0 ROMs; Mac probe snapshots, play keys)
+
+| ROM | Frames 150-1000 | Bench window 1500-1800 | Status |
+|---|---|---|---|
+| 1942 | PocketNES game menu | plain blue | menu? (render or hang: open) |
+| Iridion 3D | logos, title at 1200 | black from ~1300 | menu (possible core hang: open) |
+| Chessmaster | board at 700 | board, no move (A does not pick a piece) | menu (script: open) |
+| Xploder | "Working.." | same | utility |
+
+playstatus.tsv updated; resdb targets exclude menu/utility. Rule check: a single screenshot cannot show a still game; picrate 0 can.

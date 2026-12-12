@@ -9,7 +9,11 @@ Compact output for review every 3 runs.
   resdb.py rom <substring>                 one ROM over all runs
   resdb.py targets [ver]                   where the time goes in ROMs < 60 fps (fast), weighted by the fps gap
   resdb.py trend                           mean fps / ROMs at 60 per run
+  resdb.py game <name> <native_fps|-> <verified|variable|unverified> <source> [note]   original GBA render rate (web-verified only)
+  resdb.py games                           native render rates
   resdb.py sql "<query>"
+picrate.py --db: measured picture rate (Mac probe, bench window) into games.measured.
+NOTE: our fps = emulation speed (target 59.73 for every game); native_fps = pictures the game draws per second on a GBA.
 """
 import sys, os, sqlite3, subprocess, re
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -24,6 +28,8 @@ def db():
     create table if not exists rom(run int, name text, fps real, stop text, cpu int, ftmax int, vsync int, played text, primary key(run, name));
     create table if not exists prof(run int, name text, xl real, stub real, interp real, disp real, io real, ev real, primary key(run, name));
     create table if not exists findings(id integer primary key, ver text, area text, effect text, status text, text text,
+        date text default (date('now')));
+    create table if not exists games(name text primary key, native_fps text, status text, source text, note text,
         date text default (date('now')));''')
     return c
 
@@ -84,7 +90,7 @@ def targets(ver=None):
     q = "select id, ver from runs where mode='{}' and list='all59'" + (f" and ver='{ver}'" if ver else '') + ' order by id desc limit 1'
     fr = c.execute(q.format('fast')).fetchone(); er = c.execute(q.format('ex')).fetchone()
     if not fr or not er: print('need an all59 ex + fast run'); return
-    slow = c.execute('select name, fps from rom where run=? and fps < 59.8 and played not in ("utility")', (fr[0],)).fetchall()
+    slow = c.execute('select name, fps from rom where run=? and fps < 59.8 and played not like "utility%" and played not like "menu%"', (fr[0],)).fetchall()
     tot = dict.fromkeys(CATS, 0.0)
     print(f'fast < 60 ({fr[1]}): {len(slow)} ROMs; exact profile shares, weighted by the fps gap to 60:')
     for name, fps in sorted(slow, key=lambda x: x[1]):
@@ -92,7 +98,8 @@ def targets(ver=None):
         if not p: continue
         gap = (59.8 - fps) / 59.8
         for k, v in zip(CATS, p): tot[k] += v * gap
-        print(f'  {short(name):28s} fast {fps:5.1f} | ' + ' '.join(f'{k} {v:4.1f}' for k, v in zip(CATS, p)))
+        nf = c.execute('select native_fps, status, measured from games where name=?', (name,)).fetchone()
+        print(f'  {short(name):28s} pic {(nf[2] or "?") if nf else "?":>3s} fast {fps:5.1f} | ' + ' '.join(f'{k} {v:4.1f}' for k, v in zip(CATS, p)))
     s = sum(tot.values()) or 1
     print('weighted impact: ' + ', '.join(f'{k} {100 * v / s:.0f}%' for k, v in sorted(tot.items(), key=lambda x: -x[1])))
 
@@ -106,4 +113,7 @@ if __name__ == '__main__':
     {'run': lambda: ingest(a[1:]), 'find': lambda: (db().execute('insert into findings(ver, area, effect, status, text) values (?,?,?,?,?)',
         (a[1], a[2], a[3], a[4], ' '.join(a[5:]))).connection.commit(), print('ok')),
      'summary': summary, 'rom': lambda: rom(a[1]), 'targets': lambda: targets(a[1] if len(a) > 1 else None),
-     'trend': trend, 'sql': lambda: [print(*r, sep=' | ') for r in db().execute(a[1])]}[a[0]]()
+     'trend': trend,
+     'game': lambda: (db().execute('insert or replace into games(name, native_fps, status, source, note) values (?,?,?,?,?)',
+        (a[1], a[2], a[3], a[4], ' '.join(a[5:]))).connection.commit(), print('ok')),
+     'games': lambda: [print(f'{short(r[0]):28s} web {r[1] or "-":>8s} {r[2] or "-":10s} meas {r[5] or "-":>3s}  {r[3] or ""}  {r[4] or ""}') for r in db().execute('select name, native_fps, status, source, note, measured from games order by name')], 'sql': lambda: (lambda c: ([print(*r, sep=' | ') for r in c.execute(a[1])], c.commit()))(db())}[a[0]]()

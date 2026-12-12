@@ -701,6 +701,9 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnovimm;
         gba_xlnovimm = 1;
     }
+    else if (!strcmp(line, "XLNODISPS")) { extern u32 gba_xlnodisps; gba_xlnodisps = 1; }     // A/B: DISPCNT stores leave native code (v148v)
+    else if (!strcmp(line, "XLNOIRQD")) { extern u32 gba_xlnoirqd; gba_xlnoirqd = 1; }       // A/B: IE/IF/IME stores through gba_write16 (v148v)
+    else if (!strcmp(line, "XLNODMALD")) { extern u32 gba_xlnodmald; gba_xlnodmald = 1; }     // A/B: DMA control loads leave native code (v148v)
     else if (!strcmp(line, "XLNODMAX")) { extern u32 gba_xlnodmax; gba_xlnodmax = 1; }       // A/B: immediate DMA starts leave native code (v146c)
     else if (!strcmp(line, "XLNOHIGH")) {                // A/B: loads above 0x0FFFFFFF leave native code (before v140)
 #ifdef ODSI_DEV
