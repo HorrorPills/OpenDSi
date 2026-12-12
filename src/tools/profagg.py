@@ -13,6 +13,18 @@ syms = []
 for l in subprocess.run([nm, '-n', '-S', elf], capture_output=True, text=True).stdout.splitlines():
     f = l.split()
     if len(f) == 4 and f[2] in 'tTwW': syms.append((int(f[0], 16), int(f[1], 16), f[3]))
+# size-0 symbols (assembly: memcpy/memset, libnds IRQ code) have no '-S' size: nm prints 3 fields.
+# They cover up to the next symbol (was: one byte -> 2-5 % of samples 'unknown').
+_sz = {a for a, _, _ in syms}
+_z = []
+for l in subprocess.run([nm, '-n', elf], capture_output=True, text=True).stdout.splitlines():
+    f = l.split()
+    if len(f) == 3 and f[1] in 'tTwW' and not f[2].startswith('$') and int(f[0], 16) not in _sz: _z.append((int(f[0], 16), f[2]))
+_all = sorted([(a, a + sz) for a, sz, _ in syms] + [(a, a) for a, _ in _z])
+for a, n in _z:
+    nxt = min((b for b, _ in _all if b > a), default=a + 4)
+    syms.append((a, min(nxt - a, 0x1000), n))
+syms.sort()
 def symname(a, stub):
     if stub and stub[0] <= a < stub[1]: return '[stubs]'
     for s, sz, n in syms:
@@ -32,7 +44,11 @@ def cat(n):
              'gba_obs_dist', 'gba_line_dist', 'tm_update', 'dma_trigger', 'dma_run', 'dma_fast', 'irq_raise'): return 'events/timing/DMA'
     if n.startswith('gbaa') or n.startswith('psg') or n.startswith('snd') or 'm4a' in n: return 'sound'
     if n.startswith('stage_') or n.startswith('ln_') or n.startswith('gbav') or 'copy_vram' in n or 'render' in n: return 'video'
-    if n in ('lz77', 'cpu_set', 'huff', 'rle', 'bit_unpack', 'diff_unfilter', 'gba_hle_swi', 'swiIntrWait', 'swiWaitForVBlank'): return 'BIOS HLE / wait'
+    if n in ('lz77', 'cpu_set', 'huff', 'rle', 'bit_unpack', 'diff_unfilter', 'gba_hle_swi', 'swiIntrWait', 'swiWaitForVBlank', 'bios_irq_hle', 'do_swi'): return 'BIOS HLE / wait'
+    if n in ('irqSet', 'irqTable', 'cpuGetTiming', 'cpuStartTiming', 'IntrMain', 'irqHandler', '__libnds_mpu_jump_past_dtcm'):
+        return 'host IRQ / libnds'                            # v148t: was 'other C'
+    if 'memcpy' in n or 'memset' in n or 'wordset' in n or n.startswith('__ndsabi_') or 'divsi3' in n or 'udivsi3' in n:
+        return 'memcpy/memset/divide'
     if n == '?': return 'unknown'
     if n == '?other': return 'other (BIOS, IRQ, misc)'
     return 'other C'
@@ -63,7 +79,9 @@ for l in open(pcs, errors='replace'):
         if l.startswith(tag):
             for o, c in re.findall(r'([0-9a-f]+):(\d+)', l[len(tag):]):
                 a = base + int(o, 16); parts = collections.Counter(symname(a + k, cur['stub']) for k in range(0, step, 16))
-                for n, w in parts.items(): cur['c'][n] += int(c) * w / (step // 16)
+                if len(parts) > 1: parts.pop('?', None)       # padding between hot functions never runs: the bin's
+                ws = sum(parts.values())                      # samples go to the code slices in it
+                for n, w in parts.items(): cur['c'][n] += int(c) * w / ws
                 if tag == 'GBA_PCS_NW256': cur['other_nonw'] -= int(c)
     if l.startswith('GBA_PCS_NW256'): cur['c']['?other'] += max(cur['other_nonw'], 0)
 slow = [r for r in roms if r['tot'] and r['idx'] in fps and fps[r['idx']][0] < maxf]

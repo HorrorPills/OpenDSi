@@ -4,6 +4,7 @@
 
 #include "../../gbacore/gba.h"
 
+void gbaa_prealloc(void);                   // ring + PSG buffers (before the ROM cache)
 void gbaa_begin(gba_t *g);                  // before the run: hook the core
 void gbaa_sample(void *ctx, int ch, s8 v);  // core callback: one played byte
 void gbaa_frame(void);                      // once per GBA frame

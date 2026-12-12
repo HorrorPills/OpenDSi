@@ -89,8 +89,11 @@ static void psg_update(void)
     }
 }
 
-static void psg_begin(void)
+// v148t: called before the ROM cache takes the heap (gba_run.c), so these
+// buffers never fail late (v148r bench: SHOTS AUTO left no room -> no PSG sound).
+void gbaa_prealloc(void)
 {
+    if (!ring) ring = aligned_alloc(32, 2 * RING);
     if (!psg_buf) {
         psg_buf = aligned_alloc(32, (PSG_BUF_SIZE + 31) & ~31);
         if (!psg_buf) return;
@@ -99,6 +102,12 @@ static void psg_begin(void)
         psg_noise(psg_buf + PSG_BUF_NOISE, PSG_NOISE15_LEN, false);
         DC_FlushRange(psg_buf, PSG_BUF_SIZE);
     }
+}
+
+static void psg_begin(void)
+{
+    if (!psg_buf) gbaa_prealloc();
+    if (!psg_buf) return;
     odsi_mbox_t *m = ODSI_MBOX;
     m->psg_wave_src = (u32)(uintptr_t)(psg_buf + PSG_BUF_WAVE);
     m->psg_noise_src[0] = (u32)(uintptr_t)(psg_buf + PSG_BUF_NOISE);

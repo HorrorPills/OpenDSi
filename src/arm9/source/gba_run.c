@@ -127,6 +127,7 @@ static void call_on_stack(void *arg, void (*fn)(void *), void *sp_top)
 // RAM. Host probe: the deepest core-only chain is two levels of sound-DMA
 // recursion (dma_run -> write -> sync -> tick -> snd_timer -> dma_run).
 static u8 *aux_top;          // top of the aux stack, NULL = core already on it
+static u8 *run_stack;        // aux stack (RUN_STACK_BYTES), allocated before the ROM cache (v148t)
 static bool on_aux;
 typedef struct { void *ctx; u32 arg; u8 *ret; } cb_args_t;
 #define ON_AUX(fn, c, a, rettype) do {                                     \
@@ -640,6 +641,8 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
 #endif
     if (gba_jita_on && !jita_alloc())                   // translator memory first (Lazarus: 3 MB arena
         TRAPLOG("GBA_JITA", "alloc_failed=1");          // failed after the cache: 16.8 instead of ~45 fps)
+    gbaa_prealloc();                                    // v148t: audio + run stack before the ROM cache (never fail late)
+    if (!run_stack) run_stack = aligned_alloc(8, RUN_STACK_BYTES);
     if (!cache_pool) {
         cache_slots = isDSiMode() ? 200 : 12;
         while (cache_slots >= 12) {
@@ -750,8 +753,6 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
     r.play_t0 = r.t0;
     r.last_vbl = gbav_vblanks;
     u32 stack_used = 0;
-    static u8 *run_stack;
-    if (!run_stack) run_stack = aligned_alloc(8, RUN_STACK_BYTES);
     {   void *gbaa_bufs(int i);
         gba_heap_info[6] = (u32)(uintptr_t)gbaa_bufs(0); gba_heap_info[7] = (u32)(uintptr_t)gbaa_bufs(1);
         gba_heap_info[8] = (u32)(uintptr_t)run_stack; gba_heap_info[9] = (u32)(uintptr_t)r.slot_page; }

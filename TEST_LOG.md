@@ -1532,3 +1532,25 @@ Shots FEW COLOURS (same in v148k): 1942, Iridion 3D, DKC2 exact shots.
 ### v148s: more DTCM room (gate GAMES EXACT; DSi 14 ROMs EXACT)
 
 run_gba_inner: gba_result_t and gba_run_result_t now static (frame 500 -> 180 B). Batch dtcm_room 3,680 -> 4,016 B, stackpath 0 (DTCM core + aux callbacks), 30.28 fps (v148r 30.31: same). Margin over the 3 KB rule: 944 B; core need 2,028-2,348 B.
+
+### Review #7: measurement + sanity check (after stack A/B, v148r full run, v148s check)
+
+| Question | Answer | Action |
+|---|---|---|
+| Do the benches measure real play? | NO, twice: SHOTS AUTO (96 KB shot buffer) made (1) the run-stack malloc fail (bench on DTCM, real play on main RAM, until v148r) and (2) the PSG buffer malloc fail (59/59 rows psg=0: no PSG sound work in the bench) | v148t: ring, PSG buffer and run stack allocated before the ROM cache (never fail late); GBA_HEAP line shows them per ROM |
+| Data gap | 5.3 % "unknown" PCs in the exact profile | next: classify them (GBA_PCS other / main-RAM ranges) |
+| Data gap | fast mode +11.5 % v148k -> v148r not explained | low value (a gain, both on DTCM); no bisect unless a regression shows |
+| Is the target worth it? | the heap/stack hunt gave +6 % real play and found 2 bench biases: yes. Closed with v148t. | next target: general core speed (15 fast-mode ROMs < 60 are CPU- or IRQ-bound; exact gains help both modes) |
+
+### v148t: bench = real play (gate GAMES EXACT; DSi 14 ROMs EXACT x2)
+
+| Run | fps | PSG buffer | run stack | stack path |
+|---|---|---|---|---|
+| no shots (real play) | 30.29 | yes | yes | 0 |
+| SHOTS AUTO (bench) | 30.16 (median per ROM 0.0 %) | yes (v148r: missing in 59/59) | yes | 0 |
+
+Audio ring, PSG buffer and run stack are now allocated before the ROM cache. Benches with shots now include the PSG sound work.
+Tool limit: GBA_HEAP free_above is not the free heap (the 16 B probe can land in a lower free hole).
+profagg: size-0 (assembly) symbols cover up to the next symbol; padding slices between hot functions get no samples; new categories "memcpy/memset/divide", "host IRQ / libnds"; BIOS HLE includes bios_irq_hle and do_swi. Unknown: 5.3 % -> 0.0 %.
+
+v148r exact profile with the fixed tool (59 ROMs, %): translated 29.2, interpreter 11.0, stubs 10.4, other C 9.3, dispatcher 8.7, events/timing/DMA 8.6, I/O + slow memory 8.0, translate 4.6, video 2.8, sound 2.6, memcpy/memset/divide 1.9, BIOS HLE 1.7, host IRQ 1.3.
