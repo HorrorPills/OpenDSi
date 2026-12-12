@@ -9,7 +9,11 @@ reference build:
   - each hot function (src/tools/hotsyms.txt) in main RAM / NWRAM:
     start mod 2 KB and length in cache lines,
   - __bss_start mod 4 KB (hot tables in the BSS),
-  - __itcm_end (the free ITCM after it holds the memory stubs).
+  - __itcm_end (the free ITCM after it holds the memory stubs),
+  - v148h: every data symbol (rodata / data / bss) of the GBA core and the
+    translator (names from build/arm9.map next to the build .elf): its
+    cache set (address mod 2 KB) and lines. v148f moved .rodata/.data by
+    +0xB0/+0xEC with the code layout unchanged: exact mode 1.3 % slower.
 Usage: layoutcheck.py build.elf ref.elf [--quiet] [--allow sym,sym]. Exit 1 if anything
 moved (--allow: functions changed on purpose, e.g. a new version of them).
 """
@@ -45,6 +49,32 @@ for s in hot:
         bad.append(f'{s}: start set {(b & 0x7FF) >> 5} -> {(a & 0x7FF) >> 5} ({b:08x} -> {a:08x}, moved {a - b:+#x})')
     elif sets(a, n) != sets(b, m):
         info.append(f'{s}: own size {m:#x} -> {n:#x} (its lines {sets(b, m)[1]} -> {sets(a, n)[1]}; nothing else moves)')
+# hot data: core and translator data input sections, by address from the maps
+# (static names repeat across files: shift.0 is in gba_cpu.c and gba_audio.c)
+def hot_map(elf_path):
+    mp = os.path.join(os.path.dirname(os.path.abspath(elf_path)), 'arm9.map')
+    if not os.path.exists(mp):                       # frozen builds: vNNN_rel.map next to vNNN_rel.elf
+        mp = elf_path[:-4] + '.map'
+    d = {}
+    if not os.path.exists(mp): return d
+    sec = None
+    for l in open(mp, errors='replace'):
+        f = l.split()
+        if l.startswith(' .') and f and f[0].split('.')[1] in ('rodata', 'data', 'bss') and f[0].count('.') >= 2:
+            sec = f[0]
+            if len(f) >= 4: f = f[1:]
+            else: continue
+        if sec and len(f) == 3 and f[0].startswith('0x'):
+            if ('gbacore/' in f[2] or 'xlate.c.o' in f[2]) and 'str1' not in sec and int(f[1], 16):
+                d[(sec, f[2].split('/')[-1])] = int(f[0], 16)
+            sec = None
+    return d
+HA, HB = hot_map(elf), hot_map(ref)
+hotdata = set(HA) & set(HB)
+moved_d = [f'{k[0]} ({k[1]}): set {(HB[k] & 0x7FF) >> 5} -> {(HA[k] & 0x7FF) >> 5} ({HB[k]:08x} -> {HA[k]:08x})'
+           for k in sorted(hotdata) if (HA[k] & 0x7FF) != (HB[k] & 0x7FF)]
+if moved_d:
+    bad.append(f'hot data: {len(moved_d)} of {len(hotdata)} core/translator data sections changed cache set, e.g. ' + '; '.join(moved_d[:4]))
 for s, mod in (('__bss_start', 0x1000),):
     if (A[s][0] % mod) != (B[s][0] % mod): bad.append(f'{s}: {B[s][0]:08x} -> {A[s][0]:08x} (mod {mod:#x} changed)')
 if A['__itcm_end'][0] > B['__itcm_end'][0]:
@@ -54,4 +84,4 @@ if bad:
     print(f'LAYOUT MOVED ({len(bad)} of {len(hot)} hot functions + bss/itcm):')
     for b in bad: print('  ' + b)
     sys.exit(1)
-if not quiet: print(f'LAYOUT SAME ({len(hot)} hot functions, bss, itcm)')
+if not quiet: print(f'LAYOUT SAME ({len(hot)} hot functions, {len(hotdata)} hot data sections, bss, itcm)')

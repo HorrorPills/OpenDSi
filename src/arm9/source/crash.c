@@ -214,6 +214,7 @@ static void arm9_exception_body(void)
         CRASHLOG("MEMMAP", "cpu=ARM9 dsi_mode=%d pc_region=%d sp_region=%d lr_region=%d",
                  isDSiMode(), mpuRegionGet(fault_pc), mpuRegionGet(r[13]),
                  mpuRegionGet(r[14]));
+        if (crash_hang_extra) crash_hang_extra();      // GBA state (frame, pc, timing, DMA, stack guard)
         tm_capture_screen_state("arm9_exception");
         printf("CRASH.LOG written.\n");
     } else {
@@ -308,8 +309,18 @@ static void a7_show(void)
 }
 void crash_a7_show_test(void) { a7_show(); }   // autorun A7SHOW (main.c): draw, read back, log
 
+// Stack guard (set by the GBA run): 4 painted words at the low end of the DTCM
+// stack (gba_core is below). The watchdog tick checks them; a change sets
+// crash_stack_bad (the run reports stack_overflow). No cost in the GBA paths.
+volatile const uint32_t *crash_stack_guard;
+volatile bool crash_stack_bad;
 static void watchdog_tick(void)
 {
+    if (crash_stack_guard && !crash_stack_bad) {
+        volatile const uint32_t *gw = crash_stack_guard;
+        if (gw[0] != 0x57AC57ACu || gw[1] != 0x57AC57ACu || gw[2] != 0x57AC57ACu || gw[3] != 0x57AC57ACu)
+            crash_stack_bad = true;
+    }
     if (!wd_enabled)
         return;
     if (!wd7_frozen)
@@ -369,6 +380,7 @@ static void watchdog_tick(void)
 }
 
 // Normal context. saved[0..12] = R0-R12, saved[13] = LR of the hung code.
+void (*crash_hang_extra)(void);
 void hang_report(uint32_t *saved, uint32_t sp)
 {
     wd_enabled = false;
@@ -399,6 +411,7 @@ void hang_report(uint32_t *saved, uint32_t sp)
         CRASHLOG("STACK", "cpu=ARM9 sp=%08lx words=%s", (unsigned long)sp, stack);
         CRASHLOG("MEMMAP", "cpu=ARM9 dsi_mode=%d pc_region=%d sp_region=%d",
                  isDSiMode(), mpuRegionGet(hang_pc), mpuRegionGet(sp));
+        if (crash_hang_extra) crash_hang_extra();
         tm_capture_screen_state("arm9_hang");
     }
     consoleDemoInit();

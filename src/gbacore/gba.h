@@ -192,6 +192,7 @@ typedef struct gba_s {
     u32 rom_gen;           // +1 at each ROM page load (a page may be evicted)
     u8 in_loop_sync;       // 1: sync outside an instruction (DMA cycles then are not ticked)
     u8 xl_due;             // M3: native code stopped at a taken branch with the event due: the caller processes it
+    u16 fast_stall;        // fast mode: CPU stall cycles after each line end (0: exact; the governor sets it)
     // Block translator hook (DS only; NULL = interpreter only). Runs native
     // code for pc if it ends within 'avail' cycles and 'left' instructions;
     // returns the next pc and sets *n (0 = not run) and *cyc.
@@ -367,6 +368,9 @@ static inline void gba_fold(gba_t *g)
 // Extra cycles inside an instruction (waits, MUL, BIOS calls): counted and
 // ticked later. Always added after the instruction's last memory access.
 #define GBA_CYC(g, n) do { u32 n_ = (n); (g)->cycles += n_; (g)->tick_pending += n_; } while (0)   // n once: it can be a timing call
+
+extern u32 gba_fast_sp_top;    // fast mode: idle top of the IRQ stack (gba_mem.c fast_line; 0 at a run start)
+extern u32 gba_fast_stalled, gba_fast_all, gba_fast_imask, gba_fast_why[7];   // fast mode: stall cycles given (the frontend reads and clears it)
 
 #define IO16(g, off) (*(u16 *)&(g)->io[(off)])
 

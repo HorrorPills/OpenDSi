@@ -46,6 +46,15 @@ OpenDSi is still in development. It gets faster every week.
 
 GBA progress is saved next to the game as a `.sav` file.
 
+### Settings (press START in the file list)
+
+| Setting | Values | What it does |
+|---|---|---|
+| Speed | **EXACT** (default) / FAST | EXACT runs the full GBA CPU, as on the real console: heavy scenes can be slower than 60 fps. FAST always shows 60 fps: in heavy scenes the game logic slows down (as on a busy GBA), the picture, music and sound stay smooth. |
+| Volume | 0–100 % | Sound volume. |
+
+Settings are saved in `/OpenDSi/settings.cfg` and `/OpenDSi/volume.cfg`.
+
 > OpenDSi does not include any games. Use copies of games that you own.
 
 ## For developers: what makes it fast

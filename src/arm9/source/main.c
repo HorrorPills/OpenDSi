@@ -136,6 +136,7 @@ static void draw_top(void)
     printf("B      Go up one folder\n");
     printf("X      Examine the file\n");
     printf("Y      Tools\n");
+    printf("START  Settings (speed: %s)\n", gba_fast ? "FAST" : "EXACT");
     printf("L / R  Go up / down one page\n");
     printf("\n");
     printf("%.160s\n", message);
@@ -219,6 +220,7 @@ static bool batch_loop;                 // BATCH1: all ROMs in one boot
 static char (*autorun_lines)[256];
 static int autorun_n;
 static bool pcwin_auto;                                  // PCWIN AUTO (autorun)
+static bool shots_auto;                  // autorun SHOTS AUTO
 static void batch_result(const char *path, const gba_run_result_t *r)
 {
     FILE *f = fopen(BATCH_OUT, "a");
@@ -232,23 +234,50 @@ static void batch_result(const char *path, const gba_run_result_t *r)
     u32 ct = it + gbav_pc_arena + gbav_pc_main + gbav_pc_other;
     if (!pt) pt = 1;
     if (!ct) ct = 1;
-    fprintf(f, "%d\t%08lx\t%lu\t%lu\t%lu\t%s\t%08lx\t%lu\t%s\t%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\t%lu,%lu,%lu,%lu\n", batch_idx, (unsigned long)r->state_crc,
+    fprintf(f, "%d\t%08lx\t%lu\t%lu\t%lu\t%s\t%08lx\t%lu\t%s\t%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\t%lu,%lu,%lu,%lu\t%lu\t%lu\t%lu", batch_idx, (unsigned long)r->state_crc,
             (unsigned long)r->frames, (unsigned long)r->fps_x10, (unsigned long)r->min_fps_x10, r->reason,
             (unsigned long)r->stop_pc, (unsigned long)r->page_misses, path,
             (unsigned long)(h[1] * 1000 / pt), (unsigned long)(h[2] * 1000 / pt), (unsigned long)(h[3] * 1000 / pt),
             (unsigned long)(h[4] * 1000 / pt), (unsigned long)(h[5] * 1000 / pt), (unsigned long)(h[6] * 1000 / pt),
             (unsigned long)(h[7] * 1000 / pt), (unsigned long)(h[8] * 1000 / pt), (unsigned long)(h[0] * 1000 / pt),
             (unsigned long)(it * 1000 / ct), (unsigned long)(gbav_pc_arena * 1000 / ct),
-            (unsigned long)(gbav_pc_main * 1000 / ct), (unsigned long)(gbav_pc_other * 1000 / ct));
+            (unsigned long)(gbav_pc_main * 1000 / ct), (unsigned long)(gbav_pc_other * 1000 / ct),
+            (unsigned long)r->fast, (unsigned long)r->cpu_x10, (unsigned long)r->over);
+    // columns 15-18 (v148e): frame work time histogram, max %, stall reasons (fast mode), DTCM stack bytes used;
+    // 19-22 (v148f): sampler: DMA nesting histogram (0, 1, 2, >=3), deepest sp seen, its pc, its in_dma
+    // 23-24 (v148j): wanted CPU share x10 (governor; cpu_x10 = share given), mean work time % of a DSi frame
+    const uint32_t *fh = r->ft_hist, *w = r->why;
+    extern u32 gbav_dma_hist[4], gbav_sp_min, gbav_sp_min_pc, gbav_sp_min_dma;
+    fprintf(f, "\t%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\t%lu\t%lu,%lu,%lu,%lu,%lu,%lu,%lu\t%lu\t%lu,%lu,%lu,%lu\t%08lx\t%08lx\t%lu",
+            (unsigned long)fh[0], (unsigned long)fh[1], (unsigned long)fh[2], (unsigned long)fh[3], (unsigned long)fh[4],
+            (unsigned long)fh[5], (unsigned long)fh[6], (unsigned long)fh[7], (unsigned long)fh[8], (unsigned long)r->ft_max,
+            (unsigned long)w[0], (unsigned long)w[1], (unsigned long)w[2], (unsigned long)w[3], (unsigned long)w[4], (unsigned long)w[5], (unsigned long)w[6], (unsigned long)r->stack_used,
+            (unsigned long)gbav_dma_hist[0], (unsigned long)gbav_dma_hist[1], (unsigned long)gbav_dma_hist[2], (unsigned long)gbav_dma_hist[3],
+            (unsigned long)gbav_sp_min, (unsigned long)gbav_sp_min_pc, (unsigned long)gbav_sp_min_dma);
+    fprintf(f, "\t%lu\t%lu\n", (unsigned long)r->want_x10, (unsigned long)r->busy_pct);
     fclose(f);
+    if (shots_auto) {                                   // the last GBA frame is still on the top screen;
+        // after the row (v148m): a hang in the shot's SD write (v148k JP3: b035.bmp 0 bytes,
+        // no CRASH.LOG line) no longer loses the measured row
+        char sp[48];
+        mkdir(ODSI_DIR "/shots", 0777);
+        snprintf(sp, sizeof(sp), ODSI_DIR "/shots/b%03d.bmp", batch_idx);
+        bool gbav_shot(const char *path);
+        gbav_shot(sp);
+    }
 #ifndef ODSI_NOPCS
     // Full PC histograms per ROM (batchpcs.txt; src/tools/profagg.py splits them
     // by the symbols of the build's .elf): the same tags as the TRAP.LOG lines.
     f = fopen(ODSI_DIR "/logs/batchpcs.txt", "a");
     if (!f) return;
     extern u32 gbav_pc_mr[1536], gbav_pc_nw[256], gbav_pc_fine[512], gbav_pc_tier, jita_stub_lo, jita_stub_hi;
-    fprintf(f, "## %d %s\nGBA_STUBS itcm_stubs=%08lx-%08lx\nGBA_PHASES_RAW", batch_idx, path,
-            (unsigned long)jita_stub_lo, (unsigned long)jita_stub_hi);
+    extern u32 gba_heap_info[12], *jita_arena_lo;
+    fprintf(f, "## %d %s\nGBA_STUBS itcm_stubs=%08lx-%08lx\nGBA_HEAP ewram=%08lx vram=%08lx arena=%08lx cache=%08lx slots=%lu free_above=%lu ring=%08lx psg=%08lx runstack=%08lx slotpage=%08lx dtcm_room=%lu stackpath=%lu\nGBA_PHASES_RAW", batch_idx, path,
+            (unsigned long)jita_stub_lo, (unsigned long)jita_stub_hi,
+            (unsigned long)gba_heap_info[0], (unsigned long)gba_heap_info[1], (unsigned long)(uintptr_t)jita_arena_lo,
+            (unsigned long)gba_heap_info[3], (unsigned long)gba_heap_info[4], (unsigned long)gba_heap_info[5],
+            (unsigned long)gba_heap_info[6], (unsigned long)gba_heap_info[7], (unsigned long)gba_heap_info[8], (unsigned long)gba_heap_info[9],
+            (unsigned long)gba_heap_info[10], (unsigned long)gba_heap_info[11]);
     for (int i = 0; i < 9; i++) fprintf(f, " %lu", (unsigned long)h[i]);
     fprintf(f, "\nGBA_PCS itcm=%lu arena=%lu mainram=%lu other=%lu tier=%lu\nGBA_PCS_FINE", (unsigned long)it,
             (unsigned long)gbav_pc_arena, (unsigned long)gbav_pc_main, (unsigned long)gbav_pc_other, (unsigned long)gbav_pc_tier);
@@ -328,11 +357,51 @@ found:
 // then one reboot: the Mac pulls logs/batch.tsv. batch.pos advances before
 // each run and autorun.txt keeps this line: after a hang (watchdog restart)
 // the batch goes on with the next ROM.
+// A ROM that crashed or hung (watchdog reboot) gets a result row too:
+// batch.cur holds its index, path and the CRASH.LOG size before the run; on
+// the next boot the crash lines written after that offset give kind and pc
+// (reason crash_<KIND>, or crash_nolog when the crash left no line).
+#define BATCH_CUR ODSI_DIR "/batch.cur"
+GBA_COLD static void batch_crash_row(void)
+{
+    FILE *f = fopen(BATCH_CUR, "r");
+    if (!f) return;
+    int idx = -1; long off = 0; char path[512] = "";
+    if (fscanf(f, "%d %ld ", &idx, &off) != 2) idx = -1;
+    if (!fgets(path, sizeof(path), f)) path[0] = 0;
+    fclose(f);
+    remove(BATCH_CUR);
+    for (size_t k = strlen(path); k && (path[k - 1] == '\n' || path[k - 1] == '\r');) path[--k] = 0;
+    if (idx < 0) return;
+    char kind[24] = "nolog", ln[512], extra[160] = "";
+    unsigned long pc = 0;
+    f = fopen(LOG_CRASH, "r");
+    if (f) {
+        fseek(f, off, SEEK_SET);
+        while (fgets(ln, sizeof(ln), f)) {
+            char *e = strstr(ln, " EXCEPTION "), *h = strstr(ln, " HANG cpu=ARM9"), *g = strstr(ln, " GBA_HANG ");
+            if (e) { char *k = strstr(e, "kind="), *p = strstr(e, " pc=");
+                     if (k) sscanf(k + 5, "%23[A-Z_0-9]", kind); if (p) pc = strtoul(p + 4, NULL, 16); }
+            else if (h) { snprintf(kind, sizeof(kind), "HANG"); char *p = strstr(h, " pc="); if (p) pc = strtoul(p + 4, NULL, 16); }
+            if (g) { snprintf(extra, sizeof(extra), "%.150s", g + 10); for (char *c = extra; *c; c++) if (*c == '\t' || *c == '\n') *c = ' '; }
+        }
+        fclose(f);
+    }
+    BOOTLOG("BATCH_CRASH_ROW", "idx=%d kind=%s pc=%08lx path=%s %s", idx, kind, pc, path, extra);
+    f = fopen(BATCH_OUT, "a");
+    if (!f) return;
+    // same columns as batch_result: no crc, no frames, profile columns empty
+    fprintf(f, "%d\t00000000\t0\t0\t0\tcrash_%s\t%08lx\t0\t%s\t0,0,0,0,0,0,0,0,0\t0,0,0,0\t%d\t0\t0\t0,0,0,0,0,0,0,0,0\t0\t0,0,0,0,0,0,0\t0\t0,0,0,0\t00000000\t00000000\t0\t0\t0\n",
+            idx, kind, pc, path, (int)gba_fast);
+    fclose(f);
+}
+
 GBA_COLD static void batch_all(uint32_t frames, const char *list)
 {
     batch_loop = true;
     FILE *f = fopen(ODSI_DIR "/autorun.txt", "w");          // a restart goes on with this batch
     if (f) { for (int k = 0; k < autorun_n; k++) fprintf(f, "%s\n", autorun_lines[k]); fclose(f); }
+    batch_crash_row();                                        // the ROM before a watchdog reboot
     for (;;) {
         int pos = 0;
         f = fopen(BATCH_POS, "r");
@@ -365,7 +434,13 @@ GBA_COLD static void batch_all(uint32_t frames, const char *list)
         BOOTLOG("BATCH_ITEM", "idx=%d path=%s state=%s end=%lu", pos, line, gba_state_file, (unsigned long)end);
         tm_flush();
         batch_idx = pos;
+        {   // crash row marker (batch_crash_row): index, CRASH.LOG size, path
+            struct stat cs; long coff = stat(LOG_CRASH, &cs) == 0 ? (long)cs.st_size : 0;
+            f = fopen(BATCH_CUR, "w");
+            if (f) { fprintf(f, "%d %ld %s\n", pos, coff, line); fclose(f); }
+        }
         run_gba(line, false, end);
+        remove(BATCH_CUR);
         gba_state_file[0] = 0;
     }
     remove(BATCH_POS);
@@ -396,7 +471,7 @@ static void run_gba_inner(const char *path, bool examine_only, uint32_t frames)
 {
     set_msg("Examine the GBA file. Wait.");
     draw_top();
-    gba_result_t g;
+    static gba_result_t g;                              // v148s: static, not on the DTCM stack (the run needs >= 3 KB DTCM room)
     // Radio off before the analysis reads the SD card: a DSi stop (2026-11-28
     // 19:53) froze after GBA_ANALYSIS_DONE with the radio still on.
     if (!examine_only && play_wifi_off) net_pause();
@@ -412,7 +487,8 @@ static void run_gba_inner(const char *path, bool examine_only, uint32_t frames)
     }
     int st = g.save_found ? gba_save_type_from_tag(g.save_tag) : GBA_SAVE_NONE;
     gba_cart_rtc = g.rtc;
-    gba_run_result_t r;
+    static gba_run_result_t r;                          // v148s: static (DTCM room, see g)
+    memset(&r, 0, sizeof r);
     bool ok;
     if (frames) {                                       // test run (autorun GBAPROBE)
         set_msg("Run the GBA core. Push B to stop.");
@@ -594,6 +670,9 @@ static void autorun_one(const char *line)
     }
     else if (!strcmp(line, "XLNOSEQLINK")) { extern u32 gba_xlnoseqlink; gba_xlnoseqlink = 1; }   // A/B: sequential block ends not linked (v123)
     else if (!strcmp(line, "XLNOTRLINK")) { extern u32 gba_xlnotrlink; gba_xlnotrlink = 1; }   // A/B: Thumb RAM blocks not linked (v123)
+    else if (!strcmp(line, "XLNOXLINK")) { extern u32 gba_xlnoxlink; gba_xlnoxlink = 1; }     // A/B: ARM<->Thumb BX exits not linked (v146b)
+    else if (!strcmp(line, "XLNOXLA")) { extern u32 gba_xlnoxla; gba_xlnoxla = 1; }           // A/B: Thumb->ARM link off
+    else if (!strcmp(line, "XLNOXLT")) { extern u32 gba_xlnoxlt; gba_xlnoxlt = 1; }           // A/B: ARM->Thumb link off
     else if (!strcmp(line, "XLNOVRNGL")) { extern u32 gba_xlnovrng; gba_xlnovrng = 1; }   // A/B: loads only
     else if (!strcmp(line, "XLNOVRNGS")) { extern u32 gba_xlnovrng; gba_xlnovrng = 2; }   // A/B: stores only
     else if (!strcmp(line, "XLNOAREGC")) {               // A/B: ARM polling loops with a register compare interpreted (v110-v112)
@@ -620,6 +699,7 @@ static void autorun_one(const char *line)
         extern u32 gba_xlnovimm;
         gba_xlnovimm = 1;
     }
+    else if (!strcmp(line, "XLNODMAX")) { extern u32 gba_xlnodmax; gba_xlnodmax = 1; }       // A/B: immediate DMA starts leave native code (v146c)
     else if (!strcmp(line, "XLNOHIGH")) {                // A/B: loads above 0x0FFFFFFF leave native code (before v140)
 #ifdef ODSI_DEV
         extern u32 gba_xlnohigh;
@@ -980,6 +1060,42 @@ static void autorun_one(const char *line)
     else if (!strcmp(line, "JITA ON"))
         gba_jita_on = true;
 #endif
+    else if (!strcmp(line, "FAST ON"))                  // fast mode for this boot (not saved; release too)
+        gba_fast = true;
+    else if (!strcmp(line, "FAST OFF"))
+        gba_fast = false;
+    else if (!strncmp(line, "HEAPOFF ", 8)) {           // v148l: heap placement A/B (one binary): arena,table,cache offsets
+        extern u32 gba_heapoff[3];
+        extern u32 gba_pool_off[2];
+        unsigned long a = 0, t = 0, c = 0, rp = 0, vp = 0;
+        sscanf(line + 8, "%li,%li,%li,%li,%li", (long *)&a, (long *)&t, (long *)&c, (long *)&rp, (long *)&vp);
+        gba_heapoff[0] = a; gba_heapoff[1] = t; gba_heapoff[2] = c;
+        gba_pool_off[0] = rp; gba_pool_off[1] = vp;
+    }
+    else if (!strncmp(line, "HEAPSKIP ", 9)) {          // v148o test: n KB heap block before the run (never freed):
+        static void *skip;                              // maps how the heap placement changes speed (v148m: 96 KB = +7 %)
+        if (!skip) skip = malloc((size_t)atoi(line + 9) * 1024);
+    }
+    else if (!strncmp(line, "STACKMODE ", 10)) {        // v148r: 0 = DTCM core + aux callbacks (3 KB room), 1 = old 4 KB rule, 2 = all DTCM
+        extern u32 gba_stackmode;
+        gba_stackmode = (u32)atoi(line + 10);
+    }
+    else if (!strncmp(line, "SLOTS ", 6)) {             // v148p: ROM cache cap (release; DEV: ROMSLOTS)
+        extern u32 gba_romslots;
+        gba_romslots = (u32)atoi(line + 6);
+    }
+    else if (!strncmp(line, "SHOTMODE ", 9)) {          // v148m: which part of the shot runs (speed side effect test)
+        extern u32 gbav_shotmode;
+        gbav_shotmode = (u32)atoi(line + 9);
+    }
+    else if (!strncmp(line, "GOV ", 4)) {               // fast-mode governor version (A/B; release too)
+        extern u32 gba_gov_ver;
+        gba_gov_ver = (u32)atoi(line + 4);
+    }
+    else if (!strcmp(line, "SHOTS AUTO")) {             // batch: a screenshot of each ROM after its run (release too)
+        bool gbav_shot_prep(void);
+        shots_auto = gbav_shot_prep();
+    }
     else if (!strcmp(line, "AFTERRUN REBOOT"))          // test runs: restart after GBAPROBE (no radio rejoin); release too
         afterrun_reboot = true;
     else if (!strncmp(line, "VOLUME ", 7)) {             // sound volume in percent (saved: /OpenDSi/volume.cfg)
@@ -1057,6 +1173,8 @@ static void autorun_one(const char *line)
         extern uint32_t net_wd_ms;
         net_wd_ms = (uint32_t)atoi(line + 6) * 1000u;
     }
+    else                                                // a typo or a DEV-only command in a release build: no effect, say so
+        set_msg("ERR unknown command (no effect)");
     char flat[sizeof(message)];
     snprintf(flat, sizeof(flat), "%s", message);
     for (char *c = flat; *c; c++)
@@ -1126,6 +1244,57 @@ static void volume_load(void)
     fclose(f);
 }
 
+// Settings: /OpenDSi/settings.cfg, lines "key=value". fast=1: fast mode
+// (gba_run.c fast_gov: the emulated CPU slows down in heavy scenes so that
+// every DSi frame is shown; exact mode, the default, runs the full GBA CPU).
+static void settings_save(void)
+{
+    if (!tm_sd_ok) return;
+    FILE *f = fopen(ODSI_DIR "/settings.cfg", "w");
+    if (f) { fprintf(f, "fast=%d\n", (int)gba_fast); fclose(f); }
+}
+static void settings_load(void)
+{
+    FILE *f = tm_sd_ok ? fopen(ODSI_DIR "/settings.cfg", "r") : NULL;
+    if (!f) return;
+    char ln[64];
+    while (fgets(ln, sizeof(ln), f))
+        if (!strncmp(ln, "fast=", 5)) gba_fast = ln[5] == '1';
+    fclose(f);
+    BOOTLOG("SETTINGS", "fast=%d", (int)gba_fast);
+}
+static void settings_menu(void)
+{
+    extern u32 gbaa_volume_pct;
+    int sel = 0;
+    const int n = 3;
+    while (1) {
+        consoleSelect(&bot);
+        consoleClear();
+        printf("Settings\n\n");
+        printf("%c Speed:  %s\n", sel == 0 ? '>' : ' ', gba_fast ? "FAST" : "EXACT");
+        printf("%c Volume: %lu %%\n", sel == 1 ? '>' : ' ', (unsigned long)gbaa_volume_pct);
+        printf("%c Close\n\n", sel == 2 ? '>' : ' ');
+        printf("EXACT: the GBA CPU at full\nspeed. Heavy scenes can be\nslower than 60 fps.\n\n");
+        printf("FAST: always 60 fps. In heavy\nscenes the game logic can\nslow down (as on a busy GBA).\n\n");
+        printf("A/LEFT/RIGHT: change  B: close\n");
+        cothread_yield_irq(IRQ_VBLANK);
+        scanKeys();
+        net_poll();
+        crash_poll();
+        int k = keysDownRepeat();
+        if (k & KEY_UP) sel = (sel + n - 1) % n;
+        if (k & KEY_DOWN) sel = (sel + 1) % n;
+        if (k & KEY_B || ((k & KEY_A) && sel == 2)) return;
+        if (sel == 0 && (k & (KEY_A | KEY_LEFT | KEY_RIGHT))) { gba_fast = !gba_fast; settings_save(); }
+        if (sel == 1 && (k & (KEY_LEFT | KEY_RIGHT))) {
+            u32 v = gbaa_volume_pct;
+            v = (k & KEY_RIGHT) ? (v >= 90 ? 100 : v + 10) : (v <= 10 ? 0 : v - 10);
+            volume_set(v, true);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -1154,6 +1323,7 @@ int main(int argc, char **argv)
     uint32_t fat_ms = tm_ms();
     tm_init(sd);
     volume_load();
+    settings_load();
     tm_defer(true);                 // boot lines: one SD write per log
     t_boot0 = 0;
     crash_stage = "boot";
@@ -1246,6 +1416,10 @@ int main(int argc, char **argv)
         }
         if (k & KEY_Y) {
             tools_menu();
+            dirty = true;
+        }
+        if (k & KEY_START) {
+            settings_menu();
             dirty = true;
         }
         if (dirty) {

@@ -69,7 +69,7 @@ clean:
 # Release defaults: the lean mixer path in ITCM and the NWRAM hot-code tier
 # (DSi Lazarus bench 2026-11-29: 56.9 fps with both, 52.0 without; TEST_LOG
 # "DSi results 2026-11-29"). M4AFAST=0 TIER=0: the plain release build.
-# DEV builds: off (XLM4A and XLTIER switch them on at run time).
+# DEV builds: the same rules on by run-time defaults (v145f: tier, m4a, MRS, short RAM chains).
 ifneq ($(DEV),1)
 M4AFAST		?= 1
 TIER		?= 1

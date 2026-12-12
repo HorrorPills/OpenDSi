@@ -161,8 +161,16 @@ SECTIONS
 
     __text_end = . ;
 
-    .rodata :
+    /* v148h: fixed cache sets for the hot constant tables. .rodata starts on a
+       2 KB boundary (the D-cache way) with the GBA core's and the translator's
+       tables first, so code growth before them cannot move their sets
+       (v148f: +0xB0 here cost 1.3 % in exact mode, layoutcheck did not see it). */
+    .rodata ALIGN(2048) :
     {
+        . = . + 1136;   /* v148k: core tables on the v148e cache sets (A/B: v148h placement -1 %) */
+        __rodata_hot = ABSOLUTE(.);
+        *gbacore/*.c.o(.rodata .rodata.*)
+        *source/xlate.c.o(.rodata .rodata.*)
         *(EXCLUDE_FILE(*.twl*) .rodata)
         *all.rodata*(*)
         *(EXCLUDE_FILE(*.twl*) .roda)
@@ -259,9 +267,12 @@ SECTIONS
         . = ALIGN(4);   /* REQUIRED. LD is flaky without it. */
     } >ewram :main = 0xff
 
-    .data ALIGN(4) :
+    .data ALIGN(2048) :   /* v148h: fixed cache sets for the initialised data (was ALIGN(4)) */
     {
         __data_start = ABSOLUTE(.);
+        . = . + 592;    /* v148k: v148e cache sets */
+        *gbacore/*.c.o(.data .data.*)        /* v148i: core and translator data first */
+        *source/xlate.c.o(.data .data.*)
         *(EXCLUDE_FILE(*.twl*) .data)
         *(EXCLUDE_FILE(*.twl*) .data.*)
         *(EXCLUDE_FILE(*.twl*) .gnu.linkonce.d*)
@@ -412,6 +423,9 @@ SECTIONS
     {
         __bss_start = ABSOLUTE(.);
         __bss_start__ = ABSOLUTE(.);
+        . = . + 1280;   /* v148k: core BSS on the v148e cache sets (bss start mod 4 KB is fixed) */
+        *gbacore/*.c.o(.bss .bss.*)          /* v148h: core and translator BSS first: */
+        *source/xlate.c.o(.bss .bss.*)       /* frontend variables cannot move their cache sets */
         *(EXCLUDE_FILE(*.twl*) .dynbss)
         *(EXCLUDE_FILE(*.twl*) .gnu.linkonce.b*)
         *(EXCLUDE_FILE(*.twl*) .bss*)

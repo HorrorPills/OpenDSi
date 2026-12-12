@@ -1,0 +1,10 @@
+# Manual play status per ROM (checked with src/tools/keyexplore.py / playcheck.py sheets).
+# modecmp.py shows it in the Played column in place of the screenshot check.
+# Valid for the key scripts from v148k on (older runs: MK was in its cracktro, Denki in a menu).
+# Status: gameplay | tutorial (game engine, scripted moves) | menu (no gameplay reached) | utility (not a game)
+Xploder Advance [E].gba	utility
+Denki Blocks [E].gba	tutorial
+Supercampeones [J].gba	menu
+Wario Ware-inc.gba	gameplay
+Mortal Kombat Deadly Alliance.gba	gameplay
+1942.gba	gameplay, BG garbled (PocketNES render bug)

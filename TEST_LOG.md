@@ -1234,3 +1234,301 @@ v145b windowed profile (slow ROMs): translated code 28.2 %, ITCM stubs 9.6 %, in
 playsearch.py: env NRAND (zsh RANDOM is special), process pool. playkeys: +6 search rows, + hand rows MMZ2, CTSF, Monster House, Frogger; MMZ3 row removed (dialog).
 v145c DEV GBA_XLRATES (dispatcher entries per window): slow ROMs (Sword of Mana, Colin McRae 2.0, ISS, Van Helsing, Contra, MMBN2, Tekken) per frame ~100-160 xlate_enter, of which 60-150 end at "no block" after an ARM slot exit, 20-38 at a non-code region (BIOS return), 10-20 at the event budget. Xploder: 2731 per frame, all n=0 (first instruction misses). 1942: 536 "no block" per frame.
 v145b_g3 (new gameplay windows, v145b release): 59/59 EXACT, mean 31.98 fps, avg >= 60: 5. New baseline for the gameplay bench (the old windows of 9 ROMs stood on menus).
+DEV counter notes (v145d-v145g): (1) GBA_XLNB was empty because gba_run's end-of-run jita_why_log cleared nbw / xw (found with the melonDS GDB stub: emu_run_gdb.sh, GDBCMDS = gdb command file; hbreak on the store showed the table full); jita_why_log now skips while the batch window counters run. (2) Run kind "cpsr" was never counted (npc bit 0 cleared before the count); new end_cpsr = chain ends at a CPSR change. (3) DEV builds had translator rules off by default (tier, m4a, MRS, short RAM Thumb chains: release has them on), so DEV counter runs without the XLTIER XLM4A XLMRS XLRAMCHAIN lines did not match release. v145g: DEV defaults = release.
+v145b_g4 (repeat of v145b_g3): 59/59 EXACT, mean 31.96 (g3 31.98), mean change -0.11 %, 2 ROMs > 1 % each way.
+v145g DEV dispatcher counters (release rules, 300-frame windows): HBlank-IRQ games (ISS, Contra, Van Helsing, Froggers, JLC, MMBN2, Jimmy Neutron, Colin McRae, Sword of Mana, Prehistorik, JP3, SMA2) per frame ~1300-1500 native runs, ~220 BIOS returns, 830-960 runs that end at an ARM<->Thumb BX (the libgba-style IRQ dispatcher: ARM handler in IWRAM -> bx to Thumb ROM handler -> bx back). Each goes through xlate_enter. Miss-heavy: Super Monkey Ball Jr 1289 n=0 ends per frame, DBZ Taiketsu ~500, Digimon 485.
+v146b: cross-state BX links. ARM BX to Thumb (atx_dyn): dtab hit -> load r0-r7, SP, LR, flags from g, jump to the Thumb linked entry. Thumb BX to ARM (tx_exit after ttx_arm): dtab_a hit -> the ARM linked entry. xl_slot 4 / 6 mark the misses (xlate_enter fills dtab / dtab_a). xlate_enter reloads the T state from g->cpsr after each run (brk = 1 when it changed). A/B XLNOXLINK.
+v146b DSi (v146b_g1): 59/59 EXACT but mean 31.98 -> 30.26 (-5.3 %, 54 ROMs slower). Cause: ITCM. xlate_enter +0xB0 and tx_exit +15 words; the stubs end at 0x01007F44 (v145b), the emit limit is 0x01007FE0 (margin 0x9C), so emit_tx overflowed, and an overflow there dropped ALL stubs to main RAM (GBA_STUBS itcm_stubs=00000000 in 58 ROMs). Fixes (v146d): a tx overflow keeps the stubs (tx goes to the arena); tx_exit only jumps (4 words) to ttx_link in the arena; both dtab fills in one cold function (the v100 dtab_a fill moved out too); brk set by the link code. xlate_enter 0x618 (v145b) -> 0x5DC, __itcm_end 0x01006FB0 -> 0x01006F70. fastbench prints a WARNING when stubs are not in ITCM.
+v146c: native immediate DMA start (xl_dma_ok / xl_dma_store, cold): DMAxCNT_H write (16-bit, or the CNT word) with an enable edge, timing 0, no end IRQ, 1..1024 units, from EWRAM / IWRAM / video / Game Pak (not EEPROM) into palette / VRAM / OAM. gba_write runs it; its cycles move from g->cycles / tick_pending into the store's cost (r10). A/B XLNODMAX. Targets (v145g counters): SMB Jr, DBZ Taiketsu, Jimmy Neutron, Chessmaster, Digimon (str CNT, 30-190 per frame each).
+
+## v147 fast mode (2026-12-11)
+
+- Core: `g->fast_stall` cycles after each visible line, never while an IRQ is in service
+  (IRQ mode, or IRQ stack below its idle top). Mac, 59 ROMs: no crash from boot (177 runs,
+  stall 0/600/1232) nor from gameplay states at the maximum stall. Simpler rules crashed
+  (Sword of Mana corrupt CPSR at 27 % CPU, see PLAN_FAST.md). Exact (stall 0): Lazarus 162e009d.
+- Governor (gba_run.c fast_gov): 63 fps work-time target, CPU share from the counted stall cycles.
+- Settings menu (START): Speed EXACT/FAST, Volume; /OpenDSi/settings.cfg. Autorun FAST ON/OFF, SHOTS AUTO.
+- v146d melonDS gate DIFF (lazarus, jlc, fe8, unbound). DMA off: same DIFF. XLNOXLINK: EXACT.
+  Cause: the v146b ARM<->Thumb cross-state links. v147c: links off in release; bisect switches XLNOXLA / XLNOXLT.
+  v146d also: xl_dma_ok now checks the DMA's cycles against the block budget (an event inside the DMA).
+- DSi play mode, Doom 2, fast, DEV v147c (links on): undefined instruction at frame 210 (the link bug).
+  With XLNOXLINK: 3000 frames, 59.6-60.0 fps per second, mean CPU 63 %. BUT the screenshot at
+  frame 2940 is the title screen: the boot key script is timed for exact speed. Fast-mode results
+  only from fastbench (gameplay savestates + SHOTS AUTO).
+- Save round trip (release gate 5): PASS (savetest.sh, Lazarus Flash 128 KB, DSi = Mac).
+
+## v148 fast mode, all lines (2026-12-11)
+
+- v148a: stall in all 228 lines, governor floor 6 % CPU. DSi fast: mean 91.4 fps, 39 of 56 ROMs >= 59.8.
+  Digimon ran 16743 frames (a stall in the halt path wrapped the budget): v148b no stall in a halt.
+- v148b: + no stall / no IRQ entry while SP is a scratch value (NFS Most Wanted). DSi exact 59/59 EXACT;
+  fast 56 of 59 rows (mean 115.8, 44 >= 59.8). 1942, 1943, Van Helsing: HANG / data abort in fast mode only.
+- v148b exact repeat (10 ROMs, v147c vs v148b): 6 ROMs 1.4-2.3 % slower. Layout: ITCM +40 bytes.
+  The same build without gba_fast_irq_wait (v148x): also slower, so the layout shift is the cause.
+- Root cause of the fast-mode hangs (melonDS reproduces 1942 at 0.1 s; new HANG report line GBA_HANG):
+  a tick span of many lines got one stall per line; the stalls ran past the next event; in the
+  visible lines each HBlank DMA to I/O synced inside the one before (Mac: DMA nesting 41-63 deep;
+  DSi: stack overflow into the GBA core at 0x02FF4000). v148d: one stall per tick span
+  (no stall while tick_pending is set or in a DMA). Mac: nesting 1-2, 0 crashes of 59 ROMs at
+  76/38/11/6 % CPU; melonDS 1942 fast: no hang; FireRed 1800 d4865659; hot layout = v147c.
+
+### Measurement review #1 (2026-12-11; rule from now on: a review every 3 runs)
+
+| Question | Gap found | Tool change (v148e) |
+|---|---|---|
+| Does each ROM leave a result? | A crash or hang (watchdog reboot) left no batch row | batch.cur marker; the next boot writes a row `crash_<KIND>` with pc (from CRASH.LOG after the run's start offset); fastbench prints `CRASH ...`, warns about ROMs without a row; modecmp lists MISSING / CRASH rows |
+| Are hang reports trustworthy? | A stack overflow into gba_core gave garbage values | DTCM stack painted in release; the watchdog tick checks the 4 lowest words (no GBA hot-path cost): reason `stack_overflow`; GBA_HANG + GBA_HANG_STACK guard=ok/BROKEN + GBA_HANG2 lines; batch column: stack bytes used |
+| Does a test run what I asked? | Unknown autorun lines were ignored without a message | `AUTORUN_RESULT msg="ERR unknown command (no effect)"` (also DEV-only commands in release); emu_games marks the run INVALID |
+| Does the metric match the goal (vsync)? | Bench fps is throughput (WarioWare "1503 fps") | Per-ROM frame work time histogram (% of a DSi frame: <50 <75 <90 <100 <110 <125 <150 <200 >=200) and max %; vsync % = frames < 100 %; modecmp/fastbench show it |
+| Why does a fast ROM not reach 60? | One counter mixed halt, pending stall and DMA | Stall reasons split: halt, IRQ mode, IRQ stack, System-mode handler, stalled, pending/DMA, scratch SP (batch column and Mac FASTWHY) |
+| Does the Mac probe see DSi failures? | DSi-only stack overflow; per-frame governor changes | Probe FASTVAR=lo: random stall per frame |
+
+Also found by the layout check: make kept an old gba_cpu.o (the source edit was in the same second as the build), so v148c/v148d had no IRQ wait. v148e: the NFS rule moved out of gba_run into fast_line (IRQs masked while SP is a scratch value; governor stall >= 1); hot layout = v147c.
+
+### v148e DSi (gate 8/8 EXACT; tool check unknown-command: PASS)
+
+- Exact: 59/59 EXACT, mean 30.88. vs v148b on the 56 ROMs with unchanged windows: 19 faster > 1 %, 0 slower, median +0.7 %
+  (4 ROMs have new gameplay windows: MMZ3, Beckham, Sword of Mana, WarioWare).
+- Fast: mean CPU share 55 % (v148b 30 %), vsync >= 99 %: 0 of 58, Driver 2 crash row `crash_DATA_ABORT pc=010023dc` (dma_run, sp 02ff6018 = 24 bytes above the stack floor).
+  Cause of the CPU share: the v148d rule "no stall while tick_pending != 0" blocks most stalls on the DSi
+  (translated code ticks with cycles pending; Xploder 100 % CPU). v148f: one stall per tick span, the span known by its start time (cycles - tick_pending).
+
+### Measurement review #2 (after 3 runs: v148e gate, exact, fast)
+
+| Question | Gap found | Tool change (v148f) |
+|---|---|---|
+| Why is the DSi stack deep in fast mode (2.3 KB; exact 256 B) when the Mac nests DMA only 2 deep? | No DSi data on the deep path | Sampler (3 per DS frame, in the DS IRQs): DMA nesting histogram, deepest sp, its pc and in_dma: batch columns 19-22 |
+| What was the GBA state at an exception? | Only hangs had GBA_HANG lines | Exceptions log GBA_HANG / GBA_HANG_STACK / GBA_HANG2 too |
+| Does the Mac see DMA nesting? | Only with temporary code | Probe build -DGBA_PROBE: DMADEPTH line (WARN_NESTING > 2) in every probe run; scratchpad depthsweep.py (crashes, nesting, stalled-line share, all ROMs) |
+| Why does a gate take 80 min? | melonDS writes the SD back only at quit: fixed 600 s per game | emu_games: 90 s + frames/8 per game, one retry at 600 s if no result (can only fail, not pass) |
+| Is the frozen build the source I think? | make kept an old object (edit in the same second as the build) | Rule: touch the sources before a freeze build; layoutcheck against the last good build |
+
+Mac v148f: 0 crashes of 59 at stall 500 / 1155 / random 0-1231 / random 900-1231; DMA nesting max 2; stalled lines 45-67 %. FireRed exact d4865659. Hot layout = v147c.
+
+### v148f DSi (gate 8/8 EXACT in ~20 min with the adaptive melonDS time)
+
+- Fast: **0 crashes, 59/59 rows**; >= 59.8 fps: 30; mean CPU 41 %; vsync mean 52 %. Sampler bug: the deepest sp was the main-RAM aux stack (fixed in v148g: DTCM only).
+- Exact: 59/59 EXACT; vs v148e median -0.5 %. A/B repeat (abrepeat.sh, 14 ROMs, interleaved): A v148e 29.16 / 29.29 / 29.23, B v148f 28.76 / 28.91 / ... -> real, about -1.3 %.
+  Cause: .rodata +0xB0 and .data +0xEC (cold code before them grew; hot code layout SAME). layoutcheck did not check data.
+- v148h: linker script: .rodata ALIGN(2048) with gbacore + xlate tables first; .data ALIGN(2048); .bss: gbacore + xlate first.
+  layoutcheck: + every core/translator data symbol (names from arm9.map): cache set check. Retro-check v148f vs v148e: "214 of 222 moved" (now visible).
+
+### v148g DSi (stall debt)
+
+| Metric | v148f fast | v148g fast |
+|---|---|---|
+| Rows / crashes | 59 / 0 | 59 / 0 |
+| Mean fps | 75.4 | 97.3 |
+| >= 59.8 fps | 30 | **43** |
+| Vsync mean | 51.9 % | **66.4 %** |
+| Mean CPU | 41 % | 34 % |
+
+Exact v148g: 59/59 EXACT, mean 30.38 (moved data layout, see v148h).
+Big gains: NFS MW 25 -> 72, NFS U2 34 -> 72, Doom 2 21 -> 71, Star Wars 38 -> 77, Stuntman 53 -> 86, GT Racers 54 -> 97, Rayman HR 47 -> 78.
+Still < 59.8: Xploder 6 (CPU 96 %), 1942 34, Sword of Mana 35, Jimmy Neutron 38, Colin McRae 45, DBZ 46, Van Helsing 47, 1943 47, Contra 50, Block Party 52, Chessmaster 53, Frogger 53, SMA2 56, ISS 57, Batman 58.
+Vsync problem in ROMs with fps > 60: e.g. Advance GTA 70 fps but 20 % of the frames late (ft hist 0,87,122,31 | 22,26,12,0,0): governor v1 oscillates.
+
+### Measurement review #3 (after v148f gate/exact/fast, A/B v148e-f, v148g)
+
+| Question | Answer | Tool change |
+|---|---|---|
+| Is a 0.5-1.5 % exact change real? | abrepeat (3 interleaved rounds): yes, -1.24 %, rounds do not overlap | done (abrepeat.sh, abcmp.py) |
+| Why was it slower with the hot code layout SAME? | .rodata/.data moved; layoutcheck did not check data | layoutcheck: 222 core data symbols; linker: 2 KB aligned data, core first (v148h/i) |
+| Is the deepest stack in fast mode a GBA nesting? | No: DTCM-only sampler shows deepest sp at fifoInternalSend / memcpy4 / cache_sector_add (frontend IRQ / cache code, ~2.3 KB below the top), not GBA DMA nesting (dma hist depth >= 2: 0) | sampler DTCM filter (v148g) |
+| Does mean fps show vsync? | No: 70 fps mean with 20 % late frames | ft hist + max per ROM (done); governor v2 test (v148i GOV 2 vs GOV 1, same binary) |
+| Do governor A/Bs need two binaries? | No: autorun `GOV n` | done (v148i) |
+| Open | Per-ROM time in GBA IRQ handlers (limit for Sword of Mana, Jimmy Neutron, 1942): not measured directly | next: count cycles with CPSR mode IRQ per frame (cold path, fast_line already sees the mode) |
+
+### v148h A/B (fixed 2 KB data alignment) vs v148e, exact, 14 ROMs x 3 rounds
+
+median -0.97 %, SLOWER 8, FASTER 0 (rounds A 29.31 29.23 29.34 | B 29.11 29.00 28.99).
+Hot code: identical to v148e (normalised disassembly of the 67 hot functions). Sampler: 3 calls per frame (not a cause).
+Core BSS (72.7 KB) is 0xB00 away from its v148e place (mod 4 KB): other D-cache sets (1 KB way).
+v148k: linker padding puts the core BSS / tables back on the v148e sets (72727 of 74594 BSS bytes, 1324 of 1797 rodata bytes), fixed from now on. A/B v148e vs v148k queued.
+
+### v148j DSi fast: governor v1 vs v2 (same binary, autorun GOV 1 / GOV 2)
+
+| Metric | GOV 1 | GOV 2 |
+|---|---|---|
+| Rows / crashes | 59 / 0 | 59 / 0 |
+| >= 59.8 fps | 42 | 43 |
+| Vsync mean | 62.4 % | **67.7 %** |
+| Vsync per ROM, GOV 2 - GOV 1 | | mean +5.4, median +5.0; better > 5: 28, worse < -5: 1 (Digimon 99.9 -> 88.7, still 92 fps) |
+
+New columns (wanted / given CPU, mean work time):
+- ~45 ROMs: the governor asks for its floor (6.2 %), the stall rules give 10-30 %. The governor is not the limit.
+- Near-60 ROMs (busy 80-100 %): phase split in fast mode: native 22-45 %, **sync 16-28 %**, frame 3-20 %, xl+transl 10-25 %.
+  The per-line sync (events, PPU line work) is a fixed cost in both modes: it is the first candidate for work that helps fast AND exact mode.
+Decision: GOV 2 is the default from v148l (autorun GOV 1 keeps the old governor for A/Bs).
+
+### Measurement review #4 (after v148h A/B and v148j fast GOV 2 / fast GOV 1 / exact)
+
+| Question | Answer | Tool change |
+|---|---|---|
+| Are all ROMs in gameplay in the measured window? | **No.** Contact sheet review: Denki Blocks (name entry), 1942 (PocketNES compilation: game paused), MK Deadly Alliance (scene cracktro intro), Supercampeones (name entry). The "Played" column was "?" in v148j (no SHOTS AUTO) | keyexplore.py (key script -> picture sheet); new key scripts for MK (fight), Denki (tutorial board), 1942; playstatus.tsv (manual status in the Played column); SHOTS AUTO in exact AND fast runs from v148k |
+| Can the Mac check all ROMs? | No: the probe picture of PocketNES (1942, 1943) is only the backdrop, also per line | open: verify on the DSi pictures; probe renderer fix later |
+| Is the fast-mode limit the governor? | No: it asks for its floor (6 %) in ~45 ROMs; the stall rules give 10-30 % | wanted/given CPU columns (v148j) |
+| Where does fast-mode time go in near-60 ROMs? | sync 16-28 %, native 22-45 %, frame 3-20 % | phase columns already there |
+| Is the v148f-h exact loss the code? | No: hot code identical; core BSS moved 0xB00 (other D-cache sets) | layoutcheck by map address; v148k padding to the v148e sets (A/B running) |
+| Open | Which data is hot (D-cache misses per structure) is not measured: layout fixes are by A/B only | idea: PC-sampler + data-address classes not possible; use A/B |
+
+### v148k A/B vs v148e (core data on the v148e sets): hypothesis FALSE
+
+median -1.36 %, SLOWER 8, FASTER 1 (A 29.19 29.19 29.27 | B 28.85 28.81 28.85). Core data placement is not the cause.
+Normalised disassembly v148e vs v148h, all functions: ITCM / NWRAM identical; main RAM: only run_gba_inner, gbav_start, pc_sample (3 calls per frame), fast_line (fast mode only), save_eeprom_dma (+1 insn), exception code.
+New suspect: heap placement. The translator arena (translated code, I-cache) and block table (D-cache) are aligned_alloc(32) and the ROM cache pool is malloc: their addresses follow __end__ (v148e 0207a36c, v148h 0207b39c, v148k 0207b8bc), so their cache sets change with every build.
+v148l: arena, block table, ROM cache: aligned_alloc(4096) + offset (autorun HEAPOFF a,t,c; default 0); GBA_HEAP log line. Tool: varsweep.sh (N variants of autorun lines on one binary, interleaved).
+Sweep queued: HEAPOFF arena 0 / 0x200 / 0x400 / 0x600, and table+cache 0x200; 14 ROMs, 2 rounds.
+
+### v148k DSi full runs (new key scripts, SHOTS AUTO in both modes)
+
+- Exact: 59/59 EXACT. Fast: 59 rows, 1 crash row: Jurassic Park 3 crash_nolog. Cause: the shot after the ROM hung in its SD write (b035.bmp 0 bytes; no CRASH.LOG line: the logger needs the SD too). The GBA run itself had finished.
+  Fixes (v148m): the row is written before the shot; modecmp keeps a valid row and shows "(then crash_...)"; shotsheet accepts cut-off BMPs; fastbench pulls the device logs after a crash row.
+- Key scripts checked on DSi pictures: MK fight (both modes), Denki tutorial board, 1943 take-off; 1942 blank blue (script wrong; new script: START x2, then fire/move).
+- **Measurement problem:** v148k exact vs v148j exact, 56 ROMs with unchanged scripts: median +5.2 % (55 of 56 faster). Same binary v148k, same 14 ROMs: A/B runs (no shots, 14-ROM list) 28.81-28.85, full-list run with SHOTS AUTO 30.44 (+5.5 %).
+  Mechanism candidate: SHOTS AUTO mallocs a 96 KB shot buffer at autorun time, BEFORE the translator arena / block table / ROM cache: their addresses (cache sets) change. Same heap-placement suspect as v148f-k.
+  Test queued: v148l (heap blocks 4 KB aligned) HEAPOFF sweep, then "no shots" vs "SHOTS AUTO" on v148l. Prediction if the heap is the cause: offsets change fps; shots do not (4 KB alignment hides the 96 KB shift).
+
+### v148l heap sweep (one binary, exact, 14 ROMs x 2 rounds, interleaved): BREAKTHROUGH in measurement
+
+| HEAPOFF arena,table,cache | fps round 1 / 2 | per ROM vs 0 (median / mean) |
+|---|---|---|
+| 0,0,0 | 28.41 / 28.43 | - |
+| 0x200,0,0 | 28.78 / 28.74 | +0.82 / +1.09 % |
+| 0x400,0,0 | 28.49 / 28.46 | +0.43 / +0.51 % |
+| 0x600,0,0 | 28.80 / 28.71 | +0.86 / +1.09 % |
+| 0,0x200,0x200 | 28.49 / 28.47 | 0.00 / +0.17 % |
+
+The translator arena's cache placement alone moves exact mode by ~1 % (period 1 KB); block table / ROM cache: no effect. This explains the v148f-k "slower with identical hot code" results.
+All variants < 30.44 (v148k full-list run with SHOTS AUTO): a second, larger factor is open (shots test running). Next: finer arena offsets.
+
+### v148l SHOTS on/off (one binary, exact, 14 ROMs x 2 rounds)
+
+| Variant | fps round 1 / 2 | per ROM vs no shots (median / mean) |
+|---|---|---|
+| no shots | 28.47 / 28.41 | - |
+| SHOTS AUTO | 30.41 / 30.14 | **+7.28 / +6.47 %** |
+
+The heap is 4 KB aligned in v148l: the shot buffer's heap shift is not the cause. ROM 0 (before the first shot): +1.7 %; ROMs 1-13 (after a shot): +4 to +11 %. Phase split: less interpreter, more native code after a shot.
+Something the shot does leaves the DSi faster for the next ROM. Test queued (v148m, SHOTMODE: 1 buffer only, 2 capture + VRAM switch only, 3 SD write only).
+All exact-mode comparisons must use the same SHOTS setting (A/B runs: no shots; full benches since v148k: shots).
+
+### Review #5: measurement + sanity check (after v148k full fast / full exact, heap sweep, shots test)
+
+Sanity check (new rule 2026-12-12: is the current target worth the runs?)
+
+| Target | Runs spent | Gain | Decision |
+|---|---|---|---|
+| Exact-mode "-1 %" between builds (v148f-k A/Bs) | 5 A/B runs (~7 h) | cause found (translator arena placement, ~1 %), placement now fixed | stop chasing; take the best offset from the sweep already done (0x200) |
+| Fine arena offset sweep (12 runs queued) | 0 | expected <= 0.3 % over 0x200 | **cancel** (not worth 2 h of DSi time) |
+| Shots side effect (+7 % exact) | 2 runs | largest open gain in exact mode | **continue first** (SHOTMODE sweep running) |
+| Fast-mode governor | 2 runs | GOV 2: +5.4 vsync points; now governor asks its floor | stop: the governor is no longer the limit |
+| Fast-mode IRQ-handler games (Sword of Mana, Jimmy Neutron, ...) | Mac tests | stall in handlers breaks games | stop: needs a faster core |
+| Per-line sync cost (16-28 % in fast mode, also in exact) | 0 | helps both modes | **next target** after the shots mechanism |
+| Key scripts | ~1 h | 4 ROMs fixed; Supercampeones left | stop for Supercampeones (menu game, marked "menu") |
+
+Measurement: the screenshot setting changes exact speed by 7 %: every comparison must use the same setting until the mechanism is found and made the default.
+
+### v148m SHOTMODE sweep (round 1, stopped early: answer found)
+
+| Variant (arena 0x200) | fps |
+|---|---|
+| no shots | 28.71 |
+| SHOTS, full shot | 30.56 |
+| SHOTS, SHOTMODE 1 (96 KB buffer malloc only, no shot work) | **30.69** |
+
+The buffer allocation alone gives the full +7 %: the speed comes from heap placement, not from the shot's work. Arena / table / ROM cache are 4 KB aligned since v148l, so the sensitive block is another one: the GBA memory pools (EWRAM+IWRAM: aligned_alloc(256); VRAM, SRAM, BIOS, scratch: 32). Their D-cache sets follow the heap blocks before them.
+Sanity check: SHOTMODE 2/3 cannot add information: sweep stopped between runs (no run cut).
+v148n: all GBA pools 4 KB aligned + offset (HEAPOFF 4th field RAM pool, 5th VRAM pool); GBA_HEAP log line with ewram/vram/arena/cache. Probe exact (firered d4865659). Sweep queued: RAM pool 0 / 0x100 / 0x200 / 0x300, and 0 + shot buffer (must equal 0 if the cause is fixed).
+
+### v148n pool offset sweep (round 1; round 2 stopped: no signal)
+
+| HEAPOFF (arena 0x200) RAM pool | fps |
+|---|---|
+| 0x000 | 28.80 |
+| 0x100 | 28.70 |
+| 0x200 | 28.64 |
+| 0x300 | 28.74 |
+| 0x000 + shot buffer (96 KB malloc) | **30.54** |
+
+GBA RAM pool cache sets: <= 0.6 % spread. With every pool 4 KB aligned, the 96 KB block still gives +6 %: the effect has a period >= 4 KB (not D-cache sets).
+MPU checked (setregions): main RAM = one 16 MB region, cached + write-back; the 32 KB region 4 is the ITCM. Not an MPU window.
+v148o: autorun HEAPSKIP n (n KB malloc before the run, never freed). Sweep queued: 0 / 24 / 48 / 96 / 144 / 192 KB, 1 round.
+
+### v148o HEAPSKIP map (one binary, exact, 14 ROMs, 1 round)
+
+| HEAPSKIP (KB malloc before the run) | fps | per ROM vs 0 (median / mean) |
+|---|---|---|
+| 0 | 28.44 | - |
+| 24 | 28.95 | 0.00 / +2.13 % |
+| 48 | 30.69 | +5.86 / +8.09 % |
+| 96 | 30.88 | +6.91 / +8.56 % |
+| 144 | 29.01 | 0.00 / +2.27 % |
+| 192 | 28.98 | 0.00 / +2.23 % |
+
+(mean includes one slow outlier run of DBZ Taiketsu [E] at 0.) A window, not a threshold: almost every ROM +4 to +11 % at 48-96 KB only.
+v148p GBA_HEAP line (skip 0): ewram 0208f800, vram 020da000, arena 0211c200, ROM cache 02360000, 192 slots: the cache ends near the heap top.
+Blocks allocated after the cache, once: audio ring 16 KB, PSG buffer ~33 KB, run stack 32 KB (= ~81 KB; only 8/32-byte aligned). Hypothesis: with >= ~84 KB free at the top (skip 0/24) they land there; with less (48/96) elsewhere; at 144/192 the cache drops to 184 slots and they land at the top again.
+Audio is not off in the fast case (sound share 2.2-2.4 %, gbaa_sample present). Gain is spread over all categories (uniform), swiIntrWait 1.6 -> 0.6 %.
+v148q logs ring / psg / run stack / slot table addresses; runs queued: skip 0 / 48 / 144.
+
+### Review #6: measurement + sanity check (after SHOTMODE sweep, pool sweep, HEAPSKIP map)
+
+| Question | Answer | Action |
+|---|---|---|
+| Data gap | heap addresses and slot count were not recorded per run | GBA_HEAP line in batchpcs (v148p/q) |
+| Data gap | per-run sweeps of 5-6 variants: 1 round is enough to locate, 2 rounds to confirm | 1 round for search sweeps, 2 for decisions |
+| Is the target worth it? | +7 % exact for almost every ROM: the largest gain in many versions | continue |
+| Limit | 4 sweeps (~6 h DSi) so far | cap: if the v148q address runs + 2 more runs do not name the block, ship the empirical fix (a fixed pad that puts the late blocks in the fast place) with a guard check, and move on to the per-line sync target |
+
+### v148p slot test (exact, 14 ROMs, 1 round)
+
+| Variant | fps | slots | ewram / arena / ROM cache |
+|---|---|---|---|
+| skip 0 | 28.64 | 192 | 0208f800 / 0211c200 / 02360000 |
+| skip 48 KB | **30.47** | 192 | 0209b800 / 02128200 / 0236c000 |
+| SLOTS 176 | 28.84 | 176 | same as skip 0 |
+| SLOTS 168 | 28.67 | 168 | same as skip 0 |
+| SLOTS 160 | 28.60 | 160 | same as skip 0 |
+
+Slot count: no effect. The 48 KB skip moves every big block up by 0xC000. Next: v148q late-block addresses (ring, psg, run stack, slot table) at skip 0 / 48 / 144.
+
+### BREAKTHROUGH v148q: the "+7 % heap effect" is the stack, not the cache
+
+| HEAPSKIP | run stack (32 KB malloc) | stack path | DTCM used | fps |
+|---|---|---|---|---|
+| 0 | 02f71278 | whole run on the main-RAM aux stack | 256 B (untouched) | 28.68 |
+| 48 KB | 00000000 (no room above the ROM cache) | whole run on DTCM | 2,076-2,348 B | 30.56 |
+
+Cause: DTCM_MIN_ROOM = 4 KB, but the batch caller chain leaves only ~3.8 KB of DTCM below sp (7.5 KB DTCM stack; callers use ~3.7 KB; run_gba_inner frame 500 B). So the "hybrid" (core on DTCM, deep callbacks on aux) never ran: every run since that rule ran entirely on main RAM. The window in the HEAPSKIP map = the sizes where the 32 KB run stack malloc fails.
+v148r: DTCM_MIN_ROOM 3 KB (1.5x the 2,028 B core-only need; the watermark guard stays), STACKMODE n knob (0 new, 1 old 4 KB, 2 all DTCM), dtcm_room + stackpath in the GBA_HEAP line.
+Open: menu play (not batch) may have more DTCM room; the GBA_HEAP line answers it for batch only.
+
+### v148r stack A/B (exact, 14 ROMs; melonDS gate GAMES EXACT)
+
+| Variant | stack path | fps (rounds) | per ROM vs old (median) |
+|---|---|---|---|
+| STACKMODE 1 (old 4 KB rule) | 1 all main RAM | 28.49 | - |
+| default (3 KB rule) | 0 DTCM core + aux callbacks | **30.31** | **+6.16 %** |
+| STACKMODE 2 (all DTCM) | 2 | 30.32 / 30.29 | +6.50 % |
+
+dtcm_room = 3,680 B in batch runs. Default = hybrid (same speed as all-DTCM, deep callbacks keep the aux stack). Round 1 of variants 1-2 was lost to the DSi lock (leftover v148q run): varsweep now retries a run with no result (3 tries) and the summary warns about missing runs.
+Full exact + fast run of v148r queued (all ROMs, SHOTS AUTO).
+
+### v148r full run (59 ROMs, SHOTS AUTO; tables: device_logs/fast/v148r_modecmp.md)
+
+| Mode | v148k | v148r |
+|---|---|---|
+| exact mean fps (59 EXACT) | 32.16 | 32.10 (median per ROM 0.0 %) |
+| fast mean fps | 94.43 | **105.32** |
+| fast ROMs >= 59.8 fps | 42 | **44** |
+
+Stack path in both full runs: 59 x stackpath=2 (all DTCM). Reason: SHOTS AUTO allocates the 96 KB shot buffer, so the 32 KB run-stack malloc fails. So the full tables since SHOTS AUTO were already on DTCM: exact does not change. Real play (no shots) up to v148q ran on main RAM, ~6 % slower than the tables; v148r closes that gap.
+Fast-mode +11.5 % v148k -> v148r: not explained by the stack (both on DTCM); v148l-r changed heap placement (arena 4 KB aligned) and data layout. Open.
+1942 (new key script): gameplay reached (score 000150, enemies, bullets) but the background shows font tiles ("0", "2"); exact shot 1 colour (same in v148k). PocketNES render bug: known issue, playstatus "gameplay, BG garbled".
+Shots FEW COLOURS (same in v148k): 1942, Iridion 3D, DKC2 exact shots.
+
+### v148s: more DTCM room (gate GAMES EXACT; DSi 14 ROMs EXACT)
+
+run_gba_inner: gba_result_t and gba_run_result_t now static (frame 500 -> 180 B). Batch dtcm_room 3,680 -> 4,016 B, stackpath 0 (DTCM core + aux callbacks), 30.28 fps (v148r 30.31: same). Margin over the 3 KB rule: 944 B; core need 2,028-2,348 B.

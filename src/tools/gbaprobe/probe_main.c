@@ -1,3 +1,4 @@
+#include <execinfo.h>
 #include <time.h>
 // OpenDSi GBA boot probe (Mac host build). Clean-room code.
 // Usage: gbaprobe <rom.gba> [frames] [io_trace_limit]
@@ -250,6 +251,11 @@ static void on_frame(void *ctx, u32 frame)
 #endif
     probe_t *p = ctx;
     gba_t *g = p->g;
+    {   // FASTVAR=lo: a new random stall in [lo, 1231] each frame (the DSi governor changes it per frame)
+        static int fv = -2; static u32 rs = 12345;
+        if (fv == -2) fv = getenv("FASTVAR") ? atoi(getenv("FASTVAR")) : -1;
+        if (fv >= 0) { rs = rs * 1103515245u + 12345u; g->fast_stall = (u16)(fv + (rs >> 8) % (1232u - (u32)fv)); }
+    }
     // FBHASH=N: render every Nth frame, chain a hash of all framebuffers and
     // time the renderer (exactness check for renderer changes).
     static int fbh_every = -1;
@@ -506,6 +512,10 @@ int main(int argc, char **argv)
         if (getenv("NOVCNTSKIP")) { extern u32 gba_spin_novcnt; gba_spin_novcnt = 1; }   // v137: VCOUNT compare loops: general skip only
         if (getenv("NOSPINCLEAN")) { extern u32 gba_spin_noclean; gba_spin_noclean = 1; }   // v139: clean-pass rule off
         if (getenv("M4A")) { g.jit_arm = m4a_jit; g.xl_thr = 2; }
+        if (getenv("FASTSTALL")) g.fast_stall = (u16)atoi(getenv("FASTSTALL"));   // fast mode: CPU stall cycles per line
+    if (getenv("FASTALL")) gba_fast_all = 1;
+    { extern u32 gba_fast_nomask; if (getenv("FASTNOMASK")) gba_fast_nomask = 1; }
+    { extern u32 gba_probe_hstall; if (getenv("FASTHSTALL")) gba_probe_hstall = 1; }
         if (getenv("EVCHECK")) gba_evcache_check = 1;    // cached next event compared with the full computation
     }
     if (getenv("TRACEW")) { tr_lo = (u32)atoi(getenv("TRACEW")); tr_hi = (u32)atoi(strchr(getenv("TRACEW"), ',') + 1); g.on_trace = on_trace; }
@@ -528,6 +538,9 @@ int main(int argc, char **argv)
     }
     { extern u32 gba_evcache_check, gba_evcache_bad, gba_evcache_early; if (gba_evcache_check) printf("EVCHECK bad=%u early=%u\n", gba_evcache_bad, gba_evcache_early); }
     { extern u32 gba_vcnt_skips; printf("VCNT_SKIPS %u\n", gba_vcnt_skips); }
+    { extern u32 gba_probe_dma_depth, gba_probe_dma_depth_frame;   // > 2: DMA nesting (the DSi stack overflows near 60)
+      printf("DMADEPTH %u frame=%u%s\n", gba_probe_dma_depth, gba_probe_dma_depth_frame, gba_probe_dma_depth > 2 ? " WARN_NESTING" : ""); }
+    if (g.fast_stall) printf("FASTWHY halt=%u irqmode=%u irqstk=%u irqstk_sys=%u stalled=%u pending_dma=%u scratch_sp=%u sptop=%08x\n", gba_fast_why[0], gba_fast_why[1], gba_fast_why[2], gba_fast_why[3], gba_fast_why[4], gba_fast_why[5], gba_fast_why[6], gba_fast_sp_top);
     printf("PROBE_END stop=%s pc=%08x opcode=%08x thumb=%d mode=%02x text=\"%s\" frames=%u "
            "instructions=%llu io_writes=%u dispcnt_changes=%u forced_blank_frames=%u "
            "first_display_frame=%u\n",

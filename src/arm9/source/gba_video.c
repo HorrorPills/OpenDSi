@@ -48,9 +48,14 @@ extern char __sp_irq[];
 extern u32 *jita_arena_lo, *jita_arena_hi;
 extern u32 jita_tier_lo, jita_tier_hi;
 extern volatile u32 jita_samp[8], jita_samp_w;   // v128: arena pcs for tier moves (xlate.c)   // xlate.c (0 when the tier is off)
+u32 gbav_dma_hist[4];            // samples by DMA nesting (in_dma 0, 1, 2, >= 3)
+u32 gbav_sp_min, gbav_sp_min_pc, gbav_sp_min_dma;   // deepest stack seen by the sampler (libnds handlers run on the interrupted stack), its pc and in_dma
 static inline void pc_sample(void)
 {
     u32 pc = *(volatile u32 *)((uintptr_t)__sp_irq - 4) - 4;
+    {   u32 d = prof_g->in_dma; gbav_dma_hist[d > 3 ? 3 : d]++;
+        u32 sp; asm volatile("mov %0, sp" : "=r"(sp));
+        if (sp - 0x02FF0000u < 0x8000u && sp < gbav_sp_min) { gbav_sp_min = sp; gbav_sp_min_pc = pc; gbav_sp_min_dma = d; } }   // DTCM stack only (on_frame runs on the main-RAM aux stack)
     if (pc - 0x01000000u < 0x8000u) { gbav_pc_itcm[(pc - 0x01000000u) >> 9]++; gbav_pc_fine[(pc - 0x01000000u) >> 6]++; }
     else if (jita_arena_lo && pc >= (u32)(uintptr_t)jita_arena_lo && pc < (u32)(uintptr_t)jita_arena_hi) { gbav_pc_arena++; gbav_pc_ar[(pc - (u32)(uintptr_t)jita_arena_lo) >> 8]++; jita_samp[jita_samp_w++ & 7] = pc; }
     else if (pc >= jita_tier_lo && pc < jita_tier_hi) { gbav_pc_tier++; gbav_pc_ar[8192 + ((pc - jita_tier_lo) >> 8)]++; }
@@ -86,6 +91,8 @@ void gbav_start(gba_t *g)
     g->vram_dirty[0] = g->vram_dirty[1] = g->vram_dirty[2] = ~0u;
     prof_g = g;
     for (int i = 0; i < 16; i++) gbav_phase_hist[i] = 0;
+    for (int i = 0; i < 4; i++) gbav_dma_hist[i] = 0;
+    gbav_sp_min = ~0u; gbav_sp_min_pc = gbav_sp_min_dma = 0;
     for (int i = 0; i < 64; i++) gbav_pc_itcm[i] = 0;
     gbav_pc_arena = gbav_pc_main = gbav_pc_other = 0;
     for (int i = 0; i < GBAV_MR_N; i++) gbav_pc_mr[i] = 0;
@@ -609,25 +616,40 @@ GBA_NWS(gbav_present) void gbav_present(gba_t *g)
     st_busy = false;
 }
 
-#ifdef ODSI_DEV
 #include <stdio.h>
 // Screenshot of the top screen as the LCD shows it: display capture of
 // engine A into VRAM bank D (LCDC), then a 24-bit BMP on SD.
 // Capture into bank C (the bottom-screen console, saved and restored):
 // bank D holds the bitmap modes' picture (v60), so a capture there showed
 // those frames without their bitmap.
-bool gbav_shot(const char *path)
+static u16 *shot_save;                  // bank C copy while a shot uses it (taken before a GBA run fills the heap)
+GBA_COLD bool gbav_shot_prep(void)
 {
-    static u16 *save;
-    if (!save) save = malloc(0x18000);
-    if (!save) return false;
+    if (!shot_save) shot_save = malloc(0x18000);
+    return shot_save != NULL;
+}
+
+u32 gbav_shotmode;                      // v148m test (autorun SHOTMODE n): 0 full, 1 buffer only, 2 capture only, 3 file only
+GBA_COLD bool gbav_shot(const char *path)
+{
+    if (!gbav_shot_prep()) return false;
+    if (gbav_shotmode == 1) return true;
+    u16 *save = shot_save;
+    if (gbav_shotmode == 3) {                           // the SD write alone (no capture, no VRAM switch)
+        FILE *f = fopen(path, "wb");
+        if (!f) return false;
+        static u8 row[256 * 3];
+        for (int y = 0; y < 193; y++) fwrite(row, 1, y ? sizeof(row) : 54, f);
+        fclose(f);
+        return true;
+    }
     vramSetBankC(VRAM_C_LCD);
     memcpy(save, (const void *)0x06840000, 0x18000);
     REG_DISPCAPCNT = (1u << 31) | (3u << 20) | (2u << 16);   // enable, 256x192, bank C, source A = 2D
     for (int i = 0; i < 3 && (REG_DISPCAPCNT & (1u << 31)); i++) swiWaitForVBlank();
     while (REG_DISPCAPCNT & (1u << 31)) swiWaitForVBlank();
     const u16 *px = (const u16 *)0x06840000;
-    FILE *f = fopen(path, "wb");
+    FILE *f = gbav_shotmode == 2 ? NULL : fopen(path, "wb");
     bool ok = false;
     if (f) {
         static const u8 hdr[54] = { 'B', 'M', 0x36, 0x40, 0x02, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0,
@@ -650,4 +672,3 @@ bool gbav_shot(const char *path)
     vramSetBankC(VRAM_C_SUB_BG);
     return ok;
 }
-#endif

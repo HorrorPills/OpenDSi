@@ -26,6 +26,7 @@ u32 gbaa_volume_pct = 100;
 #define LAT 1800                        // write lead (about 135 ms at 13379 Hz): absorbs SD page loads
 
 static s8 *ring;                        // [2][RING]
+void *gbaa_bufs(int i);                 // v148q: ring / psg_buf address (GBA_HEAP log)
 static gba_t *ag;
 static bool started;
 static u32 wpos[2];                     // samples written (absolute)
@@ -253,3 +254,5 @@ bool gbaa_wants_more(void)
 {
     return started && last_lead < LAT;
 }
+
+void *gbaa_bufs(int i) { return i ? (void *)psg_buf : (void *)ring; }

@@ -71,13 +71,20 @@ cut -f2 "$L" >> "$ST/pushed.txt"; sort -u -o "$ST/pushed.txt" "$ST/pushed.txt"
 T1=$(date +%s)
 # 3. Wait for the end: the DSi reboots once after the last ROM and joins Wi-Fi.
 N=$(wc -l < "$L"); got=0
-for i in $(seq 1 150); do
+for i in $(seq 1 ${WAITN:-220}); do
   sleep 20
   timeout 120 python3 -u src/tools/opendsi.py --wait 60 ping pull:/OpenDSi/logs/batch.tsv:"$OUT/$LABEL.tsv" \
       pull:/OpenDSi/logs/batchpcs.txt:"$OUT/$LABEL.pcs.txt" > "$OUT/$LABEL.pull.log" 2>&1 || continue
   got=$(grep -c . "$OUT/$LABEL.tsv" 2>/dev/null || echo 0)
   [ "$got" -ge "$N" ] && break
 done
+# SHOTS AUTO: one screenshot per ROM after its run (gameplay proof)
+if echo "${EXTRA:-}" | grep -q "SHOTS AUTO"; then
+  mkdir -p "$OUT/$LABEL.shots"; SH=()
+  for i in $(seq 0 $((N-1))); do SH+=("pull:/OpenDSi/shots/$(printf b%03d $i).bmp:$OUT/$LABEL.shots/$(printf b%03d $i).bmp"); done
+  timeout 900 python3 -u src/tools/opendsi.py --wait 120 ping "${SH[@]}" > "$OUT/$LABEL.shots.log" 2>&1
+  python3 src/tools/shotsheet.py "$OUT/$LABEL.shots" "$OUT/$LABEL.tsv" "$OUT/$LABEL.sheet.png" || true
+fi
 T2=$(date +%s)
 # 4. Summary
 python3 - "$OUT/$LABEL.tsv" "$ST" "$LABEL" "$N" <<'P'
@@ -85,11 +92,37 @@ import sys, os, statistics as stt
 tsv, st, label, n = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 h = dict(l.rstrip('\n').split('\t') for l in open(f'{st}/map_{label}.txt'))
 rows = [l.rstrip('\n').split('\t') for l in open(tsv) if l[:1].isdigit()]
-ex = 0; f = []
+ex = 0; f = []; crash = []; vs = []
 for r in rows:
     ref = open(f'{st}/{h[os.path.basename(r[8])]}.ref').read().strip()
+    fm = len(r) > 13 and r[11] == '1'                   # fast mode row: CPU share instead of the exact CRC
+    bad = r[5].startswith('crash_') or r[5] == 'stack_overflow'
+    if bad: crash.append(f'{os.path.basename(r[8])[:40]}: {r[5]} pc={r[6]}')
     ok = r[1] == ref; ex += ok; f.append(int(r[3]) / 10)
-    print(f'{int(r[3])/10:6.1f} {int(r[4])/10:6.1f} {"EXACT" if ok else "DIFF "} {r[5]:12s} {os.path.basename(r[8])[:44]}')
-print(f'FAST rows={len(rows)} of {n} EXACT={ex} mean_fps={stt.mean(f) if f else 0:.2f} avg>=60={sum(x >= 60 for x in f)}')
+    tag = f'CPU{int(r[12])/10:5.1f}% over={r[13]}' if fm else ("EXACT" if ok else "DIFF ")
+    if fm and len(r) > 14:                              # v148e: frame work time histogram -> vsync hit rate
+        hh = [int(x) for x in r[14].split(',')]; nfr = sum(hh)
+        if nfr: v = 100 * sum(hh[:4]) / nfr; vs.append(v); tag += f' vsync={v:5.1f}% max={r[15]}%'
+    if len(r) > 17: tag += f' stack={r[17]}'
+    print(f'{int(r[3])/10:6.1f} {int(r[4])/10:6.1f} {tag} {r[5]:12s} {os.path.basename(r[8])[:44]}')
+fast = any(len(r) > 13 and r[11] == '1' for r in rows)
+miss = n - len(rows)
+if fast:
+    vsl = f' vsync_mean={stt.mean(vs):.1f}% vsync>=99%={sum(v >= 99 for v in vs)}' if vs else ''
+    print(f'FASTMODE rows={len(rows)} of {n} mean_fps={stt.mean(f) if f else 0:.2f} min_avg={min(f) if f else 0:.1f} avg>=59.8={sum(x >= 59.8 for x in f)}{vsl}')
+else:
+    print(f'FAST rows={len(rows)} of {n} EXACT={ex} mean_fps={stt.mean(f) if f else 0:.2f} avg>=60={sum(x >= 60 for x in f)}')
+for c in crash: print('CRASH', c)
+if miss: print(f'WARNING: {miss} ROMs without a row (no result, no crash row)')
+pcs = tsv[:-4] + '.pcs.txt'                    # stubs out of ITCM: every ROM slower (v146b: -5 %)
+if os.path.exists(pcs):
+    none = sum(1 for l in open(pcs, errors='replace') if l.startswith('GBA_STUBS itcm_stubs=00000000'))
+    if none: print(f'WARNING: stubs not in ITCM for {none} ROMs (ITCM full)')
 P
+# crash rows: pull the device logs now (the next bench boot may overwrite them)
+if grep -q "	crash_" "$OUT/$LABEL.tsv" 2>/dev/null; then
+  mkdir -p "$OUT/$LABEL.logs"
+  timeout 180 python3 -u src/tools/opendsi.py --wait 60 ping logs:"$OUT/$LABEL.logs" > "$OUT/$LABEL.logs/pull.log" 2>&1 \
+    && echo "crash logs: $OUT/$LABEL.logs" || echo "WARNING: crash logs not pulled"
+fi
 echo "time: mac+push $((T1-T0)) s, dsi run+pull $((T2-T1)) s"

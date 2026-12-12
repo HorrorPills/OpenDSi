@@ -7,7 +7,10 @@
 
 extern volatile uint32_t crash_main_beat;
 extern volatile const char *crash_stage;
-extern volatile bool crash_wd_pause;  // true during known blocking calls
+extern volatile bool crash_wd_pause;
+extern void (*crash_hang_extra)(void);
+extern volatile const uint32_t *crash_stack_guard;   // 4 painted words at the DTCM stack's low end (NULL: off)
+extern volatile bool crash_stack_bad;                // the watchdog tick saw them changed   // more state for a HANG report (the GBA run sets it)  // true during known blocking calls
 
 void crash_init(void);
 void crash_stop(void);
