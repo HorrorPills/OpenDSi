@@ -671,6 +671,8 @@ static void autorun_one(const char *line)
     else if (!strcmp(line, "XLNOSEQLINK")) { extern u32 gba_xlnoseqlink; gba_xlnoseqlink = 1; }   // A/B: sequential block ends not linked (v123)
     else if (!strcmp(line, "XLNOTRLINK")) { extern u32 gba_xlnotrlink; gba_xlnotrlink = 1; }   // A/B: Thumb RAM blocks not linked (v123)
     else if (!strcmp(line, "XLNOXLINK")) { extern u32 gba_xlnoxlink; gba_xlnoxlink = 1; }     // A/B: ARM<->Thumb BX exits not linked (v146b)
+    else if (!strcmp(line, "XLNOFILL4")) { extern u32 gba_xlnofill4; gba_xlnofill4 = 1; }     // DEV A/B: no dtab fill after an ARM->Thumb link miss
+    else if (!strcmp(line, "XLNOXGATE")) { extern u32 gba_xlnoxgate; gba_xlnoxgate = 1; }     // A/B: links without the v148u IRQ gate
     else if (!strcmp(line, "XLNOXLA")) { extern u32 gba_xlnoxla; gba_xlnoxla = 1; }           // A/B: Thumb->ARM link off
     else if (!strcmp(line, "XLNOXLT")) { extern u32 gba_xlnoxlt; gba_xlnoxlt = 1; }           // A/B: ARM->Thumb link off
     else if (!strcmp(line, "XLNOVRNGL")) { extern u32 gba_xlnovrng; gba_xlnovrng = 1; }   // A/B: loads only

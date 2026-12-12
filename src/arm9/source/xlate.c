@@ -57,6 +57,9 @@ u32 gba_xlnoldmpc;                      // A/B XLNOLDMPC: ARM LDM with pc ends t
 u32 gba_xlnobxpc;                       // A/B XLNOBXPC: Thumb BX pc ends the block untranslated (before v94)
 u32 gba_xlbadkeep;                      // A/B XLBADKEEP: a refusal of RAM code is permanent (before v92)
 u32 gba_xlnodyna;                       // A/B XLNODYNA: ARM dynamic exits always return to xlate_enter (before v100)
+u32 gba_xlnofill4;                      // DEV A/B XLNOFILL4: no dtab fill after an ARM->Thumb link miss
+u32 xl_hit_t, xl_hit_a;                 // DEV ring: last cross-state link hit (Thumb / ARM target) in the run
+u32 gba_xlnoxgate;                      // A/B XLNOXGATE: cross-state links without the v148u IRQ gate
 u32 gba_xlnoxlink;                      // A/B XLNOXLINK: ARM<->Thumb BX exits always return to xlate_enter (before v146b)
 u32 gba_xlnoxla, gba_xlnoxlt;           // A/B: only Thumb->ARM (ttx_link) / only ARM->Thumb (atx_dyn dtab) links off
 u32 gba_xlnocabx;                       // A/B XLNOCABX: conditional ARM BX / MOV pc end the block untranslated (before v91)
@@ -127,7 +130,13 @@ u32 gba_xlm4a = 1;                      // DEV default = release (M4AFAST=1, v14
 #define gba_xlmissretry 0
 #define gba_xlnocabx 0
 #define gba_xlnodyna 0
+#ifdef ODSI_XLINK                       // speed probe only (not exact): make XDEF=ODSI_XLINK
+#define gba_xlnoxlink 0
+#else
 #define gba_xlnoxlink 1                 // v147c: off until the v146d melonDS DIFF (jlc, fe8, unbound, lazarus) is found
+#endif
+#define gba_xlnoxgate 0
+#define gba_xlnofill4 0
 #define gba_xlnoxla 0
 #define gba_xlnoxlt 0
 #define gba_xlbadkeep 0
@@ -2360,6 +2369,11 @@ static void exit_link(u32 t)
 static u32 dtab[2 * 256] __attribute__((aligned(32)));
 // v123: empty entries hold pc 1 (never a Thumb r11: bit 0 clear); 0 is a real target (bx to 0).
 static void dtab_clear(void) { for (u32 i = 0; i < 256; i++) { dtab[2 * i] = 1; dtab[2 * i + 1] = 0; } }
+// v148u: own table for the ARM->Thumb cross-state link (filled after its misses, read only by it).
+// Sharing dtab with the Thumb dynamic exits crashed (lazarus frame 16, IRQ stack); see TEST_LOG v148u.
+static u32 dtab_x[2 * 256] __attribute__((aligned(32)));
+static void dtab_x_clear(void) { for (u32 i = 0; i < 256; i++) { dtab_x[2 * i] = 1; dtab_x[2 * i + 1] = 0; } }
+static inline void dtab_x_put(u32 pc, const u32 *lent) { u32 *e = &dtab_x[(pc >> 1) & 0x1FE]; e[0] = pc; e[1] = (u32)(uintptr_t)lent; }
 static inline void dtab_put(u32 pc, const u32 *lent) { u32 *e = &dtab[(pc >> 1) & 0x1FE]; e[0] = pc; e[1] = (u32)(uintptr_t)lent; }
 // v100: the same for ARM dynamic exits (atx_dyn: BX, MOV pc, LDR pc to ARM
 // code): target pc -> the ARM block's linked entry (budget, due, source
@@ -3972,6 +3986,34 @@ static void emit_stubs_body(void)
         for (int i = 0; i < 3; i++) { rm_lit(); stub_stf[reg][am[i]] = cb + cn; emit_stf(reg, am[i], stub_st[0][am[i]]); }
 }
 
+// v148u: IRQ gate for the cross-state links (v146b). A normal exit with the
+// CPSR tag runs xl_cpsr_changed, which stops the chain when an IRQ is pending
+// and enabled (CPSR I clear, IME bit 0, IE & IF & 0x3FFF): the interpreter
+// takes it at once. The links skipped that check (v146d melonDS DIFF: lazarus,
+// jlc, fe8, unbound). Registers are in g here (r0-r2 free). Emits the check;
+// returns the index of the 'bne miss' word for the caller to patch.
+static u32 emit_link_irq_gate(void)
+{
+    E(0xE59C0000 | OFF_CPSR);                                // ldr r0, [r12, #cpsr]
+    E(0xE3100080);                                           // tst r0, #0x80        (I set: no IRQ)
+    u32 ok1 = cn; E(0);                                      // bne ok
+    E(0xE59F1000);                                           // ldr r1, [pc, #0]
+    E(0xEA000000);                                           // b over the word
+    E((u32)offsetof(gba_t, io) + 0x200);                     // .word &io[0x200] - g
+    E(0xE08C1001);                                           // add r1, r12, r1
+    E(0xE1D100B8);                                           // ldrh r0, [r1, #8]    (IME)
+    E(0xE3100001);                                           // tst r0, #1
+    u32 ok2 = cn; E(0);                                      // beq ok
+    E(0xE1D100B0);                                           // ldrh r0, [r1]        (IE)
+    E(0xE1D110B2);                                           // ldrh r1, [r1, #2]    (IF)
+    E(0xE0000001);                                           // and r0, r0, r1
+    E(0xE1B00900);                                           // movs r0, r0, lsl #18 (bits 0-13)
+    u32 miss = cn; E(0);                                     // bne miss (caller patches)
+    cb[ok1] = b_word(0x1, ok1, cn);
+    cb[ok2] = b_word(0x0, ok2, cn);
+    return miss;
+}
+
 // Shared Thumb entry and exit (every Thumb run passes both). In ITCM after
 // the stubs when there is room (no I-cache line fills), else in the arena.
 static bool tx_itcm;
@@ -4015,6 +4057,7 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
     nslots = 0;                                              // all code goes: no links
     dtab_clear();
     dtab_a_clear();
+    if (!gba_xlnoxlink) dtab_x_clear();                     // release: links off (compiled out)
     aused = 0;
     memset(atab, 0, sizeof(ablock_t) << A_HASH_BITS);
     memset(xvar, 0, sizeof(xvar));
@@ -4054,6 +4097,7 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         // block's linked entry. xl_slot = 6 either way (xlate_enter fills
         // dtab_a after a miss).
         *ttx_link_w = (u32)(uintptr_t)(cb + cn);
+        u32 gmiss = gba_xlnoxgate ? 0 : emit_link_irq_gate(); // v148u: IRQ pending -> normal tagged exit
         E(0xE3A00001);                                       // mov r0, #1
         E(0xE5CC0000 | OFF_BRK);                             // strb r0, [r12, #brk]   (as xl_cpsr_changed)
         E(0xE3A00002);                                       // mov r0, #2   (as atx_dyn: fill dtab_a)
@@ -4066,7 +4110,12 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         E(0xE0800082);                                       // add r0, r0, r2, lsl #1
         E(0xE5902000);                                       // ldr r2, [r0]
         E(0xE1520001);                                       // cmp r2, r1
+#ifdef ODSI_DEV
+        E(0xE59F2000); E(0xEA000000); E((u32)(uintptr_t)&xl_hit_a);   // ldr r2, =xl_hit_a (DEV ring; flags kept)
+        E(0x05821000);                                       // streq r1, [r2]
+#endif
         E(0x0590F004);                                       // ldreq pc, [r0, #4]   (hit: linked entry)
+        if (gmiss) cb[gmiss] = b_word(0x1, gmiss, cn);
         E(0xE1A0000B);                                       // mov r0, r11
         E(0xE8BD8FF0);                                       // pop {r4-r11, pc}
     }
@@ -4175,15 +4224,20 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         // dtab after a miss.
         E(0xE3A00004);                                       // mov r0, #4
         str_g(0xE, 0, OFF_XLSLOT);
+        u32 gmiss = gba_xlnoxgate ? 0 : emit_link_irq_gate(); // v148u: IRQ pending -> normal tagged exit
         E(0xE59F0000);                                       // ldr r0, [pc, #0]
         E(0xEA000000);                                       // b over the word
-        E((u32)(uintptr_t)dtab);                             // .word dtab
+        E((u32)(uintptr_t)dtab_x);                           // .word dtab_x (v148u: own table)
         E(0xE20B1FFF);                                       // and r1, r11, #0x3FC
         E(0xE0800081);                                       // add r0, r0, r1, lsl #1
         E(0xE5901000);                                       // ldr r1, [r0]
         E(0xE151000B);                                       // cmp r1, r11
         u32 bmiss = cn; E(0);                                // bne miss
         E(0xE590E004);                                       // ldr lr, [r0, #4]   (linked entry)
+#ifdef ODSI_DEV
+        E(0xE59F0000); E(0xEA000000); E((u32)(uintptr_t)&xl_hit_t);   // ldr r0, =xl_hit_t (DEV ring)
+        E(0xE580B000);                                       // str r11, [r0]
+#endif
         E(0xE3A0B001);                                       // mov r11, #1
         E(0xE5CCB000 | OFF_BRK);                             // strb r11, [r12, #brk]   (state changed: the interpreter's loop)
         ldr_g(SA, OFF_NZCV);                                 // ldr r11, [r12, #nzcv]
@@ -4193,6 +4247,7 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         E(0xE89C00FF);                                       // ldmia r12, {r0-r7}
         E(0xE1A0F00E);                                       // mov pc, lr
         cb[bmiss] = b_word(0x1, bmiss, cn);
+        if (gmiss) cb[gmiss] = b_word(0x1, gmiss, cn);
     }
     str_g(0xE, RC, OFF_DN);
     E(0xE38B0001);                                           // orr r0, r11, #1      (tag: CPSR changed)
@@ -4459,6 +4514,10 @@ static void slots_evict(const u32 *lo, const u32 *hi)
         if (t >= lo && t < hi) { dtab[2 * i] = 1; dtab[2 * i + 1] = 0; }
         const u32 *ta = (const u32 *)(uintptr_t)dtab_a[2 * i + 1];
         if (ta >= lo && ta < hi) { dtab_a[2 * i] = 1; dtab_a[2 * i + 1] = 0; }
+        if (!gba_xlnoxlink) {                                       // release: links off (compiled out)
+            const u32 *tx = (const u32 *)(uintptr_t)dtab_x[2 * i + 1];
+            if (tx >= lo && tx < hi) { dtab_x[2 * i] = 1; dtab_x[2 * i + 1] = 0; }
+        }
     }
     u32 k = 0;
     for (u32 i = 0; i < nslots; i++) {
@@ -4513,6 +4572,21 @@ static u32 smc_full, smc_words, smc_nowg;                        // DEV: full so
 static u32 n0k[64], n0c[64];                                     // DEV: keys of miss exits (GBA_XL_N0)
 static void n0_note(u32 key) { u32 h = (key >> 1) & 63; if (n0k[h] != key && n0c[h] < 4) { n0k[h] = key; n0c[h] = 0; } if (n0k[h] == key) n0c[h]++; }
 static u32 xe_n[10];                                             // DEV: xlate_enter calls, why the chain ended, runs (GBA_JITA_ENTER)
+#ifdef ODSI_DEV
+// v148u DEV: the last 32 native runs (start key, returned pc, CPSR after, xl_slot after, frame),
+// logged when a run stops with an error (cross-state link crash hunt: links stay on, unlike TRACEW).
+static struct { u32 key, npc, cpsr, slot, f, ht, ha; } xring[32];
+static u32 xring_i;
+void jita_ring_dump(void)
+{
+    for (u32 k = 0; k < 32; k++) {
+        u32 i = (xring_i + k) & 31;
+        TRAPLOG("XL_RING", "n=%lu f=%lu key=%08lx npc=%08lx cpsr=%08lx slot=%08lx hit_t=%08lx hit_a=%08lx", (unsigned long)k, (unsigned long)xring[i].f,
+                (unsigned long)xring[i].key, (unsigned long)xring[i].npc, (unsigned long)xring[i].cpsr, (unsigned long)xring[i].slot,
+                (unsigned long)xring[i].ht, (unsigned long)xring[i].ha);
+    }
+}
+#endif
 static u32 lk_n[6];
 static u32 rk_n[8], rk_pc[32], rk_c[32];                         // DEV: run exits by kind (GBA_JITA_RUNK) and top exit pcs of slot-less runs                                              // DEV: slot exits: no target entry, list full, ARM dyn, dyn new, dyn retarget, static
 #endif
@@ -4850,7 +4924,7 @@ __attribute__((noinline, cold)) static void xl_dyn_fill(gba_t *g, u32 pc, u32 t,
     if (gba_xlverify) return;
 #endif
     if (dyn == 2 && !t && !b->fixed && pc != m4a_o && pc != m4a_o + 8) dtab_a_put(pc, b->lent);
-    else if (dyn == 4 && t && !gba_xlnoxlink) dtab_put(pc, b->lent);
+    else if (dyn == 4 && t && !gba_xlnoxlink && !gba_xlnofill4) dtab_x_put(pc, b->lent);   // v148u: own table
 }
 
 // Called by the interpreter after a taken branch (key = pc | 1 in Thumb).
@@ -5044,6 +5118,9 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
             npc = f(g);
         }
         g->phase = GBA_PH_XL;
+#ifdef ODSI_DEV
+        { u32 i = xring_i++ & 31; xring[i].key = pc | t; xring[i].npc = npc; xring[i].cpsr = g->cpsr; xring[i].slot = g->xl_slot; xring[i].f = g->frames; xring[i].ht = xl_hit_t; xring[i].ha = xl_hit_a; xl_hit_t = xl_hit_a = 0; }
+#endif
 #ifdef XL_PROF
         { u32 dt = cpuGetTiming() - tb; jita_stats.nat_t += dt; b->natc += dt; }
 #endif

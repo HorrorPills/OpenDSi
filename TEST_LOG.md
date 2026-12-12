@@ -1554,3 +1554,41 @@ Tool limit: GBA_HEAP free_above is not the free heap (the 16 B probe can land in
 profagg: size-0 (assembly) symbols cover up to the next symbol; padding slices between hot functions get no samples; new categories "memcpy/memset/divide", "host IRQ / libnds"; BIOS HLE includes bios_irq_hle and do_swi. Unknown: 5.3 % -> 0.0 %.
 
 v148r exact profile with the fixed tool (59 ROMs, %): translated 29.2, interpreter 11.0, stubs 10.4, other C 9.3, dispatcher 8.7, events/timing/DMA 8.6, I/O + slow memory 8.0, translate 4.6, video 2.8, sound 2.6, memcpy/memset/divide 1.9, BIOS HLE 1.7, host IRQ 1.3.
+
+### v148t full run (59 ROMs, SHOTS AUTO, PSG now on in the bench): new baseline (device_logs/fast/v148t_modecmp.md)
+
+| Mode | v148r | v148t |
+|---|---|---|
+| exact (59 EXACT) | 32.10 | 31.99 (median per ROM 0.00 %, mean -0.20 %: the PSG work now counted) |
+| fast mean fps | 105.32 | 89.16 (Digimon idle scene 1080 -> 93: no meaning for play) |
+| fast ROMs >= 59.8 | 44 | 44 |
+
+ISS fast 56.2 -> 42.6 (stable 56 since v148f; worst frame 265 -> 1852 %): A/B v148s vs v148t queued (3 rounds).
+ISS A/B (fast, v148s vs v148t, 4 ROMs x 3 rounds): ISS 56.9 / 56.7 (6 runs 56.4-57.0, worst frame 261-285 %), median change -0.10 %, no ROM slower. The v148t full-run 42.6 (worst frame 1852 %) was a one-off hitch, not a regression. Open: what makes a rare ~300 ms frame (SD, Wi-Fi?); watch the worst-frame column.
+
+### Cross-state links (v146b) bisect, melonDS DEV v148t/v148u, lazarus 600 + jlc 1500
+
+| Variant | lazarus | jlc |
+|---|---|---|
+| XLNOXLINK (links off) | EXACT | EXACT |
+| links on | DIFF 23eafc87 | DIFF 35ed043e |
+| XLNOXLA (only ARM->Thumb on) | DIFF 23eafc87 | DIFF 35ed043e |
+| XLNOXLT (only Thumb->ARM on) | DIFF 6ce6f55c | DIFF 1a23ee9f |
+| links on + v148u IRQ gate | DIFF 23eafc87 | DIFF 35ed043e |
+
+Both directions are wrong. The IRQ gate (stop the chain when an IRQ is pending after the state change, as xl_cpsr_changed) changes nothing: not the cause (gate kept, A/B XLNOXGATE). Sanity check first: DSi speed probe release vs links on (make XDEF=-DODSI_XLINK, not exact), 14 ROMs x 2, before a frame-by-frame hunt.
+Frame bisect result: links-on lazarus gives crc 23eafc87 at 60, 75, 150, 300 and 600 frames: the run STOPS at frame 16 (GBA_RUN_END stop=bad_pc pc=fffffffc, 1.14 M instructions). So the v146d DIFF is a crash (a bad jump), not a timing error. Checked and ruled out: run entry/exit frames (both push {r4-r11, lr}), flags in g at atx_dyn, budget check (the linked entries have one), IRQ gate. Next if the speed probe says the links are worth it: DEV trace of the last native runs before the bad_pc (TRACEW), Lazarus frame 16.
+
+### v148u: cross-state link crash narrowed (melonDS DEV, lazarus 600)
+
+| Variant | result |
+|---|---|
+| links on (both paths) | crash frame 16 (bad_pc fffffffc: BIOS IRQ return pops LR = 0, IRQ stack corrupt) |
+| shared C code only (XLNOXLA + XLNOXLT) | EXACT |
+| ARM->Thumb link code, no dtab fill after its misses (XLNOXLA + XLNOFILL4) | EXACT |
+| ARM->Thumb link with its own table dtab_x (no sharing with the Thumb dynamic exits) | same crash |
+
+So the ARM->Thumb link HIT itself is wrong (a hit needs a fill; no fill = no hit = EXACT). The corruption happens at an earlier IRQ than the last 32 native runs (DEV XL_RING: 32 runs before a stop with an error, with hit_t / hit_a markers written by the link code). The IRQ gate (v148u) is not the cause.
+Sanity check: 8 melonDS runs on this target; gain not measurable until fixed (estimate +3-5 % for ~12 HBlank-IRQ games: ~900 of ~1500 dispatcher entries per frame are cross-state BX). PARKED. Next attempt: XL_RING with a larger ring and a stop at the first hit in IRQ mode; compare g->r[13] / banked SP before and after the hit with the miss path.
+DEV tools kept: XL_RING, XLNOFILL4, XLNOXGATE, dtab_x (release: compiled out, links off).
+v148u release check: gate GAMES EXACT; DSi 14 ROMs EXACT, 30.26 fps (v148t 30.29). Results database: src/tools/resdb.py, device_logs/results.db (local).

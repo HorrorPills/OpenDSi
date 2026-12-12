@@ -926,6 +926,9 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
     out->stack_used = stack_used;
     extern u32 jita_stub_hi;
     { extern void jita_tier_log(void); if (gba_jita_on) jita_tier_log(); }   // NWRAM tier use (release too)
+#ifdef ODSI_DEV
+    if (g->stop != STOP_FRAMES) { extern void jita_ring_dump(void); if (gba_jita_on) jita_ring_dump(); }
+#endif
     TRAPLOG("GBA_RUN_END", "stop=%s pc=%08lx opcode=%08lx thumb=%lu text=\"%s\" frames=%lu "
             "instructions=%llu spin_skipped=%llu real_ms=%lu fps_x10=%lu mips_x10=%lu page_misses=%lu "
             "miss_ms=%lu render_ms=%lu poll_ms=%lu frame_cb_ms=%lu forced_blank_frames=%lu "
