@@ -1,5 +1,5 @@
 #!/bin/bash
-# Makes the release package from src/OpenDSi.nds: package.sh VERSION -> dist/OpenDSi-VERSION.zip
+# Makes the release package from src/OpenDSi.nds: package.sh VERSION -> dist/OpenDSi.zip (one name for all versions: the link of the website stays the same)
 # No boot.nds: it would replace the start menu that a user already has.
 # The package has the program, the empty game folders, the licences and a short guide. It has no settings and no test files.
 set -euo pipefail
@@ -11,5 +11,5 @@ cp $N "$O/OpenDSi.nds"; cp THIRD_PARTY_LICENSES.txt "$O/OpenDSi/"
 [ -f LICENSE ] || { echo "FAIL: no LICENSE file"; exit 1; }
 cp LICENSE "$O/OpenDSi/LICENSE.txt"
 for d in gba nds; do echo "Put your .$d games here." > "$O/roms/$d/put_games_here.txt"; done
-Z="$PWD/dist/OpenDSi-$V.zip"; [ ! -e "$Z" ] || { echo "FAIL: $Z exists"; exit 1; }
+Z="$PWD/dist/OpenDSi.zip"; [ ! -e "$Z" ] || { echo "FAIL: $Z exists"; exit 1; }
 (cd "$O" && zip -qrX "$Z" .); unzip -l "$Z"; shasum -a 256 "$Z"

@@ -1,15 +1,16 @@
 // OpenDSi UI: white, airy, cyan accents (logo colors), a light Frutiger Aero touch.
-// Home: logo (animates in once at boot, with its jingle), corners (version, SD use, Wi-Fi,
-// button hints); bottom: NDS / GBA / SD card tiles and a Settings pill.
-// Browser: star tab (3 recent games, then favorites) and A-Z tabs (L / R), sorted list.
-// Settings: rows with value bars. Highlights fade between items.
-// Both screens: 16-bit bitmaps. Top: two pages (VRAM A / B). Bottom: drawn in RAM, copied in VBlank.
+// Home: logo (animates in once at boot, with its jingle), corners (battery, SD use, Wi-Fi, button hints); bottom: NDS / GBA / SD card
+// and Settings. Browser: star tab (3 recent games, then favorites) and A-Z tabs (L / R), sorted list. Settings, first setup: ui_setup.h.
+// One rule on every screen: white = normal, solid cyan with white content = selected.
+// 60 fps: each item has two looks in RAM (bot_buf: normal, sel_buf: selected). A key press only mixes the two boxes that change, straight
+// into VRAM in the same VBlank; larger parts are drawn in RAM and copied in the next VBlank (bottom first, then top). ui_stat counts missed frames.
 #include <nds.h>
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <malloc.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -28,17 +29,20 @@
 #define C_CYAN  RGB(6, 22, 27)     // logo cyan #33B1D8
 #define C_GLOW  RGB(16, 27, 31)
 #define C_WHITE RGB(31, 31, 31)
-#define FADE 4                     // highlight fade, frames
+#define C_LINE  RGB(24, 28, 30)
+#define C_PALE  RGB(27, 30, 31)
 
 bool (*ui_poll_hook)(void);
 static u16 bg_top[256 * 192], bg_bot[256 * 192], bot_buf[256 * 192];
 static int page, bg3_top, bg3_bot;
-static bool bot_dirty;
+static u16 *sel_buf, *top_buf, *home_top;   // 96 KB each, only while the UI runs (ui_close: a game gets the memory)
+static bool ui_own;                          // from the heap
 
 // ------------------------------------------------------------ drawing ----
 // x / 31 without a divide (the ARM9 has none): exact for x = 0..961 (31 * 31).
-static inline u32 d31(u32 x) { return (x * 1058) >> 15; }
-static inline u16 blend(u16 d, u16 s, u32 a)   // a 0..31
+#define AINL static inline __attribute__((always_inline))
+AINL u32 d31(u32 x) { return (x * 1058) >> 15; }
+AINL u16 blend(u16 d, u16 s, u32 a)   // a 0..31
 {
     if (a >= 31) return s;
     if (!a) return d;
@@ -66,17 +70,27 @@ __attribute__((target("arm"))) static void draw_img_c(u16 *fb, const ui_img_t *i
 }
 static void draw_img(u16 *fb, const ui_img_t *im, int x0, int y0, u32 ga) { draw_img_c(fb, im, x0, y0, ga, NULL, NULL); }
 
-__attribute__((target("arm"))) static void draw_tint(u16 *fb, const ui_img_t *im, int x0, int y0, u16 col, u32 ga)   // alpha mask, one color
+// One color through a mask (alpha 0..31), clipped. The three color parts are mixed in one multiplication.
+__attribute__((target("arm"), optimize("O2"))) static void mask(u16 *fb, const u8 *d, int x, int y, int w, int h, u16 col, u32 ga)
 {
-    for (int y = 0; y < im->h; y++) {
-        int yy = y0 + y;
-        if ((unsigned)yy >= 192) continue;
-        for (int x = 0; x < im->w; x++) {
-            int xx = x0 + x; u32 a = im->a[y * im->w + x];
-            if ((unsigned)xx < 256 && a) fb[yy * 256 + xx] = blend(fb[yy * 256 + xx], col, d31(a * ga));
+    const u32 M = 0x03E07C1F, cs = (col | (u32)col << 16) & M;
+    int x0 = x < 0 ? -x : 0, x1 = x + w > 256 ? 256 - x : w;
+    for (int j = 0; j < h; j++, d += w) {
+        if ((unsigned)(y + j) >= 192) continue;
+        u16 *p = fb + (y + j) * 256 + x + x0;
+        const u8 *s = d + x0, *e = d + x1;
+        for (; s < e; s++, p++) {
+            u32 a = *s;
+            if (!a) continue;
+            if (ga < 31) a = d31(a * ga);
+            if (a >= 31) { *p = col; continue; }
+            u32 q = (*p | (u32)*p << 16) & M;
+            q = (q + (((cs - q) * (a + (a >> 4))) >> 5)) & M;
+            *p = (u16)(q | q >> 16 | 0x8000);
         }
     }
 }
+static void draw_tint(u16 *fb, const ui_img_t *im, int x0, int y0, u16 col, u32 ga) { mask(fb, im->a, x0, y0, im->w, im->h, col, ga); }
 
 static int text_w(const ui_font_t *f, const char *s)
 {
@@ -91,20 +105,12 @@ static int cap_y(const ui_font_t *f, int box_y, int box_h)
     return box_y + (box_h - h->h + 1) / 2 - h->y;
 }
 
-__attribute__((target("arm"))) static int draw_text(u16 *fb, const ui_font_t *f, int x, int y, const char *s, u16 col, u32 ga)
+static int draw_text(u16 *fb, const ui_font_t *f, int x, int y, const char *s, u16 col, u32 ga)
 {
     for (; *s; s++) {
         if (*s < 32 || *s >= 127) continue;
         const ui_glyph_t *g = &f->g[*s - 32];
-        const u8 *d = f->d + g->off;
-        for (int j = 0; j < g->h; j++) {
-            int yy = y + g->y + j;
-            if ((unsigned)yy >= 192) continue;
-            for (int i = 0; i < g->w; i++) {
-                int xx = x + g->x + i; u32 a = d[j * g->w + i];
-                if ((unsigned)xx < 256 && a) fb[yy * 256 + xx] = blend(fb[yy * 256 + xx], col, d31(a * ga));
-            }
-        }
+        mask(fb, f->d + g->off, x + g->x, y + g->y, g->w, g->h, col, ga);
         x += g->adv;
     }
     return x;
@@ -162,12 +168,47 @@ __attribute__((target("arm"))) static void rrect(u16 *fb, int x0, int y0, int w,
         }
     }
 }
-static void glow_ring(u16 *fb, int x, int y, int w, int h, int r, u32 a)   // the cyan highlight
+// A run of one color, 16 bytes at a time (the cache does not collect single writes).
+AINL void fill16(u16 *p, u32 n, u16 c)
 {
-    if (!a) return;
-    rrect(fb, x - 2, y - 2, w + 4, h + 4, r + 2, 4, C_GLOW, a / 3);
-    rrect(fb, x, y, w, h, r, 2, C_CYAN, a);
+    if (n && ((u32)(uintptr_t)p & 2)) { *p++ = c; n--; }
+    u32 w = c | (u32)c << 16, k = n >> 3;
+    if (k) __asm__ volatile("mov r4, %2\n mov r5, %2\n mov r6, %2\n mov r8, %2\n1: stmia %0!, {r4-r6, r8}\n subs %1, %1, #1\n bne 1b" : "+r"(p), "+r"(k) : "r"(w) : "r4", "r5", "r6", "r8", "cc", "memory");
+    for (n &= 7; n; n--) *p++ = c;
 }
+static int rf_from;                      // rfill: draw from this row only (shadows)
+// Filled rounded rectangle, color c0 (top) to c1 (bottom): whole spans, antialiased corners.
+__attribute__((target("arm"), optimize("O2"))) static void rfill2(u16 *fb, int x0, int y0, int w, int h, int r, u16 c0, u16 c1, u32 ga)
+{
+    int rr = r * r, dr = 2 * r + 1;
+    for (int y = rf_from; y < h; y++) {
+        int yy = y0 + y;
+        if ((unsigned)yy >= 192) continue;
+        u16 col = c0 == c1 ? c0 : blend(c0, c1, (u32)(31 * y / (h - 1)));
+        u16 *p = fb + yy * 256 + x0;
+        int cy = y < r ? r - y : y >= h - r ? y - (h - r - 1) : 0, x = 0;
+        if (cy) for (; x < r; x++) {
+            int cx = r - x, d2 = cx * cx + cy * cy;
+            if (d2 <= rr) break;
+            if (d2 >= rr + dr) continue;
+            u32 a = ga * (u32)(dr - (d2 - rr)) / (u32)dr;
+            p[x] = blend(p[x], col, a); p[w - 1 - x] = blend(p[w - 1 - x], col, a);
+        }
+        u16 *e = p + w - x; p += x;
+        if (e <= p) continue;
+        if (ga >= 31) fill16(p, (u32)(e - p), col);
+        else for (; p < e; p++) *p = blend(*p, col, ga);
+    }
+}
+static void rfill(u16 *fb, int x, int y, int w, int h, int r, u16 c, u32 a) { rfill2(fb, x, y, w, h, r, c, c, a); }
+// A card or button: white with a thin line, or (selected) cyan. Both have a small shadow.
+static void card(u16 *fb, int x, int y, int w, int h, int r, bool sel)
+{
+    rf_from = h - r - 1; rfill(fb, x, y + 2, w, h, r, sel ? RGB(8, 21, 26) : RGB(20, 25, 28), 9); rf_from = 0;   // only its lower edge shows
+    if (sel) { rfill(fb, x, y, w, h, r, RGB(4, 19, 24), 31); rfill2(fb, x + 1, y + 1, w - 2, h - 2, r - 1, RGB(9, 24, 29), RGB(5, 20, 26), 31); }
+    else { rfill(fb, x, y, w, h, r, C_LINE, 31); rfill(fb, x + 1, y + 1, w - 2, h - 2, r - 1, C_WHITE, 31); }
+}
+static void text_mid(u16 *fb, const ui_font_t *f, int cx, int by, int bh, const char *s, u16 c) { draw_text(fb, f, cx - text_w(f, s) / 2, cap_y(f, by, bh), s, c, 31); }
 static void key_cap(u16 *fb, int x, int y, char k, bool gray, u32 ga)   // a round (A) or a pill [L]
 {
     bool lr = k == 'L' || k == 'R';
@@ -209,21 +250,101 @@ static void top_flip(void) { bgSetMapBase(bg3_top, page ? 8 : 0); page ^= 1; }
 
 // ------------------------------------------------------- frame / input ----
 static bool polled;
-static void frame_wait(void)
+static int bot_y0 = 192, bot_y1, top_y0 = 192, top_y1;    // rows to copy in the next VBlank
+static struct { u32 last, frames, missed, worst, at; } ui_stat;
+static u32 ui_open_us, ui_open0;                              // from the call to the first picture
+static u32 fr_t, fr_p; static struct { u32 us, part, part_us, yield_us, frame; } ui_bad[8];      // the longest part of this picture; the worst pictures
+static u32 ui_pm[12], ui_pn[12];                            // UITEST: longest time and count of each part
+#define PT(i, x) do { if (demo_n) { u32 pt0 = tm_us(); x; pt0 = tm_us() - pt0; ui_pn[i]++; if (pt0 > ui_pm[i]) ui_pm[i] = pt0; if (pt0 > fr_t) { fr_t = pt0; fr_p = i; } } else { x; } } while (0)
+static u32 demo_n, demo_i, kd, kr;
+static bool ui_nonet;                    // UITEST: no work for the link to a computer
+static u32 ui_where;                                       // screen number (log of missed frames)
+static void bot_rows(int y0, int y1) { if (y0 < bot_y0) bot_y0 = y0; if (y1 > bot_y1) bot_y1 = y1; }
+static void top_rows(int y0, int y1) { if (y0 < top_y0) top_y0 = y0; if (y1 > top_y1) top_y1 = y1; }
+static void copy_rows(const u16 *b, u16 *v, int y0, int y1)
 {
-    cothread_yield_irq(IRQ_VBLANK);   // the Wi-Fi (and SD size) threads run meanwhile
-    if (bot_dirty) {                   // bottom: the whole frame in VBlank (no half frame)
-        dmaCopyWords(3, bot_buf, (void *)0x06200000, sizeof(bot_buf));
-        bot_dirty = false;
+    DC_FlushRange(b + y0 * 256, (size_t)(y1 - y0) * 512);
+    dmaCopyWords(3, b + y0 * 256, v + y0 * 256, (size_t)(y1 - y0) * 512);
+}
+typedef struct { int x, y, w, h; } box_t;
+static box_t sel_box;                  // lists: the selected row, put over a copied picture (bot_buf has the normal look only)
+static void box_mix(box_t b, u32 a);
+static void vb_wait(void)              // the next VBlank; copies what was drawn
+{
+    u32 y0 = tm_us();
+    cothread_yield_irq(IRQ_VBLANK);    // the Wi-Fi (and SD size) threads run meanwhile
+    y0 = tm_us() - y0;
+    u32 c0 = tm_us(), dy = bot_y0 < bot_y1 ? 10 : top_y0 < top_y1 ? 11 : 0;
+    if (bot_y0 < bot_y1) { copy_rows(bot_buf, (u16 *)0x06200000, bot_y0, bot_y1); bot_y0 = 192; bot_y1 = 0; if (sel_box.h) box_mix(sel_box, 32); }
+    else if (top_y0 < top_y1 && top_buf) { copy_rows(top_buf, top_fb(page ^ 1), top_y0, top_y1); top_y0 = 192; top_y1 = 0; }
+    u32 t = tm_us(), d = t - ui_stat.last;
+    if (demo_n && dy) { ui_pn[dy]++; if (t - c0 > ui_pm[dy]) ui_pm[dy] = t - c0; }
+    ui_stat.last = t; ui_stat.frames++;
+    if (ui_open0) { ui_open_us = t - ui_open0; ui_open0 = 0; }
+    if (demo_n && d > 25000 && ui_stat.frames > 1) {
+        int m = 0; for (int i = 1; i < 8; i++) if (ui_bad[i].us < ui_bad[m].us) m = i;
+        if (d > ui_bad[m].us) { ui_bad[m].us = d; ui_bad[m].part = fr_p; ui_bad[m].part_us = fr_t; ui_bad[m].yield_us = y0; ui_bad[m].frame = ui_stat.frames; }
     }
-    crash_poll();
-    net_poll();
+    fr_t = fr_p = 0;
+    if (d > 25000 && ui_stat.frames > 1) { ui_stat.missed += (d - 8000) / 16743; if (d > ui_stat.worst) { ui_stat.worst = d; ui_stat.at = ui_where; } }
+}
+static void ui_idle(void)              // after the drawing of a frame: the rest of the work
+{
+    PT(0, crash_poll(); if (!ui_nonet) net_poll());
     if (ui_poll_hook && ui_poll_hook()) polled = true;
 }
-static void bot_present(void) { DC_FlushRange(bot_buf, sizeof(bot_buf)); bot_dirty = true; }
+static void frame_wait(void) { vb_wait(); ui_idle(); }
+
+// Mix of the two looks of a box, straight into the picture. a: 0 (normal) .. 32 (selected).
+__attribute__((target("arm"), optimize("O2"))) static void box_mix(box_t b, u32 a)
+{
+    const u32 M = 0x03E07C1F;
+    for (int y = b.y; y < b.y + b.h; y++) {
+        const u16 *n = bot_buf + y * 256 + b.x, *s = sel_buf + y * 256 + b.x, *e = n + b.w;
+        vu16 *v = (vu16 *)0x06200000 + y * 256 + b.x;
+        if (!a) while (n < e) *v++ = *n++;
+        else if (a >= 32) while (n < e) { *v++ = *s++; n++; }
+        else for (; n < e; n++, s++) {
+            u32 p = *n, q = *s;
+            if (p != q) { p = (p | p << 16) & M; q = (q | q << 16) & M; p = ((p * (32 - a) + q * a) >> 5) & M; p = (p | p >> 16) & 0x7FFF; p |= 0x8000; }
+            *v++ = (u16)p;
+        }
+    }
+}
+// The highlight: the new item is mostly there in the first picture after the key press, complete in the third (50 ms).
+#define FADE 3
+static const u8 ease[FADE + 1] = { 0, 22, 29, 32 };
+typedef struct { int sel, old, t; } fade_t;
+typedef box_t (*box_fn)(int i);
+static void fade_show(const fade_t *f, box_fn box)
+{
+    if (f->old != f->sel) box_mix(box(f->old), 32u - ease[f->t]);
+    box_mix(box(f->sel), ease[f->t]);
+}
+static void fade_go(fade_t *f, int n, box_fn box)          // call in VBlank, right after the keys
+{
+    if (n != f->sel) {
+        if (f->t < FADE && f->old != f->sel && f->old != n) box_mix(box(f->old), 0);
+        f->old = f->sel; f->sel = n; f->t = 0;
+    }
+    if (f->t < FADE) { f->t++; fade_show(f, box); }
+}
+
+// Keys. UITEST: a fixed pattern in place of the player (test of the speed of the UI).
+static void keys_read(void)
+{
+    scanKeys(); kd = keysDown(); kr = keysDownRepeat();
+    if (demo_i < demo_n) {
+        static const u16 seq[] = { KEY_RIGHT, KEY_RIGHT, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_DOWN, KEY_UP, KEY_RIGHT };
+        u32 i = demo_i++; kd = kr = 0;
+        if (ui_where == 2) { if (i % 4 == 0) kr = i % 256 < 128 ? KEY_DOWN : i % 256 < 160 ? KEY_R : i % 256 < 224 ? KEY_UP : KEY_RIGHT; }
+        else if (i % 7 == 0) kd = kr = seq[i / 7 % 8];
+        if (demo_i == demo_n) polled = true;
+    }
+}
 
 // ------------------------------------------------------------ SD size ----
-static char sd_txt[32] = "Calculating...";
+static char sd_txt[32] = "";
 static volatile bool sd_new;
 static int sd_thread(void *arg)
 {
@@ -266,14 +387,15 @@ static void draw_batt(u16 *fb, int x, int y, u32 ga)   // 22 x 11 body, a cap, 4
 }
 
 // --------------------------------------------------------------- top ----
+static int ui_hints = 1;                // 0: no button hints (questions: the buttons are on the bottom screen)
 static void draw_status(u16 *fb, u32 ga, bool browse)   // the four corners
 {
     draw_batt(fb, 8, 5, ga);
     int w = text_w(&ui_font_s, sd_txt);
-    draw_tint(fb, &ui_sdg, 256 - 8 - w - 13, 4, C_CYAN, ga);
+    if (w) draw_tint(fb, &ui_sdg, 256 - 8 - w - 13, 4, C_CYAN, ga);
     draw_text(fb, &ui_font_s, 256 - 8 - w, cap_y(&ui_font_s, 4, 12), sd_txt, C_SOFT, ga);
     struct { char k; const char *t; } h2[3] = { { 'A', "Open" }, { browse ? 'X' : 'Y', browse ? "Favorite" : "Tools" }, { 'B', "Back" } };
-    int n = browse ? 3 : 2, x = 250;
+    int n = ui_hints == 0 ? 0 : browse ? 3 : net_dev() ? 2 : 1, x = 250;                                  // Tools: development consoles only
     for (int i = n - 1; i >= 0; i--) {                                                // right-aligned
         x -= text_w(&ui_font_s, h2[i].t);
         draw_text(fb, &ui_font_s, x, cap_y(&ui_font_s, 174, 13), h2[i].t, C_SOFT, ga);
@@ -281,10 +403,12 @@ static void draw_status(u16 *fb, u32 ga, bool browse)   // the four corners
         key_cap(fb, x, 174, h2[i].k, false, ga);
         x -= 7;
     }
-    rrect(fb, 6, 173, 16, 16, 8, 0, net_linked() ? C_CYAN : C_GRAY, ga);           // Wi-Fi: a circle,
-    draw_img(fb, &ui_wifi, 7, 174, ga);                                               // icon 14 in 16
+    int ns = net_ui_state();
+    if (!ns) return;                                                                   // Wi-Fi is off: nothing there
+    rrect(fb, 6, 173, 16, 16, 8, 0, ns == 2 ? C_CYAN : C_GRAY, ga);                  // Wi-Fi: a circle,
+    draw_tint(fb, &ui_wifi, 7, 174, C_WHITE, ga);                                     // icon 14 in 16
     char s[40];
-    snprintf(s, sizeof(s), "%.36s", net_status());
+    snprintf(s, sizeof(s), "%.36s", net_ui_text());
     fit(&ui_font_s, s, x - 27);                                                       // up to the hints
     draw_text(fb, &ui_font_s, 27, cap_y(&ui_font_s, 173, 16), s, C_SOFT, ga);
 }
@@ -483,18 +607,37 @@ static void top_intro(u16 *fb, int f)
 }
 
 // Top for the browser: the item's tile, its name, the folder.
-static void top_item(u16 *fb, const char *folder, const char *name, int kind, bool fav)
+static int ti_look = -1; static char ti_dir[64];   // what the top picture of the browser shows (-1: something else)
+#define TOP_H 22                        // status strips: rows 0-21 and 168-191
+static void top_status(bool browse)     // the corners only
 {
-    memcpy(fb, bg_top, sizeof(bg_top));
-    draw_status(fb, 31, true);
+    if (browse && ti_look < 0) memcpy(top_buf + TOP_H * 256, bg_top + TOP_H * 256, (168 - TOP_H) * 512);
+    memcpy(top_buf, bg_top, TOP_H * 512); memcpy(top_buf + 168 * 256, bg_top + 168 * 256, 24 * 512);
+    draw_status(top_buf, 31, browse);
+    top_rows(0, 192);
+}
+#define NAME_Y 116                      // the name: rows 116-159
+static void top_item(const char *folder, const char *name, int kind, bool fav)     // rows 22-167
+{
+    u16 *fb = top_buf;
     char s[64];
     snprintf(s, sizeof(s), "%.60s", folder);
-    fit(&ui_font_s, s, 230);
-    draw_text(fb, &ui_font_s, 128 - text_w(&ui_font_s, s) / 2, cap_y(&ui_font_s, 22, 12), s, C_GRAY, 31);
+    int look = !name ? 0 : 1 + kind * 2 + fav;
+    if (look != ti_look || strcmp(s, ti_dir)) {            // folder and icon: seldom new
+        ti_look = look; snprintf(ti_dir, sizeof(ti_dir), "%s", s);
+        memcpy(fb + TOP_H * 256, bg_top + TOP_H * 256, (NAME_Y - TOP_H) * 512);
+        top_rows(TOP_H, NAME_Y);
+        fit(&ui_font_s, s, 230);
+        draw_text(fb, &ui_font_s, 128 - text_w(&ui_font_s, s) / 2, cap_y(&ui_font_s, 24, 12), s, C_GRAY, 31);
+        if (name) {
+            card(fb, 92, 44, 72, 64, 14, true);
+            draw_tint(fb, kind == 1 ? &ui_icon_nds : kind == 2 ? &ui_icon_gba : &ui_icon_sd, 102, 52, C_WHITE, 31);
+            if (fav) { rfill(fb, 153, 38, 18, 18, 9, C_WHITE, 31); draw_img(fb, &ui_star, 156, 41, 31); }
+        }
+    }
+    memcpy(fb + NAME_Y * 256, bg_top + NAME_Y * 256, 44 * 512);
+    top_rows(NAME_Y, NAME_Y + 44);
     if (!name) return;
-    const ui_img_t *im = kind == 1 ? &ui_icon_nds : kind == 2 ? &ui_icon_gba : &ui_icon_sd;
-    draw_img(fb, im, 128 - 36, 40, 31);
-    if (fav) draw_img(fb, &ui_star, 128 + 26, 42, 31);
     char a[128], b[128] = "";
     snprintf(a, sizeof(a), "%s", name);
     char *dot = strrchr(a, '.'); if (dot && kind) *dot = 0;
@@ -504,11 +647,10 @@ static void top_item(u16 *fb, const char *folder, const char *name, int kind, bo
         if (cut > 0) { snprintf(b, sizeof(b), "%s", a + cut + 1); a[cut] = 0; }
         fit(&ui_font_m, a, 236); fit(&ui_font_m, b, 236);
     }
-    draw_text(fb, &ui_font_m, 128 - text_w(&ui_font_m, a) / 2, cap_y(&ui_font_m, 118, 16), a, C_TEXT, 31);
-    if (b[0]) draw_text(fb, &ui_font_m, 128 - text_w(&ui_font_m, b) / 2, cap_y(&ui_font_m, 138, 16), b, C_TEXT, 31);
+    text_mid(fb, &ui_font_m, 128, 120, 16, a, C_TEXT);
+    if (b[0]) text_mid(fb, &ui_font_m, 128, 140, 16, b, C_TEXT);
 }
-
-static void top_home(void) { top_intro(top_fb(page), INTRO_END); top_flip(); }
+static void top_home(void) { memcpy(top_buf, home_top, 256 * 192 * 2); top_status(false); ti_look = -1; }
 
 // ------------------------------------------------------- video setup ----
 static void ui_video(void)
@@ -524,6 +666,26 @@ static void ui_video(void)
     bg3_top = bgInit(3, BgType_Bmp16, BgSize_B16_256x256, 0, 0);
     bg3_bot = bgInitSub(3, BgType_Bmp16, BgSize_B16_256x256, 0, 0);
     bgSetMapBase(bg3_top, 0); page = 1;
+    sel_box.h = 0;
+    if (!sel_buf) {
+        extern u8 *gba_idle_mem(int i);
+        u8 *m = gba_idle_mem(0), *h = gba_idle_mem(1);                     // after a game: its memory (the heap is full of ROM then)
+        ui_own = !m || !h;
+        if (ui_own) { m = malloc(2 * sizeof(bot_buf)); h = malloc(sizeof(bot_buf)); }
+        if (!m || !h) libndsCrash("UI: no memory");
+        sel_buf = (u16 *)m; top_buf = sel_buf + 256 * 192; home_top = (u16 *)h;
+        top_intro(home_top, INTRO_END);
+    }
+    bot_y0 = top_y0 = 192; bot_y1 = top_y1 = 0; ui_stat.last = tm_us();
+}
+static void pre_drop(void);
+void ui_close(void)                     // before a game or the text console: all memory back
+{
+    if (ui_stat.frames > 60) BOOTLOG("UI", "frames=%lu missed=%lu worst_us=%lu screen=%lu", (unsigned long)ui_stat.frames, (unsigned long)ui_stat.missed, (unsigned long)ui_stat.worst, (unsigned long)ui_stat.at);
+    memset(&ui_stat, 0, sizeof(ui_stat));
+    pre_drop();
+    if (ui_own) { free(sel_buf); free(home_top); }
+    sel_buf = top_buf = home_top = NULL;
 }
 
 static void jingle(void)
@@ -538,64 +700,66 @@ static void jingle(void)
     fifoSendValue32(ODSI_FIFO, ODSI_CMD_JINGLE);
 }
 
-// Highlight fade: the old item fades out while the new one fades in.
-typedef struct { int sel, old, t; } fade_t;
-static void fade_to(fade_t *f, int n) { if (n != f->sel) { f->old = f->sel; f->sel = n; f->t = 0; } }
-static u32 fade_a(const fade_t *f, int i)
-{
-    u32 in = f->t >= FADE ? 31 : (u32)(31 * f->t / FADE);
-    return i == f->sel ? in : (i == f->old && f->t < FADE) ? 31 - in : 0;
-}
-static bool fade_step(fade_t *f) { if (f->t < FADE) { f->t++; return true; } return false; }
-
 // ------------------------------------------------------------- home ----
 static const char *const tile_name[3] = { "NDS", "GBA", "SD Card" };
 static const ui_img_t *const tile_img[3] = { &ui_icon_nds, &ui_icon_gba, &ui_icon_sd };
-#define TILE_Y 34
-static int tile_x(int i) { return 10 + i * 82; }
-#define SET_X 88
-#define SET_Y 150
-#define SET_W 80
-#define SET_H 26
-
+static box_t home_box(int i) { return i < 3 ? (box_t){ 8 + i * 82, 30, 76, 98 } : (box_t){ 64, 138, 128, 34 }; }
 static char clk[32];
-static void home_bot(u16 *fb, const fade_t *fd)
+static void home_item(u16 *fb, int i, bool sel)
 {
-    memcpy(fb, bg_bot, sizeof(bg_bot));
-    clock_text(clk, sizeof(clk));                                                    // quiet clock, top
-    draw_text(fb, &ui_font_s, 128 - text_w(&ui_font_s, clk) / 2, cap_y(&ui_font_s, 7, 14), clk, RGB(15, 18, 21), 31);
-    for (int i = 0; i < 3; i++) {
-        int x = tile_x(i);
-        glow_ring(fb, x + 1, TILE_Y + 1, 70, 70, 18, fade_a(fd, i));
-        draw_img(fb, tile_img[i], x, TILE_Y, 31);
-        u16 c = blend(C_TEXT, C_CYAN, fade_a(fd, i));
-        draw_text(fb, &ui_font_m, x + 36 - text_w(&ui_font_m, tile_name[i]) / 2, cap_y(&ui_font_m, TILE_Y + 76, 14), tile_name[i], c, 31);
+    box_t b = home_box(i);
+    u16 ic = sel ? C_WHITE : C_CYAN, tc = sel ? C_WHITE : C_TEXT;
+    card(fb, b.x, b.y, b.w, b.h - 2, i < 3 ? 14 : 16, sel);
+    if (i < 3) {
+        draw_tint(fb, tile_img[i], b.x + 12, b.y + 13, ic, 31);
+        text_mid(fb, &ui_font_m, b.x + b.w / 2, b.y + 70, 16, tile_name[i], tc);
+    } else {
+        int gx = b.x + (b.w - 16 - 7 - text_w(&ui_font_m, "Settings")) / 2;
+        draw_tint(fb, &ui_gear, gx, b.y + 8, ic, 31);
+        draw_text(fb, &ui_font_m, gx + 23, cap_y(&ui_font_m, b.y, b.h - 2), "Settings", tc, 31);
     }
-    u32 sa = fade_a(fd, 3);
-    rrect(fb, SET_X, SET_Y + 2, SET_W, SET_H, 13, 0, RGB(20, 26, 29), 8);
-    rrect(fb, SET_X, SET_Y, SET_W, SET_H, 13, 0, C_WHITE, 31);
-    rrect(fb, SET_X + 2, SET_Y + 1, SET_W - 4, SET_H / 2, 11, 0, RGB(28, 31, 31), 20);
-    rrect(fb, SET_X, SET_Y, SET_W, SET_H, 13, 1, RGB(24, 28, 30), 31);
-    glow_ring(fb, SET_X, SET_Y, SET_W, SET_H, 13, sa);
-    u16 c = blend(C_TEXT, C_CYAN, sa);
-    int gw = 16 + 5 + text_w(&ui_font_s, "Settings"), gx = SET_X + (SET_W - gw) / 2;   // centered group
-    draw_tint(fb, &ui_gear, gx, SET_Y + (SET_H - 16) / 2, c, 31);
-    draw_text(fb, &ui_font_s, gx + 21, cap_y(&ui_font_s, SET_Y, SET_H), "Settings", c, 31);
+}
+static u32 home_rdy;                    // the selected looks that are drawn (bits)
+static void home_sel(int i)
+{
+    if (home_rdy >> i & 1) return;
+    home_rdy |= 1u << i;
+    box_t b = home_box(i);
+    for (int y = b.y; y < b.y + b.h; y++) memcpy(sel_buf + y * 256 + b.x, bg_bot + y * 256 + b.x, (size_t)b.w * 2);
+    home_item(sel_buf, i, true);
+}
+static void home_clock(void)
+{
+    memcpy(bot_buf + 4 * 256, bg_bot + 4 * 256, 20 * 512);
+    clock_text(clk, sizeof(clk));
+    text_mid(bot_buf, &ui_font_s, 128, 7, 14, clk, C_SOFT);
+    bot_rows(4, 24);
+}
+static void home_bot(int sel)
+{
+    memcpy(bot_buf, bg_bot, sizeof(bg_bot));
+    home_clock();
+    for (int i = 0; i < 4; i++) home_item(bot_buf, i, false);
+    home_rdy = 0; home_sel(sel);
     char v[24];
-    snprintf(v, sizeof(v), "OpenDSi v%s", ODSI_VERSION);                            // quiet, light gray
-    draw_text(fb, &ui_font_xs, 128 - text_w(&ui_font_xs, v) / 2, cap_y(&ui_font_xs, SET_Y + SET_H + 3, 11), v, RGB(22, 25, 27), 31);
+    snprintf(v, sizeof(v), "OpenDSi %s", ODSI_VERSION);                              // quiet, light gray
+    text_mid(bot_buf, &ui_font_xs, 128, 177, 11, v, RGB(19, 22, 24));
+    sel_box = home_box(sel); bot_rows(0, 192);                                       // on the screen in the next VBlank
 }
 
 static int home_touch(void)
 {
     touchPosition t; touchRead(&t);
-    for (int i = 0; i < 3; i++) if (t.px >= tile_x(i) && t.px < tile_x(i) + 72 && t.py >= TILE_Y && t.py < TILE_Y + 92) return i;
-    if (t.px >= SET_X && t.px < SET_X + SET_W && t.py >= SET_Y && t.py < SET_Y + SET_H) return 3;
+    for (int i = 0; i < 4; i++) { box_t b = home_box(i); if (t.px >= b.x && t.px < b.x + b.w && t.py >= b.y && t.py < b.y + b.h) return i; }
     return -1;
 }
 
+static bool setup_needed(void);
+static void pre_begin(void);
+static int ui_setup(void);
 int ui_home(bool intro)
 {
+    ui_open0 = tm_us();
     ui_video();
     static fade_t fd = { 0, 0, FADE };
     polled = false;
@@ -603,7 +767,7 @@ int ui_home(bool intro)
         setBrightness(2, 16);
         spans_of(&ui_logo_feather); spans_of(&ui_logo_open); spans_of(&ui_logo_dsi); spans_of(&ui_logo_spark);
         top_intro(top_fb(0), 0);
-        home_bot((u16 *)0x06200000, &fd);
+        home_bot(fd.sel);
         jingle();
         u32 dmax = 0, dmax_f = 0, nslow = 0;                  // slowest frame draw (ms): above 16 = a dropped frame
         u32 t_start = tm_ms();
@@ -641,29 +805,43 @@ int ui_home(bool intro)
 #endif
     static bool sd_started;
     if (!sd_started) { sd_started = true; cothread_create(sd_thread, NULL, 8192, COTHREAD_DETACHED); }
+    if (intro && setup_needed()) { ui_hints = 0; int r = ui_setup(); ui_hints = 1; if (r == UI_POLL) return UI_POLL; }
     clock_start();                     // internet clock: background, once per boot
+    pre_begin();
+    ui_where = 1; sel_box.h = 0;
+    home_bot(fd.sel);
+    fd.t = FADE; fd.old = fd.sel;
     top_home();
-    home_bot(bot_buf, &fd); bot_present();
+    int was = 0;
     for (u32 tick = 0;; tick++) {
-        frame_wait();
-        if (polled) return UI_POLL;
-        scanKeys();
-        u32 k = keysDown();
+        vb_wait();
+        keys_read();
+        u32 k = kd;
         int s = fd.sel, n = s;
         if (k & KEY_LEFT) n = s == 3 ? 0 : (s + 2) % 3;
         if (k & KEY_RIGHT) n = s == 3 ? 2 : (s + 1) % 3;
-        if (k & KEY_DOWN) n = 3;
-        if (k & KEY_UP && s == 3) n = 1;
-        if (k & KEY_TOUCH) { int h = home_touch(); if (h >= 0) { if (h == s) return h; n = h; } }
-        if (k & KEY_A) return s;
+        if (k & KEY_DOWN && s < 3) { was = s; n = 3; }
+        if (k & KEY_UP && s == 3) n = was;
+        int hit = (k & KEY_TOUCH) ? home_touch() : -1;
+        if (hit >= 0) n = hit;
+        home_sel(n); sel_box = home_box(n);
+        PT(7, fade_go(&fd, n, home_box));
+        if (hit >= 0 || (k & KEY_A)) { while (fd.t < FADE) { vb_wait(); fade_go(&fd, n, home_box); } return n; }   // one touch opens
         if (k & KEY_START) return UI_SETTINGS;
-        if (k & KEY_Y) return UI_TOOLS;
-        fade_to(&fd, n);
-        bool redo = fade_step(&fd);
-        if (tick % 30 == 0) { char c[32]; clock_text(c, sizeof(c)); if (strcmp(c, clk)) redo = true; }   // the minute changed
-        if (redo) { home_bot(bot_buf, &fd); bot_present(); }
+        if (home_rdy != 15 && fd.t >= FADE) for (int i = 0; i < 4; i++) if (!(home_rdy >> i & 1)) { home_sel(i); break; }   // the others, one per picture
+        if ((k & KEY_Y) && net_dev()) return UI_TOOLS;
+        if (tick % 30 == 15) { char c[32]; clock_text(c, sizeof(c)); if (strcmp(c, clk)) PT(9, home_clock()); }   // the minute changed
+        static int ns; static char nt[40];
         bool bc = batt_poll();
-        if (sd_new || bc || tick % 60 == 59) { sd_new = false; top_home(); }   // SD size, battery, Wi-Fi
+        if (sd_new || bc || (tick % 30 == 0 && (ns != net_ui_state() || strcmp(nt, net_ui_text())))) {     // SD size, battery, Wi-Fi: only on a change
+            sd_new = false; ns = net_ui_state(); snprintf(nt, sizeof(nt), "%.39s", net_ui_text());
+            PT(8, top_status(false));
+        }
+        static int still; still = keysHeld() ? 0 : still + 1;
+        if (still == 90) net_user_idle();
+        if (still > 200) still = 0;
+        ui_idle();
+        if (polled) return UI_POLL;
     }
 }
 
@@ -752,6 +930,63 @@ static void dir_read(void)
     for (int i = 0; i < nent; i++) ent_isdir[i] = (u8)ent[i][-1];
     tabs_make();
 }
+// The lists of /roms/nds and /roms/gba are read in the background while the home screen is shown (about 1.5 ms per game): the browser
+// opens at once. ui_close stops the thread and drops the lists (a game or a computer can change the card).
+static struct { char *pool; u32 *off; int n; bool ready; } pre_l[2];
+static volatile bool pre_run, pre_stop;
+static const char *const pre_dir[2] = { "/roms/nds", "/roms/gba" };
+static int pre_thread(void *arg)
+{
+    (void)arg;
+    for (u32 t = tm_ms(); !pre_stop && (net_joining() || tm_ms() - t < 300);) cothread_yield();       // not next to a Wi-Fi join
+    for (int k = 0; k < 2 && !pre_stop; k++) {
+        if (pre_l[k].ready) continue;
+        size_t used = 0, cap = 0; int n = 0; char *po = NULL; u32 *of = NULL;
+        DIR *d = opendir(pre_dir[k]);
+        struct dirent *e;
+        bool ok = d != NULL;
+        while (ok && !pre_stop && (e = readdir(d)) && n < EMAX) {
+            cothread_yield();
+            bool isd = e->d_type == DT_DIR;
+            if (e->d_name[0] == '.' || (!isd && !kind_of(e->d_name))) continue;
+            size_t l = strlen(e->d_name) + 2;
+            if (used + l > sizeof(pool)) break;
+            if (used + l > cap || !of) {
+                char *q = realloc(po, cap += 16384); if (q) po = q;
+                if (!of) of = malloc(EMAX * sizeof(*of));
+                if (!q || !of) { ok = false; break; }
+            }
+            po[used] = isd; strcpy(po + used + 1, e->d_name);
+            int a = 0, b = n;                                    // sorted while it grows (no long step at the end)
+            while (a < b) { int m = (a + b) / 2; if (strcasecmp(po + of[m] + 1, e->d_name) <= 0) a = m + 1; else b = m; }
+            memmove(of + a + 1, of + a, (size_t)(n - a) * sizeof(*of)); of[a] = used; n++; used += l;
+        }
+        if (d) closedir(d);
+        if (!ok || pre_stop) { free(po); free(of); continue; }
+        pre_l[k].pool = po; pre_l[k].off = of; pre_l[k].n = n; pre_l[k].ready = true;
+    }
+    pre_run = false;
+    return 0;
+}
+static void pre_end(void) { pre_stop = true; while (pre_run) cothread_yield(); pre_stop = false; }
+static void pre_drop(void) { pre_end(); for (int k = 0; k < 2; k++) { free(pre_l[k].pool); free(pre_l[k].off); memset(&pre_l[k], 0, sizeof(pre_l[k])); } }
+static void pre_begin(void)
+{
+    if (pre_run || (pre_l[0].ready && pre_l[1].ready)) return;
+    pre_run = true;
+    if (cothread_create(pre_thread, NULL, 8192, COTHREAD_DETACHED) < 0) pre_run = false;
+}
+static void dir_get(int k)                                          // the list from memory, or from the card
+{
+    if (k < 0 || strcmp(bdir, pre_dir[k]) || !pre_l[k].ready) { pre_end(); dir_read(); return; }
+    int n = pre_l[k].n; size_t used = 0;
+    for (int i = 0; i < n; i++) {
+        const char *s = pre_l[k].pool + pre_l[k].off[i]; size_t l = strlen(s + 1) + 2;
+        memcpy(pool + used, s, l); ent[i] = pool + used + 1; ent_isdir[i] = (u8)s[0]; used += l;
+    }
+    nent = n;
+    tabs_make();
+}
 static void ent_path(char *p, int i) { snprintf(p, 256, "%s/%s", strcmp(bdir, "/") ? bdir : "", ent[i]); }
 // Tabs: 0 = star, then only the first letters that games have ('#': digits and signs).
 static char tabc[28];
@@ -782,60 +1017,94 @@ static const char *star_path(int i) { return i < nrec ? recs[i] : favs[i - nrec]
 
 #define TAB_Y 3
 #define TAB_H 15
-#define ROW_Y 22
+#define ROW_Y 23
 #define ROW_H 21
 #define ROWS 8
+#define ROW_X 9
+#define ROW_W 236
 static int tab_pitch(void) { int p = 216 / ntab; return p > 16 ? 16 : p; }
 static int tab_x(int t) { int p = tab_pitch(); return 21 + (216 - ntab * p) / 2 + t * p + (p - 9) / 2; }   // L at 3, R at 240
+static int bro_top, bro_cnt; static bool bro_star, bro_panel;                                 // what the list shows
+static box_t row_box(int i) { return (box_t){ ROW_X, ROW_Y + (i - bro_top) * ROW_H, ROW_W, ROW_H }; }
 
-static void bro_bot(u16 *fb, const fade_t *tf, const fade_t *rf, int top, int cnt, bool star)
+static void bro_tabs(int tab)
 {
-    memcpy(fb, bg_bot, sizeof(bg_bot));
-    rrect(fb, 1, TAB_Y - 1, 254, TAB_H + 2, 8, 0, C_WHITE, 22);                    // the tab strip
+    u16 *fb = bot_buf;
+    memcpy(fb, bg_bot, 21 * 512);
+    rfill(fb, 1, TAB_Y - 1, 254, TAB_H + 2, 8, C_WHITE, 31);                       // the tab strip
     key_cap(fb, 3, TAB_Y + 1, 'L', true, 31);
     key_cap(fb, 240, TAB_Y + 1, 'R', true, 31);
-    for (int t = 0; t < ntab; t++) {                                               // highlights, then glyphs
-        u32 a = fade_a(tf, t);
-        if (a) rrect(fb, tab_x(t) - 2, TAB_Y + 1, 12, 13, 6, 0, t ? C_CYAN : RGB(31, 25, 8), a);
+    rfill(fb, tab_x(tab) - 2, TAB_Y + 1, 12, 13, 6, tab ? C_CYAN : RGB(31, 27, 14), 31);
+    draw_img(fb, &ui_star_s, tab_x(0), TAB_Y + 3, 31);
+    for (int t = 1; t < ntab; t++) draw_char_c(fb, &ui_font_tab, tab_x(t) - 1, TAB_Y + 1, 10, 13, tabc[t], t == tab ? C_WHITE : C_TEXT, 31);
+    bot_rows(0, 21);
+}
+static void bro_row(u16 *fb, int i, bool sel)
+{
+    box_t b = row_box(i); int y = b.y;
+    rfill(fb, ROW_X, y, ROW_W, ROW_H, 0, C_WHITE, 31);
+    if (i >= bro_cnt) return;
+    if (sel) rfill2(fb, ROW_X, y + 1, ROW_W, ROW_H - 2, 7, RGB(8, 23, 28), RGB(5, 20, 26), 31);
+    else if (i - bro_top < ROWS - 1 && i + 1 < bro_cnt) rfill(fb, ROW_X + 6, y + ROW_H - 1, ROW_W - 12, 1, 0, C_PALE, 31);
+    const char *nm; bool isd = false, fav, rec = false;
+    if (bro_star) { nm = base(star_path(i)); rec = i < nrec; fav = fav_find(star_path(i)) >= 0; }
+    else { nm = ent[i]; isd = ent_isdir[i]; char p[256]; ent_path(p, i); fav = fav_find(p) >= 0; }
+    int k = isd ? 0 : kind_of(nm);
+    const char *tag = isd ? "DIR" : k == 1 ? "NDS" : "GBA";
+    u16 tc = isd ? C_GRAY : k == 1 ? C_CYAN : RGB(9, 17, 25);
+    rfill(fb, ROW_X + 5, y + 4, 32, 13, 6, sel ? C_WHITE : tc, 31);
+    text_mid(fb, &ui_font_xs, ROW_X + 21, y + 4, 13, tag, sel ? RGB(4, 18, 23) : C_WHITE);
+    char s[160];
+    snprintf(s, sizeof(s), "%s", nm);
+    char *dot = strrchr(s, '.'); if (dot && k) *dot = 0;
+    int right = ROW_X + ROW_W - 6;
+    if (fav) { right -= 13; draw_img(fb, &ui_star, right, y + 4, 31); right -= 4; }
+    if (rec) { right -= text_w(&ui_font_xs, "recent"); draw_text(fb, &ui_font_xs, right, cap_y(&ui_font_xs, y, ROW_H), "recent", sel ? C_WHITE : C_CYAN, 31); right -= 6; }
+    fit(&ui_font_s, s, right - (ROW_X + 43));
+    draw_text(fb, &ui_font_s, ROW_X + 43, cap_y(&ui_font_s, y, ROW_H), s, sel ? C_WHITE : C_TEXT, 31);
+}
+static void bro_bar(void)                                                          // scroll bar
+{
+    for (int y = 21; y < 192; y++) memcpy(bot_buf + y * 256 + 250, bg_bot + y * 256 + 250, 12);
+    if (bro_cnt <= ROWS) return;
+    int h = 166 * ROWS / bro_cnt; if (h < 10) h = 10;
+    rfill(bot_buf, 251, 23 + (166 - h) * bro_top / (bro_cnt - ROWS), 3, h, 1, C_CYAN, 31);
+}
+static void bro_list(int part)                                                     // all rows: part 0, 1
+{
+    u16 *fb = bot_buf;
+    if (!bro_panel) {
+        bro_panel = true;
+        memcpy(fb + 21 * 256, bg_bot + 21 * 256, 171 * 512);
+        rfill(fb, 4, 21, 245, 171, 4, C_LINE, 31); rfill(fb, 5, 22, 243, 169, 4, C_WHITE, 31);
     }
-    for (int t = 0; t < ntab; t++) {
-        int x = tab_x(t);
-        if (t == 0) draw_img(fb, &ui_star_s, x, TAB_Y + 3, 31);
-        else draw_char_c(fb, &ui_font_tab, x - 1, TAB_Y + 1, 10, 13, tabc[t], blend(C_SOFT, C_WHITE, fade_a(tf, t)), 31);
+    for (int r = part * ROWS / 2; r < (part + 1) * ROWS / 2; r++) bro_row(fb, bro_top + r, false);
+    if (!part) return;
+    if (!bro_cnt) {
+        text_mid(fb, &ui_font_s, 128, 92, 16, bro_star ? "No recent or favorite games yet" : "No games here", C_SOFT);
+        text_mid(fb, &ui_font_xs, 128, 110, 12, bro_star ? "X on a game adds a favorite" : "Copy your games to the SD card: /roms", C_GRAY);
     }
-    for (int r = 0; r < ROWS && top + r < cnt; r++) {
-        int i = top + r, y = ROW_Y + r * ROW_H + 1;
-        const char *nm; bool isd = false, fav, rec = false;
-        if (star) { nm = base(star_path(i)); rec = i < nrec; fav = fav_find(star_path(i)) >= 0; }
-        else { nm = ent[i]; isd = ent_isdir[i]; char p[256]; ent_path(p, i); fav = fav_find(p) >= 0; }
-        rrect(fb, 6, y, 240, ROW_H - 3, 8, 0, C_WHITE, 26);
-        glow_ring(fb, 6, y, 240, ROW_H - 3, 8, fade_a(rf, i));
-        int k = isd ? 0 : kind_of(nm);
-        const char *tag = isd ? "DIR" : k == 1 ? "NDS" : "GBA";
-        int tw = text_w(&ui_font_xs, tag) + 8;
-        rrect(fb, 11, y + 3, tw, 12, 6, 0, isd ? C_GRAY : k == 1 ? C_CYAN : RGB(9, 18, 26), 31);
-        draw_text(fb, &ui_font_xs, 15, cap_y(&ui_font_xs, y + 3, 12), tag, C_WHITE, 31);
-        char s[160];
-        snprintf(s, sizeof(s), "%s", nm);
-        char *dot = strrchr(s, '.'); if (dot && k) *dot = 0;
-        fit(&ui_font_s, s, (rec ? 166 : 196) - tw);
-        draw_text(fb, &ui_font_s, 16 + tw, cap_y(&ui_font_s, y, ROW_H - 3), s, C_TEXT, 31);
-        if (fav) draw_img(fb, &ui_star, 228, y + 3, 31);
-        if (rec) draw_text(fb, &ui_font_xs, fav ? 192 : 210, cap_y(&ui_font_xs, y, ROW_H - 3), "recent", C_CYAN, 31);
-    }
-    if (!cnt) {
-        char s[64]; snprintf(s, sizeof(s), "%s", star ? "No recent or favorite games yet" : "No games here");
-        draw_text(fb, &ui_font_s, 128 - text_w(&ui_font_s, s) / 2, cap_y(&ui_font_s, 90, 16), s, C_SOFT, 31);
-        if (star) draw_text(fb, &ui_font_xs, 128 - text_w(&ui_font_xs, "X on a game adds a favorite") / 2, cap_y(&ui_font_xs, 108, 12), "X on a game adds a favorite", C_GRAY, 31);
-    }
-    if (cnt > ROWS) {                                                       // scroll bar
-        int h = 168 * ROWS / cnt, y = ROW_Y + (168 - h) * top / (cnt - ROWS);
-        rrect(fb, 250, y, 3, h, 1, 0, C_CYAN, 20);
-    }
+    bro_bar();
+    bot_rows(21, 192);
+}
+static void bro_scroll(int top)                                                    // one row up or down: move, draw one
+{
+    int d = top - bro_top; bro_top = top;
+    size_t w = ROW_W * 2, n = (ROWS - 1) * ROW_H;
+    u16 *a = bot_buf + ROW_Y * 256 + ROW_X, *b = a + ROW_H * 256;
+    if (d > 0) for (size_t y = 0; y < n; y++) memcpy(a + y * 256, b + y * 256, w);
+    else for (size_t y = n; y--;) memcpy(b + y * 256, a + y * 256, w);
+    int nw = d > 0 ? top + ROWS - 1 : top;
+    bro_row(bot_buf, nw, false);
+    if (d > 0) bro_row(bot_buf, nw - 1, false);                                     // its line below was missing
+    else bro_row(bot_buf, top + ROWS - 1, false);                                    // the last row has no line
+    bro_bar();
+    bot_rows(21, 192);
 }
 
 int ui_browse(int what, char *out, int out_n)
 {
+    ui_open0 = tm_us();
     static int last_what = -1, tab = 1, cur, top;
     static char root[256];
     ui_video();
@@ -847,22 +1116,38 @@ int ui_browse(int what, char *out, int out_n)
         if (stat(d, &st) != 0) d = (what != UI_SD && stat("/roms", &st) == 0) ? "/roms" : "/";
         snprintf(root, sizeof(root), "%s", d); snprintf(bdir, sizeof(bdir), "%s", d);
         last_what = what; tab = 1; cur = 0; top = 0;
-        dir_read();
+        dir_get(what == UI_NDS ? 0 : what == UI_GBA ? 1 : -1);
     }
     if (tab >= ntab) tab = ntab > 1 ? 1 : 0;
-    fade_t tf = { tab, tab, FADE }, rf = { cur, cur, FADE };
-    bool redraw_top = true, redraw_bot = true;
+    ui_where = 2;
+    fade_t rf = { cur, cur, FADE };
+    bool all = true, redraw_top = true, redraw_tabs = true, fresh = false; int part = 0;
+    ti_look = -1; bro_panel = false; top_status(true);
     for (;;) {
-        bool star = tab == 0;
-        int cnt = star ? star_n() : nent;
-        if (cur >= cnt) cur = cnt ? cnt - 1 : 0;
+        bro_star = tab == 0; bro_cnt = bro_star ? star_n() : nent;
+        if (cur >= bro_cnt) cur = bro_cnt ? bro_cnt - 1 : 0;
         if (cur < top) top = cur;
         if (cur >= top + ROWS) top = cur - ROWS + 1;
-        bool st = fade_step(&tf), sr = fade_step(&rf);
-        if (redraw_bot || st || sr) { bro_bot(bot_buf, &tf, &rf, top, cnt, star); bot_present(); redraw_bot = false; }
-        if (batt_poll()) redraw_top = true;
-        if (redraw_top || sd_new) {
-            sd_new = false;
+        bool star = bro_star; int cnt = bro_cnt;
+        if (all || top != bro_top || part) {                                    // another part of the list
+            if (!all && !part && (top == bro_top + 1 || top == bro_top - 1)) { PT(1, bro_scroll(top)); fresh = true; }
+            else {                                                              // all rows: in two pictures (60 fps)
+                if (all || top != bro_top) part = 0;
+                bro_top = top; all = false;
+                PT(2, bro_list(part)); fresh = part; part = !part;
+            }
+        }
+        if (part) { }
+        else if (fresh) {                                                       // new rows: the selected one
+            fresh = false;
+            rf.sel = rf.old = cur; rf.t = FADE;
+            if (cnt) { PT(4, bro_row(sel_buf, cur, true)); sel_box = row_box(cur); } else sel_box.h = 0;
+        } else if (cnt && (cur != rf.sel || rf.t < FADE)) {
+            if (cur != rf.sel) { bro_row(sel_buf, cur, true); sel_box = row_box(cur); }
+            PT(5, fade_go(&rf, cur, row_box));
+        }
+        if (redraw_tabs && !part) { PT(6, bro_tabs(tab)); redraw_tabs = false; }
+        else if (redraw_top && !part && bot_y0 >= bot_y1) {                                    // the top picture follows one frame later
             char p[256] = "";
             const char *nm = NULL; int k = 0; bool fav = false;
             if (cnt) {
@@ -870,14 +1155,14 @@ int ui_browse(int what, char *out, int out_n)
                 else ent_path(p, cur);
                 nm = base(p); k = (!star && ent_isdir[cur]) ? 0 : kind_of(nm); fav = fav_find(p) >= 0;
             }
-            top_item(top_fb(page), star ? "Recent and favorites" : bdir, nm, k, fav);
-            top_flip();
+            PT(3, top_item(star ? "Recent and favorites" : bdir, nm, k, fav));
             redraw_top = false;
-        }
-        frame_wait();
+        } else if (batt_poll() || sd_new) { sd_new = false; top_status(true); }
+        ui_idle();
+        vb_wait();
+        keys_read();
         if (polled) return UI_POLL;
-        scanKeys();
-        u32 k = keysDownRepeat(), d = keysDown();
+        u32 k = kr, d = kd;
         int ocur = cur, otab = tab;
         bool jump = false;
         if ((k & KEY_UP) && cnt) cur = (cur + cnt - 1) % cnt;
@@ -891,7 +1176,7 @@ int ui_browse(int what, char *out, int out_n)
                 for (int i = 0; i < ntab; i++) if (t.px >= tab_x(i) - (tab_pitch() - 9) / 2 - 1 && t.px < tab_x(i) + 9 + (tab_pitch() - 9) / 2) { tab = i; jump = tab != otab; }
             } else {
                 int r = top + (t.py - ROW_Y) / ROW_H;
-                if (r < cnt) { if (r == cur) d |= KEY_A; else cur = r; }
+                if (r < cnt && t.px < 250) { if (r == cur) d |= KEY_A; else cur = r; }
             }
         }
         if (jump) { cur = tab ? tab_first(tab) : 0; top = cur > 2 ? cur - 2 : 0; }
@@ -904,8 +1189,8 @@ int ui_browse(int what, char *out, int out_n)
             if (star) snprintf(p, sizeof(p), "%s", star_path(cur)); else ent_path(p, cur);
             if (!star && ent_isdir[cur]) {
                 snprintf(bdir, sizeof(bdir), "%s", p); dir_read();
-                cur = top = 0; tab = ntab > 1 ? 1 : 0; tf.sel = tf.old = tab; tf.t = FADE; rf.sel = rf.old = 0; rf.t = FADE;
-                redraw_top = redraw_bot = true; continue;
+                cur = top = 0; tab = ntab > 1 ? 1 : 0;
+                all = redraw_top = redraw_tabs = true; continue;
             }
             snprintf(out, (size_t)out_n, "%s", p);
             return UI_RUN;
@@ -913,69 +1198,24 @@ int ui_browse(int what, char *out, int out_n)
         if ((d & KEY_X) && cnt && (star || !ent_isdir[cur])) {
             char p[256];
             if (star) snprintf(p, sizeof(p), "%s", star_path(cur)); else ent_path(p, cur);
-            fav_toggle(p); redraw_top = redraw_bot = true;
+            fav_toggle(p); all = redraw_top = true;
         }
         if (d & KEY_B) {
             if (!strcmp(bdir, root)) return UI_BACK;
             char *s = strrchr(bdir, '/');
             if (s == bdir) bdir[1] = 0; else *s = 0;
-            dir_read(); cur = top = 0; tab = ntab > 1 ? 1 : 0; tf.sel = tf.old = tab; tf.t = FADE; rf.sel = rf.old = 0; rf.t = FADE;
-            redraw_top = redraw_bot = true;
+            dir_read(); cur = top = 0; tab = ntab > 1 ? 1 : 0;
+            all = redraw_top = redraw_tabs = true;
             continue;
         }
         if (d & KEY_SELECT) return UI_BACK;
         if (d & KEY_START) return UI_SETTINGS;
         if (cur != ocur || tab != otab) redraw_top = true;
-        if (cur != ocur) { rf.old = ocur; rf.sel = cur; rf.t = 0; }
-        if (tab != otab) { tf.old = otab; tf.sel = tab; tf.t = 0; }
+        if (tab != otab) { redraw_tabs = true; if (!tab || !otab) all = true; }
     }
 }
 
-// ---------------------------------------------------------- settings ----
-static void set_bot(u16 *fb, const ui_setting_t *it, int n, const fade_t *fd)
-{
-    static const char *help = "LEFT / RIGHT: change    B: back";
-    memcpy(fb, bg_bot, sizeof(bg_bot));
-    draw_text(fb, &ui_font_m, 128 - text_w(&ui_font_m, "Settings") / 2, cap_y(&ui_font_m, 6, 16), "Settings", C_TEXT, 31);
-    for (int i = 0; i < n; i++) {
-        int y = 30 + i * 38;
-        rrect(fb, 10, y, 236, 32, 12, 0, C_WHITE, 26);
-        glow_ring(fb, 10, y, 236, 32, 12, fade_a(fd, i));
-        draw_text(fb, &ui_font_s, 20, cap_y(&ui_font_s, y + 2, 16), it[i].label, C_TEXT, 31);
-        char v[24]; snprintf(v, sizeof(v), "%d%s", *it[i].val, it[i].suffix);
-        draw_text(fb, &ui_font_s, 236 - text_w(&ui_font_s, v), cap_y(&ui_font_s, y + 2, 16), v, C_CYAN, 31);
-        int span = it[i].max - it[i].min, w = span ? 210 * (*it[i].val - it[i].min) / span : 0;
-        rrect(fb, 20, y + 21, 216, 6, 3, 0, RGB(25, 28, 30), 31);
-        rrect(fb, 20, y + 21, w + 6, 6, 3, 0, C_CYAN, 31);
-    }
-    draw_text(fb, &ui_font_s, 128 - text_w(&ui_font_s, help) / 2, cap_y(&ui_font_s, 170, 14), help, C_SOFT, 31);
-}
-
-int ui_settings(ui_setting_t *it, int n)
-{
-    ui_video();
-    polled = false;
-    top_home();
-    fade_t fd = { 0, 0, FADE };
-    bool dirty = true;
-    for (;;) {
-        bool st = fade_step(&fd);
-        if (dirty || st) { set_bot(bot_buf, it, n, &fd); bot_present(); dirty = false; }
-        frame_wait();
-        if (polled) return UI_POLL;
-        scanKeys();
-        u32 k = keysDownRepeat(), d = keysDown();
-        int s = fd.sel;
-        if (k & KEY_UP) fade_to(&fd, (s + n - 1) % n);
-        if (k & KEY_DOWN) fade_to(&fd, (s + 1) % n);
-        if (d & KEY_TOUCH) { touchPosition t; touchRead(&t); int i = (t.py - 30) / 38; if (t.py >= 30 && i < n) fade_to(&fd, i); }
-        if (k & (KEY_LEFT | KEY_RIGHT)) {
-            ui_setting_t *e = &it[fd.sel];
-            int v = *e->val + ((k & KEY_RIGHT) ? e->step : -e->step);
-            if (v < e->min) v = e->min;
-            if (v > e->max) v = e->max;
-            if (v != *e->val) { *e->val = v; if (e->apply) e->apply(v); dirty = true; }
-        }
-        if (d & (KEY_B | KEY_SELECT)) return UI_BACK;
-    }
-}
+// SD cards below these limits: "slow" in the test
+#define SD_SLOW_KBS 1500
+#define SD_SLOW_US 6000
+#include "ui_setup.h"

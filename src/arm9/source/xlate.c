@@ -2649,7 +2649,7 @@ __attribute__((section(".nwram.text.rs_ldt"), used, noinline, target("arm"), opt
     u32 off = os & 0xFFFFFF, size = os >> 24, sv[10];
     sv[9] = r10;
     if (gba_xlnoio) return 0;
-    if (off < 8) {
+    if (off - 4 < 2) {                                           // T225: not 0 (DISPCNT) or 6: one routine of a game can write all registers
         if (gba_xlnoiox || !xl_io_ctl(g, off, size, val, XL_CNT(r10) + g->tick_pending + g->ins_pending + g->xl_used, XL_CNT(r10))) return 0;
     } else if (size == 2 && (off == 0x10A || off == 0x10E || off == 0x106)) {
         if (!(u32)xl_timer_ctl(g, off, (u16)val, sv, site)) return 0;
@@ -2665,7 +2665,7 @@ extern const u32 rs_stx[1];
 __asm__(".pushsection .nwram.text.rs_ldt, \"ax\", %progbits\n .arm\n .balign 32\n .global rs_stx\n"
     "rs_stx:\n str r0, [sp, #-4]!\n push {r1-r9}\n mrs r9, cpsr\n ldr r2, [r12, #0x9c]\n ldr r5, [lr, #4]\n subs r2, r2, r10\n ble 8f\n"
     "    mov r4, r5, lsr #12\n and r4, r4, #15\n subs r4, r4, #1\n movmi r4, #9\n ldr r2, [sp, r4, lsl #2]\n"           // the value (r0-r9: on the stack)
-    "    sub r1, r11, #0x04000000\n tst r5, #0x04000000\n orrne r1, r1, #0x01000000\n orreq r1, r1, #0x02000000\n"
+    "    sub r1, r11, #0x04000000\n cmp r1, #0x400\n bhs 8f\n tst r5, #0x04000000\n orrne r1, r1, #0x01000000\n orreq r1, r1, #0x02000000\n"
     "    push {r12, lr}\n str lr, [sp, #-4]!\n mov r0, r12\n mov r3, r10\n bl xl_stx\n add sp, sp, #4\n pop {r12, lr}\n"
     "    cmp r0, #0\n beq 8f\n add r10, r10, r0, lsl #16\n msr cpsr_f, r9\n pop {r1-r9}\n ldr r0, [sp], #4\n add pc, lr, #8\n"
     "8:  ldr r4, =rs_full\n tst r5, #0x04000000\n ldreq r4, [r4]\n ldrne r4, [r4, #16]\n str r4, 9f\n msr cpsr_f, r9\n pop {r1-r9}\n mrs r0, cpsr\n str r0, [sp, #-4]!\n ldr pc, 9f\n"

@@ -57,6 +57,7 @@ static void crash_auto_reboot(void)
             swiWaitForVBlank();
     }
     printf("\x1b[22;0HRestart now.          ");
+    { extern void ui_restart_self(void); ui_restart_self(); }
     systemReboot();
     while (1)
         swiWaitForVBlank();

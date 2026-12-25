@@ -183,6 +183,7 @@ static void redraw(void)
 // Video: two text consoles. Dark background, light text.
 static void video_init(void)
 {
+    ui_close();                     // the text screen or a game comes: the menu gives its memory back
     videoSetMode(MODE_0_2D);
     videoSetModeSub(MODE_0_2D);
     vramSetBankA(VRAM_A_MAIN_BG);
@@ -476,6 +477,7 @@ static void afterrun_restart(bool ok)
 {
     BOOTLOG("AFTERRUN", "reboot ok=%d", ok);
     tm_flush();
+    ui_restart_self();
     for (int i = 0; i < 4; i++) {
         systemReboot();
         for (uint32_t t = tm_ms(); tm_ms() - t < 5000;) {
@@ -1309,6 +1311,7 @@ static void autorun_one(const char *line)
     else if (({ extern bool box_cmd(const char *); box_cmd(line); })) {}          // T209, T210: CRASH nested, SDLOSE n
     else if (!strcmp(line, "CRASH wd7probe"))          // ARM7 watchdog trigger test (no real hang)
         crash_test_wd7_probe();
+    else if (!strncmp(line, "UITEST ", 7)) ui_test(atoi(line + 7));       // speed of the UI
     else if (!strncmp(line, "NETWD ", 6)) {            // network watchdog timeout in s (0 = off; test)
         extern uint32_t net_wd_ms;
         net_wd_ms = (uint32_t)atoi(line + 6) * 1000u;
@@ -1432,8 +1435,8 @@ static void dsihw_boot(void)
 
 // Settings in the UI (ui.c): game volume, and on DSi the console volume and backlight.
 static int set_gv, set_hv, set_hb;
-static void set_gv_apply(int v) { volume_set((u32)v, true); }
-static void set_hw_apply(int v) { (void)v; dsihw_set(set_hv, set_hb - 1, true); }
+static void set_gv_apply(int v) { extern u32 gbaa_volume_pct; gbaa_volume_pct = (u32)v; }           // saved once, when the player leaves the settings: no SD work between two pictures
+static void set_hw_apply(int v) { (void)v; dsihw_set(set_hv, set_hb - 1, false); }
 static int settings_ui(void)
 {
     extern u32 gbaa_volume_pct;
@@ -1445,7 +1448,10 @@ static int settings_ui(void)
         { "DSi volume", &set_hv, 0, 31, 1, " / 31", set_hw_apply },
         { "Brightness", &set_hb, 1, 5, 1, " / 5", set_hw_apply },
     };
-    return ui_settings(it, hw ? 3 : 1);
+    int gv = set_gv, hv = set_hv, hb = set_hb, r = ui_settings(it, hw ? 3 : 1);
+    if (set_gv != gv) volume_set((u32)set_gv, true);
+    if (hw && (set_hv != hv || set_hb != hb)) dsihw_set(set_hv, set_hb - 1, true);
+    return r;
 }
 
 // The UI (ui.c): home, browser, settings. Returns only when Wi-Fi has a job (pending_run).
@@ -1486,7 +1492,6 @@ out:
 
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
     uint32_t t_boot0;
     extern void nwcode_init(void);
     nwcode_init();                  // first: the hot GBA code that runs from NWRAM (nwcode.c)
@@ -1528,6 +1533,7 @@ int main(int argc, char **argv)
     BOOTLOG("BOOT", "version=%s mode=%s sd=%d sd_init_ms=%lu arm9_scfg_ext=%08lx",
             ODSI_VERSION, isDSiMode() ? "DSi" : "DS", sd, (unsigned long)fat_ms,
             (unsigned long)(isDSiMode() ? REG_SCFG_EXT : 0));
+    ui_self(argc, argv);
     BOOTLOG("CP15", "c1=%08lx (bit 14: round-robin cache replacement)", (unsigned long)boot_c1);
     BOOTLOG("HEAP", "start=%08lx limit_was=%08lx limit=%08lx mailbox=%08lx reduce_rc=%d",
             (unsigned long)(uintptr_t)getHeapStart(), (unsigned long)heap_lim0,

@@ -94,6 +94,11 @@ bool gba_mem_alloc(gba_t *g)
     return true;
 }
 
+#ifdef __NDS__
+// The menu works in the memory of the game that is not running (T225): EWRAM 256 KB, SRAM pool 128 KB; NULL before the first game.
+__attribute__((section(".late9x"))) u8 *gba_idle_mem(int i) { return i ? pool_sram : pool_ram; }
+#endif
+
 void gba_mem_free(gba_t *g)
 {
     g->ewram = g->iwram = g->vram = g->sram = g->bios = g->scratch = NULL;   // pool stays

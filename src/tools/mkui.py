@@ -58,67 +58,55 @@ out.append('const s16 ui_logo_off[4][2] = {' + ','.join('{%d,%d}' % (x, y) for _
 out.append('const u16 ui_logo_h = %d;' % lh)
 out.append('')
 
-# ---- icons (Frutiger Aero glossy rounded squares), 4x supersampled ----
-S = 4
-CY = (51, 177, 216)
-def gloss_tile(size, rad):
-    n = size * S
-    tile = Image.new('RGBA', (n, n), (0, 0, 0, 0))
-    grad = Image.new('RGBA', (n, n))
-    gd = ImageDraw.Draw(grad)
-    for y in range(n):
-        t = y / n
-        c = tuple(int(a + (b - a) * t) for a, b in zip((214, 245, 252), (40, 168, 212)))
-        gd.line([(0, y), (n, y)], fill=c + (255,))
-    mask = Image.new('L', (n, n), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, n - 1, n - 1), rad * S, fill=255)
-    tile.paste(grad, (0, 0), mask)
-    hl = Image.new('L', (n, n), 0)                                   # top gloss
-    ImageDraw.Draw(hl).ellipse((-n * 0.25, -n * 0.62, n * 1.25, n * 0.46), fill=150)
-    hl = Image.composite(hl, Image.new('L', (n, n), 0), mask)
-    tile = Image.composite(Image.new('RGBA', (n, n), (255, 255, 255, 255)), tile, hl.point(lambda v: v)) if False else \
-        Image.alpha_composite(tile, Image.merge('RGBA', (Image.new('L', (n, n), 255),) * 3 + (hl,)))
-    rim = Image.new('L', (n, n), 0)
-    ImageDraw.Draw(rim).rounded_rectangle((S, S, n - 1 - S, n - 1 - S), rad * S - S, outline=170, width=S * 2)
-    tile = Image.alpha_composite(tile, Image.merge('RGBA', (Image.new('L', (n, n), 255),) * 3 + (rim,)))
-    return tile
-
-def with_shadow(tile, size, pad):
-    n = (size + 2 * pad) * S
-    sh = Image.new('RGBA', (n, n), (0, 0, 0, 0))
-    m = Image.new('L', (n, n), 0)
-    ImageDraw.Draw(m).rounded_rectangle((pad * S, pad * S + 3 * S, (pad + size) * S, (pad + size) * S + 3 * S), 14 * S, fill=70)
-    m = m.filter(ImageFilter.GaussianBlur(3 * S))
-    sh = Image.merge('RGBA', (Image.new('L', (n, n), 20), Image.new('L', (n, n), 90), Image.new('L', (n, n), 120), m))
-    sh.alpha_composite(tile, (pad * S, pad * S))
-    return sh.resize((size + 2 * pad, size + 2 * pad), Image.LANCZOS)
-
-W = (255, 255, 255, 255); D = (22, 104, 140, 255); DL = (30, 130, 170, 255)
-def icon_nds():
-    t = gloss_tile(64, 16); d = ImageDraw.Draw(t); s = S
-    d.rounded_rectangle((18 * s, 9 * s, 46 * s, 30 * s), 4 * s, fill=W)      # top half
-    d.rounded_rectangle((22 * s, 12 * s, 42 * s, 27 * s), 2 * s, fill=D)
-    d.rounded_rectangle((18 * s, 33 * s, 46 * s, 55 * s), 4 * s, fill=W)     # bottom half
-    d.rounded_rectangle((25 * s, 36 * s, 39 * s, 47 * s), 2 * s, fill=D)
-    d.rectangle((20 * s, 30 * s, 44 * s, 33 * s), fill=(235, 250, 255, 255))
-    d.ellipse((41 * s, 49 * s, 44 * s, 52 * s), fill=DL); d.rectangle((20 * s, 49 * s, 23 * s, 51 * s), fill=DL)
-    return t
-def icon_gba():
-    t = gloss_tile(64, 16); d = ImageDraw.Draw(t); s = S
-    d.rounded_rectangle((7 * s, 20 * s, 57 * s, 46 * s), 11 * s, fill=W)
-    d.rounded_rectangle((21 * s, 23 * s, 43 * s, 40 * s), 2 * s, fill=D)
-    d.rectangle((11 * s, 31 * s, 18 * s, 33 * s), fill=DL); d.rectangle((13.5 * s, 28.5 * s, 15.5 * s, 35.5 * s), fill=DL)
-    d.ellipse((47 * s, 27 * s, 51 * s, 31 * s), fill=DL); d.ellipse((50 * s, 32 * s, 54 * s, 36 * s), fill=DL)
-    return t
-def icon_sd():
-    t = gloss_tile(64, 16); d = ImageDraw.Draw(t); s = S
-    d.polygon([(20 * s, 10 * s), (38 * s, 10 * s), (45 * s, 17 * s), (45 * s, 54 * s), (20 * s, 54 * s)], fill=W)
-    for i in range(4): d.rectangle(((24 + i * 5) * s, 13 * s, (26 + i * 5) * s, 20 * s), fill=DL)
-    d.rounded_rectangle((24 * s, 32 * s, 41 * s, 48 * s), 2 * s, fill=D)
-    return t
-emit_img('ui_icon_nds', with_shadow(icon_nds(), 64, 4))
-emit_img('ui_icon_gba', with_shadow(icon_gba(), 64, 4))
-emit_img('ui_icon_sd', with_shadow(icon_sd(), 64, 4))
+# ---- icons: one flat shape each (alpha mask), drawn in any color: cyan on a white card, white on the selected cyan card ----
+S = 8
+def emit_mask(name, im):                                             # a mask: no colors (c = NULL)
+    w, h = im.size
+    out.append('static const u8 %s_a[%d] = {' % (name, w * h))
+    al = [v * 31 // 255 for v in im.getdata()]
+    for i in range(0, len(al), 32): out.append(','.join(str(v) for v in al[i:i + 32]) + ',')
+    out.append('};')
+    out.append('const ui_img_t %s = { %d, %d, 0, %s_a };' % (name, w, h, name))
+    out.append('')
+class Shape:                                                         # coordinates in DSi pixels; hole = cut out
+    def __init__(s, w, h): s.w, s.h = w, h; s.im = Image.new('L', (w * S, h * S), 0); s.d = ImageDraw.Draw(s.im)
+    def rr(s, x0, y0, x1, y1, r, v=255): s.d.rounded_rectangle((x0 * S, y0 * S, x1 * S - 1, y1 * S - 1), r * S, fill=v)
+    def el(s, x0, y0, x1, y1, v=255): s.d.ellipse((x0 * S, y0 * S, x1 * S - 1, y1 * S - 1), fill=v)
+    def poly(s, p, v=255): s.d.polygon([(x * S, y * S) for x, y in p], fill=v)
+    def out(s): return s.im.resize((s.w, s.h), Image.BOX)
+def m_nds():
+    s = Shape(52, 48)
+    s.rr(9, 0, 43, 23, 5); s.rr(15, 4, 37, 19, 1.5, 0)                # top half, screen
+    s.rr(12, 23, 40, 25, 0)                                          # hinge
+    s.rr(9, 25, 43, 48, 5); s.rr(17, 29, 35, 42, 1.5, 0)              # bottom half, touch screen
+    s.rr(12, 34, 15, 37, 0.5, 0); s.el(37, 34, 40, 37, 0)
+    return s.out()
+def m_gba():
+    s = Shape(52, 48)
+    s.rr(0, 10, 52, 39, 11); s.rr(14, 14, 38, 32, 2, 0)
+    s.rr(4, 22, 11, 24, 0, 0); s.rr(6.5, 19.5, 8.5, 26.5, 0, 0)       # pad
+    s.el(43, 18, 47, 22, 0); s.el(40.5, 24, 44.5, 28, 0)
+    s.rr(20, 34.5, 25, 36, 0.7, 0); s.rr(27, 34.5, 32, 36, 0.7, 0)
+    return s.out()
+def m_sd():
+    s = Shape(52, 48)
+    s.rr(10, 0, 42, 48, 4); s.poly([(33, 0), (42, 0), (42, 9)], 0)
+    for i in range(4): s.rr(14 + i * 5, 5, 17 + i * 5, 13, 0.7, 0)
+    s.rr(15, 24, 37, 41, 2, 0)
+    return s.out()
+emit_mask('ui_icon_nds', m_nds())
+emit_mask('ui_icon_gba', m_gba())
+emit_mask('ui_icon_sd', m_sd())
+def m_lock():
+    s = Shape(9, 11); s.rr(1.5, 0, 7.5, 9, 3); s.rr(3, 1.5, 6, 9, 1.5, 0); s.rr(0, 5, 9, 11, 1.5); return s.out()
+def m_check():
+    s = Shape(13, 11); s.poly([(0, 6), (2, 4), (5, 7), (11, 0.6), (13, 2.6), (5, 10.8)]); return s.out()
+def m_back():
+    s = Shape(16, 11); s.poly([(0, 5.5), (5, 0), (16, 0), (16, 11), (5, 11)])
+    s.poly([(6.6, 3), (7.8, 1.9), (13.2, 8), (12, 9.1)], 0); s.poly([(12, 1.9), (13.2, 3), (7.8, 9.1), (6.6, 8)], 0); return s.out()
+def m_shift():
+    s = Shape(12, 11); s.poly([(6, 0), (12, 6), (9, 6), (9, 11), (3, 11), (3, 6), (0, 6)]); return s.out()
+emit_mask('ui_lock', m_lock()); emit_mask('ui_check', m_check()); emit_mask('ui_back', m_back()); emit_mask('ui_shift', m_shift())
 
 def gear(size):
     n = size * S; im = Image.new('RGBA', (n, n), (0, 0, 0, 0)); d = ImageDraw.Draw(im); c = n / 2
@@ -126,9 +114,9 @@ def gear(size):
     for i in range(48):
         a = i / 48 * 2 * math.pi; r = n * (0.46 if (i // 3) % 2 == 0 else 0.36)
         pts.append((c + r * math.cos(a), c + r * math.sin(a)))
-    d.polygon(pts, fill=(60, 60, 60, 255)); d.ellipse((c - n * 0.15, c - n * 0.15, c + n * 0.15, c + n * 0.15), fill=(0, 0, 0, 0))
+    d.polygon(pts, fill=(60, 60, 60, 255)); d.ellipse((c - n * 0.17, c - n * 0.17, c + n * 0.17, c + n * 0.17), fill=(0, 0, 0, 0))
     return im.resize((size, size), Image.LANCZOS)
-emit_img('ui_gear', gear(16))
+emit_mask('ui_gear', gear(16).split()[3])
 
 def wifi(size):
     n = size * S; im = Image.new('RGBA', (n, n), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
@@ -137,12 +125,12 @@ def wifi(size):
         d.arc((n / 2 - R, n * 0.85 - R, n / 2 + R, n * 0.85 + R), 225, 315, fill=(255, 255, 255, 255), width=int(n * 0.11))
     d.ellipse((n / 2 - n * 0.08, n * 0.77, n / 2 + n * 0.08, n * 0.93), fill=(255, 255, 255, 255))
     return im.resize((size, size), Image.LANCZOS)
-emit_img('ui_wifi', wifi(14))
+emit_mask('ui_wifi', wifi(14).split()[3])
 def sdglyph(w, h):
     im = Image.new('RGBA', (w * S, h * S), (0, 0, 0, 0)); d = ImageDraw.Draw(im); s = S
     d.polygon([(0, 0), ((w - 3) * s, 0), (w * s - 1, 3 * s), (w * s - 1, h * s - 1), (0, h * s - 1)], fill=(255, 255, 255, 255))
     return im.resize((w, h), Image.LANCZOS)
-emit_img('ui_sdg', sdglyph(9, 12))
+emit_mask('ui_sdg', sdglyph(9, 12).split()[3])
 
 # ---- font: Nunito (OFL), two sizes, 5-bit alpha glyphs ----
 def sharp(v):

@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenDSi manual</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Buttons, saves, settings, Wi-Fi, online play and help for OpenDSi.">
+<meta property="og:title" content="OpenDSi manual"><meta property="og:description" content="Buttons, saves, settings, Wi-Fi, online play and help for OpenDSi."><meta property="og:image" content="https://horrorpills.github.io/OpenDSi/img/ui_screens.png">
+<link rel="icon" type="image/svg+xml" href="img/icon.svg"><link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="in"><a href="index.html"><img src="img/logo.png" alt="OpenDSi, home" width="640" height="248"></a><nav aria-label="Main"><a href="install.html">Installation</a><a href="manual.html" aria-current="page">Manual</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/COMPATIBILITY.md">Game list</a><a href="https://github.com/HorrorPills/OpenDSi">GitHub</a></nav></div></header>
+<main>
+<div class="top band"><div class="in"><h1>Manual</h1><p>Buttons, saves, settings, Wi-Fi and help.</p></div></div>
+<div class="band" style="padding-top:0"><div class="in doc"><nav class="toc" aria-label="On this page"><a href="#buttons">Buttons</a><a href="#saves">Saves</a><a href="#settings">Settings</a><a href="#wifi">Wi-Fi and the clock</a><a href="#online">Online play in DS games</a><a href="#help">If something goes wrong</a></nav><div>
+<section id="buttons"><h2>Buttons</h2>
+<h3>In the menu</h3><div class="tw"><table><tr><th>Button</th><th>What it does</th></tr>
+<tr><td>A, or a tap</td><td>Open, or start the game</td></tr><tr><td>B</td><td>Back</td></tr><tr><td>Up, Down</td><td>One game up or down</td></tr><tr><td>Left, Right</td><td>One page up or down</td></tr><tr><td>L, R</td><td>Previous or next letter</td></tr><tr><td>X</td><td>Mark as a favorite</td></tr><tr><td>START</td><td>Settings</td></tr><tr><td>SELECT</td><td>Home screen</td></tr></table></div>
+<h3>In a game</h3><p>To leave a game, hold <strong>L + R + START + SELECT</strong>. In DS games, hold them for one second. The console restarts and OpenDSi opens again.</p></section>
+<section id="saves"><h2>Saves</h2>
+<p>OpenDSi stores your progress in a file with the name of the game and the ending <code>.sav</code>, next to the game. After you save in a game, wait two seconds before you turn the DSi off.</p><p>You can use <code>.sav</code> files from other programs. Give the file the same name as the game, and keep a copy of the original.</p></section>
+<section id="settings"><h2>Settings</h2>
+<img class="pic" src="img/screen_settings.png" alt="The settings screen" width="256" height="384">
+<ul><li><strong>Game volume:</strong> only for GBA games.</li><li><strong>DSi volume, Brightness:</strong> the same values as in the DSi menu.</li><li><strong>Wi-Fi:</strong> choose a network or turn Wi-Fi off.</li><li><strong>Region:</strong> time zone and summer time.</li><li><strong>SD card test:</strong> shows the speed of your card. A slow card can make games stutter when they load data.</li></ul></section>
+<section id="wifi"><h2>Wi-Fi and the clock</h2>
+<p>Wi-Fi is off until you turn it on in Settings or in the first setup. OpenDSi uses it only to ask a time server for the correct time. When the clock is set, the radio goes off again. It is always off while you play a GBA game.</p>
+<ul><li>Use a 2.4 GHz network. Open, WEP and WPA2 networks work.</li><li>You can also use the network that is saved in the DSi's own settings.</li><li>The password is stored as plain text in <code>/OpenDSi/wifi.cfg</code>. Remove this file before you give the card to someone else.</li></ul></section>
+<section id="online"><h2>Online play in DS games</h2>
+<div class="note"><p><strong>Experimental.</strong> We have not tested online play with OpenDSi yet.</p></div>
+<p>Nintendo closed its servers for DS games in 2014. Fan-made servers such as <a href="https://wiimmfi.de/">Wiimmfi</a> replace them. DS games use the Wi-Fi settings of the DSi, not those of OpenDSi, so there is no switch for it in OpenDSi. Change the DNS server in the DSi instead:</p>
+<ol><li>Open <strong>System Settings</strong> of the DSi, then <strong>Internet</strong> and <strong>Connection Settings</strong>.</li><li>Select connection 1, 2 or 3 and set up your network.</li><li>Set <strong>Auto-obtain DNS</strong> to <strong>No</strong>.</li><li>Enter <code>178.62.43.212</code> as the primary and as the secondary DNS server. This is the <a href="https://kaeru.world/projects/wfc/">Kaeru</a> server. It leads to Wiimmfi.</li></ol>
+<p>Most DS games can only use open or WEP networks. These are not secure, so use a separate network, for example a guest network, and turn it off after you play.</p></section>
+<section id="help"><h2>If something goes wrong</h2>
+<h3>A GBA game is slow or its sound crackles</h3><p>Some games have scenes that are too heavy for the DSi. Look at the <a href="https://github.com/HorrorPills/OpenDSi/blob/main/COMPATIBILITY.md">game list</a>. If your game is not there, please tell us.</p>
+<h3>Games stutter when they load</h3><p>Start the SD card test in Settings. If the card is slow, try another one.</p>
+<h3>The console freezes</h3><p>Wait ten seconds: OpenDSi often restarts by itself. If not, hold the power button until the DSi turns off. After the next start, send us the file <code>/OpenDSi/logs/CRASH.LOG</code>.</p>
+<h3>OpenDSi is not in the Unlaunch menu</h3><p>The file <code>OpenDSi.nds</code> must be in the top folder of the card, not in a subfolder of the ZIP file.</p>
+<h3>I want to see the first setup again</h3><p>Delete the file <code>/OpenDSi/setup.cfg</code>.</p>
+<h3>Report a problem</h3><p>Open an <a href="https://github.com/HorrorPills/OpenDSi/issues/new/choose">issue on GitHub</a>. Write the name of the game, what you did and what you saw. Do not send game files.</p></section>
+</div></div></div>
+</main>
+<footer><div class="in"><p>OpenDSi is free software under the GNU General Public License, version 3. It includes no games. Nintendo DSi, Nintendo DS and Game Boy Advance are trademarks of Nintendo. OpenDSi is not connected with Nintendo.</p>
+<a href="https://github.com/HorrorPills/OpenDSi">Source code</a><a href="https://github.com/HorrorPills/OpenDSi/issues/new/choose">Report a problem</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/CHANGELOG.md">Changes</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/THIRD_PARTY_LICENSES.txt">Licenses</a></div></footer>
+</body>
+</html>

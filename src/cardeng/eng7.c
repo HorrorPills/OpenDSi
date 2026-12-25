@@ -257,6 +257,7 @@ static void restart(void)
     for (uint32_t i = 0; i < 4; i++) { R32(0x040000B8 + i * 12) = 0; R32(0x0400411C + i * 28) = 0; R32(0x04000100 + i * 4) = 0; }
     for (uint32_t i = 0; i < 16; i++) R32(0x04000400 + i * 16) = 0;
     R16(0x04000508) = 0; R16(0x04000500) = 0; R16(0x04000180) = 0; R16(0x04000184) = 0xC408; R16(0x04000184) = 0;
+    if (R32(CARD_BOOT) == 0x6F747541) for (uint32_t i = 0; i < 0x400; i += 4) R32(0x02000800 + i) = R32(CARD_BOOT + i);      // "Auto": back into OpenDSi
     for (;;) {
         for (uint32_t k = 0; k < 4; k++) {
             power(0x70, 1); power(0x11, 1);                            // the power chip restarts the console

@@ -18,3 +18,9 @@ typedef struct { const char *label; int *val; int min, max, step; const char *su
 // Settings rows. Returns UI_BACK or UI_POLL.
 int ui_settings(ui_setting_t *it, int n);
 // The caller restores its own video mode after any of these.
+// Before a game or the text console: the pictures of the UI give their memory back.
+void ui_self(int argc, char **argv);    // remember the path of this program
+void ui_restart_block(unsigned short *b);    // the 1 KB for it
+void ui_restart_self(void);             // before a restart: Unlaunch starts this program again
+void ui_close(void);
+void ui_test(int n);

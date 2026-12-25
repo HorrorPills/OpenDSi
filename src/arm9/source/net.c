@@ -22,6 +22,7 @@
 #include "../../common/odsi_shared.h"
 #include "crash.h"
 #include "net.h"
+#include "clock.h"
 #include "telemetry.h"
 
 #define HOST_CFG ODSI_DIR "/host.cfg"
@@ -36,6 +37,8 @@ static net_state_t st = NS_OFF;
 static bool init_failed;               // Wi-Fi hardware did not start (not: no host.cfg)
 static char cfg_host[64] = "";
 static int cfg_port = 7777;
+static bool cfg_wifi_on;               // wifi.cfg wifi=on: the user wants Wi-Fi (internet clock). host.cfg: development link to a computer
+static bool ui_busy;                   // the Wi-Fi screen scans or joins: no retries of our own
 static char cfg_ssid[33] = "";
 static char cfg_pass[65] = "";
 static char cfg_ip[20] = "", cfg_gw[20] = "", cfg_mask[20] = "255.255.255.0", cfg_dns[20] = "";
@@ -107,7 +110,8 @@ static void load_file(const char *path)
             continue;
         *eq = 0;
         const char *k = line, *v = eq + 1;
-        if (!strcmp(k, "host")) snprintf(cfg_host, sizeof(cfg_host), "%s", v);
+        if (!strcmp(k, "wifi")) cfg_wifi_on = !strcmp(v, "on");
+        else if (!strcmp(k, "host")) snprintf(cfg_host, sizeof(cfg_host), "%s", v);
         else if (!strcmp(k, "port")) cfg_port = atoi(v);
         else if (!strcmp(k, "ssid")) snprintf(cfg_ssid, sizeof(cfg_ssid), "%s", v);
         else if (!strcmp(k, "pass")) snprintf(cfg_pass, sizeof(cfg_pass), "%s", v);
@@ -131,7 +135,10 @@ static bool load_cfg(void)
             BOOTLOG("NET", "ipmode=dhcp reason=static_ip_off_marker");
         cfg_ip[0] = 0;
     }
-    return cfg_host[0] != 0;
+    static bool nohost;                 // test: /OpenDSi/host.off: this start as for a user, without host.cfg
+    if (remove(ODSI_DIR "/host.off") == 0) nohost = true;
+    if (nohost) cfg_host[0] = 0;
+    return cfg_host[0] != 0 || cfg_wifi_on;
 }
 
 // ---------------------------------------------------------------- I/O --
@@ -395,17 +402,27 @@ void net_close(void)
     }
 }
 
+static bool radio_init(void);
+static void net_begin_scan(void);
+static void scan_now(void);
 void net_start(net_run_cb_t cb)
 {
     run_cb = cb;
     if (st != NS_OFF)
         return;
     if (!load_cfg()) {
-        set_status("no /OpenDSi/host.cfg");
-        BOOTLOG("NET", "state=disabled reason=no_host_cfg");
-        st = NS_FAILED;
+        set_status("off");
+        BOOTLOG("NET", "state=off");
         return;
     }
+    if (!radio_init()) return;
+    net_begin_scan();
+}
+
+// The radio starts (blocks for up to some seconds, once per session).
+static bool radio_init(void)
+{
+    if (Wifi_CheckInit()) return true;
     set_status("wifi init");
     uint32_t t0 = tm_ms();
     crash_wd_pause = true;              // blocking: 30 s allowed, then the hang path restarts
@@ -417,26 +434,50 @@ void net_start(net_run_cb_t cb)
         st = NS_FAILED;
         init_failed = true;             // the network watchdog restarts the console (a new start may work)
         net_alive();
-        return;
+        return false;
     }
+    BOOTLOG("NET", "init_ms=%lu", (unsigned long)(tm_ms() - t0));
+    return true;
+}
+static void net_begin_scan(void)
+{
     // Scan first for 6 s. Log every AP. Then connect.
     net_alive();                        // watchdog: count from the start
-    Wifi_ScanMode();
+    scan_now();
     scan_start_ms = tm_ms();
     st = NS_SCAN;
     set_status("wifi scan");
-    BOOTLOG("NET", "state=scan mode=%s ssid=%s init_ms=%lu",
-            isDSiMode() ? "dsi" : "ds", cfg_ssid[0] ? cfg_ssid : "wfc_saved",
-            (unsigned long)(tm_ms() - t0));
-    return;
-    st = NS_ASSOC;
-    set_status("wifi connect");
+    BOOTLOG("NET", "state=scan mode=%s ssid=%s", isDSiMode() ? "dsi" : "ds", cfg_ssid[0] ? cfg_ssid : "wfc_saved");
 }
 
 static void net_retry(const char *why);
 static bool paused;                      // radio off while a game runs (net_pause)
 static void net_reinit(void);
 
+// DSWiFi's shared block (wifi_shared.h of the 0.4.2 source): byte 0 = the mode the ARM7 is in, byte 1 = the mode the ARM9 asks for.
+// The ARM7 looks at it at VBlank only. Two faults came from that (DSi 2026-12-25):
+// - A new join right after a failed one: "stop" and "connect" came in one frame, the ARM7 never saw the stop and kept the old error.
+// - Scan request seen before Wifi_AssocStatus() took the access point from the list: the ARM7 cleared the list. After a
+//   join a scan finds nothing (the radio still waits for the end of the old scan): "Searching" until a reboot.
+// So: ask for the stop, wait until the ARM7 is idle, then start the join and take the access point outside VBlank.
+extern volatile u8 *WifiData;
+#define WIFI_IDLE 2                      // WIFIMODE_NORMAL
+static bool join_wait, join_saved, radio_used;
+static int radio_rst;                    // frames until the radio goes on again (counted from the moment the ARM7 has it off)
+static uint32_t radio_t0;
+static void scan_now(void)               // a scan that finds networks also after a join: the radio is switched off and on first
+{
+    if (radio_used) { Wifi_DisableWifi(); radio_rst = 15; radio_t0 = tm_ms(); radio_used = false; }
+    else if (!radio_rst) Wifi_ScanMode();
+}
+static void join_start(bool saved) { join_saved = saved; join_wait = true; scan_start_ms = tm_ms(); }
+static void join_now(void)
+{
+    while (REG_VCOUNT > 170) ;           // at most 6 ms, once for each join
+    if (join_saved) Wifi_AutoConnect(); else Wifi_ConnectSecureAP(&last_ap, cfg_pass, strlen(cfg_pass));
+    Wifi_AssocStatus();
+    join_wait = false; radio_used = true; scan_start_ms = tm_ms();
+}
 static void join_ap(void)
 {
     if (cfg_ip[0] && cfg_gw[0]) {
@@ -448,7 +489,7 @@ static void join_ap(void)
     } else {
         Wifi_SetIP(0, 0, 0, 0, 0);
     }
-    Wifi_ConnectSecureAP(&last_ap, cfg_pass, strlen(cfg_pass));
+    join_start(false);
 }
 
 #define CONNECT_TIMEOUT_MS 5000
@@ -598,6 +639,7 @@ static uint32_t retry_at;
 static void net_retry(const char *why)
 {
     assoc_fails++;
+    if (!cfg_host[0] && (ui_busy || assoc_fails >= 3)) { st = NS_FAILED; set_status("No connection"); BOOTLOG("NET", "state=failed reason=%s", why); return; }
     uint32_t wait = 5000u * (assoc_fails < 12 ? assoc_fails : 12);
     // wd_s / dead_s: the network watchdog state (DSi 2026-11-28: two rejoin
     // loops of hours without a watchdog restart; this shows why next time).
@@ -620,8 +662,9 @@ void net_set_quiet(bool on)
 void net_poll(void)
 {
     if (paused) return;
+    if (radio_rst && (!*WifiData || tm_ms() - radio_t0 > 9000) && !--radio_rst) { Wifi_EnableWifi(); Wifi_ScanMode(); }
     if (st == NS_LINKED) net_alive();
-    if (net_wd_ms && st != NS_OFF && (st != NS_FAILED || init_failed) && !quiet && tm_ms() - alive_ms > net_wd_ms) {
+    if (net_wd_ms && cfg_host[0] && st != NS_OFF && (st != NS_FAILED || init_failed) && !quiet && tm_ms() - alive_ms > net_wd_ms) {
         BOOTLOG("NET", "state=net_watchdog action=reboot dead_ms=%lu last_state=%d", (unsigned long)(tm_ms() - alive_ms), (int)st);
         net_reboot();                   // does not return
     }
@@ -637,7 +680,7 @@ void net_poll(void)
                 st = NS_ASSOC;
                 set_status("wifi connect");
             } else {
-                Wifi_ScanMode();
+                scan_now();
                 st = NS_SCAN;
             }
         }
@@ -675,10 +718,11 @@ void net_poll(void)
         if (cfg_ssid[0]) {
             if (!found) {
                 scan_fails++;
+                if (!cfg_host[0] && scan_fails >= 2) { st = NS_FAILED; set_status("No connection"); BOOTLOG("NET", "state=failed reason=ssid_not_found"); break; }
                 BOOTLOG("NET", "state=retry reason=ssid_not_found aps_seen=%d try=%d", n,
                         scan_fails);
                 snprintf(status_text, sizeof(status_text), "name not found, retry %d", scan_fails);
-                Wifi_ScanMode();
+                scan_now();
                 scan_start_ms = tm_ms();
                 break;
             }
@@ -688,7 +732,7 @@ void net_poll(void)
             BOOTLOG("NET", "state=assoc ssid=%s channel=%d security=%d scan_ms=%lu", cfg_ssid,
                     match.channel, match.security_type, (unsigned long)el);
         } else {
-            Wifi_AutoConnect();
+            join_start(true);
             BOOTLOG("NET", "state=assoc ssid=wfc_saved aps_seen=%d", n);
         }
         scan_start_ms = tm_ms();
@@ -697,6 +741,13 @@ void net_poll(void)
         break;
     }
     case NS_ASSOC: {
+        if (join_wait) {                 // a join that was stopped can need 5 s (the ARM7 computes its key)
+            if (radio_rst) break;
+            Wifi_DisconnectAP();
+            if (*WifiData == WIFI_IDLE) join_now();
+            else if (tm_ms() - scan_start_ms > 9000) { join_wait = false; have_ap = false; radio_used = true; net_retry("radio_busy"); }
+            break;
+        }
         int s = Wifi_AssocStatus();
         if (s == ASSOCSTATUS_ASSOCIATED) {
             struct in_addr gw, mask, d1, d2;
@@ -718,6 +769,7 @@ void net_poll(void)
                 cfg_ip[0] = 0;
                 net_reinit();
             }
+            if (s == ASSOCSTATUS_SEARCHING) have_ap = false;   // the list is empty: scan again
             net_retry("assoc_timeout");
         } else {
             snprintf(status_text, sizeof(status_text), "wifi: %s",
@@ -730,7 +782,7 @@ void net_poll(void)
             net_retry("ap_lost");   // the AP dropped us: join again
             break;
         }
-        if (tm_ms() >= next_try_ms)
+        if (cfg_host[0] && tm_ms() >= next_try_ms)   // no host.cfg: joined, nothing else to do (clock.c asks for the time)
             try_connect();
         break;
     case NS_CONNECTING:
@@ -781,6 +833,92 @@ void net_poll(void)
 }
 
 bool net_linked(void) { return st == NS_LINKED; }
+
+// ---- for the UI: status, the Wi-Fi screen ----
+bool net_dev(void) { return cfg_host[0] != 0; }
+int net_ui_state(void)                  // 0 off (nothing is shown), 1 not connected, 2 connected
+{
+    if (st == NS_OFF && !cfg_wifi_on) return 0;
+    if (!net_dev() && paused) return clock_state() == 1 ? 2 : 1;
+    return net_dev() ? (net_linked() ? 2 : 1) : net_online() ? 2 : 1;
+}
+const char *net_ui_text(void) { return net_dev() ? status_text : paused && clock_state() == 1 ? "Clock set" : net_online() ? "Connected" : st == NS_FAILED ? "No connection" : "Connecting..."; }
+const char *net_ui_ssid(void) { return !cfg_wifi_on ? "Off" : cfg_ssid[0] ? cfg_ssid : "DSi settings"; }
+
+bool net_joining(void) { return radio_rst || st == NS_SCAN || st == NS_ASSOC || st == NS_RETRY; }     // no long SD work now (it stopped the ARM7 in tests)
+// The player does nothing for a moment: Wi-Fi has done its work (the clock): radio off until the next start (battery; no radio next to SD reads).
+void net_user_idle(void)
+{
+    if (net_dev() || paused || ui_busy || !Wifi_CheckInit() || !(st == NS_FAILED || (net_online() && clock_state()))) return;
+    net_pause();
+    st = NS_OFF;
+}
+
+static Wifi_AccessPoint *ui_ap;         // the networks of the last scan (kept: after a failed join a new scan finds none)
+static int ui_nap;
+bool net_scan_open(void)                // false: the radio did not start
+{
+    ui_busy = true;
+    if (!radio_init()) return false;
+    if (paused) { Wifi_EnableWifi(); paused = false; }
+    if (!ui_ap) ui_ap = calloc(16, sizeof(*ui_ap));
+    net_close();
+    st = NS_OFF;
+    scan_now();
+    return ui_ap != NULL;
+}
+int net_scan_n(void)                    // networks found up to now, the strongest first
+{
+    for (int i = 0, n = Wifi_GetNumAP(); i < n && ui_ap; i++) {
+        Wifi_AccessPoint ap;
+        if (Wifi_GetAPData(i, &ap) != WIFI_RETURN_OK || !ap.ssid_len || ap.ssid_len > 32) continue;
+        int k = 0;
+        while (k < ui_nap && (ui_ap[k].ssid_len != ap.ssid_len || memcmp(ui_ap[k].ssid, ap.ssid, ap.ssid_len))) k++;
+        if (k < ui_nap) { if (ap.rssi > ui_ap[k].rssi) ui_ap[k] = ap; continue; }
+        if (ui_nap < 16) ui_ap[ui_nap++] = ap;
+    }
+    return ui_nap;
+}
+void net_scan_sort(void)
+{
+    for (int i = 1; i < ui_nap; i++) for (int k = i; k > 0 && ui_ap[k].rssi > ui_ap[k - 1].rssi; k--) { Wifi_AccessPoint a = ui_ap[k]; ui_ap[k] = ui_ap[k - 1]; ui_ap[k - 1] = a; }
+}
+void net_scan_get(int i, char *ssid, bool *locked)
+{
+    memcpy(ssid, ui_ap[i].ssid, ui_ap[i].ssid_len); ssid[ui_ap[i].ssid_len] = 0;
+    *locked = ui_ap[i].security_type != AP_SECURITY_OPEN;
+}
+void net_join(int i, const char *pass)  // i: a network of the scan, -1: the settings saved in the DSi
+{
+    ui_busy = true; assoc_fails = scan_fails = 0; cfg_ip[0] = 0;
+    cfg_ssid[0] = cfg_pass[0] = 0; have_ap = false;
+    scan_start_ms = tm_ms();
+    if (i >= 0) {
+        bool lk; net_scan_get(i, cfg_ssid, &lk);
+        snprintf(cfg_pass, sizeof(cfg_pass), "%s", pass);
+        last_ap = ui_ap[i]; have_ap = true;
+        join_ap();
+    } else join_start(true);
+    st = NS_ASSOC;
+}
+bool net_join_failed(void) { return st == NS_FAILED || st == NS_RETRY; }
+static void put(FILE *f, const char *k, const char *v) { if (v[0]) fprintf(f, "%s=%s\n", k, v); }
+void net_scan_close(bool on, bool save) // leave the Wi-Fi screen; save: write wifi.cfg
+{
+    ui_busy = false;
+    if (save) {
+        cfg_wifi_on = on;
+        FILE *f = fopen(WIFI_CFG, "w");
+        if (f) {
+            fprintf(f, "wifi=%s\n", on ? "on" : "off");
+            put(f, "ssid", cfg_ssid); put(f, "pass", cfg_pass); put(f, "ip", cfg_ip); put(f, "gateway", cfg_gw); put(f, "dns", cfg_dns);
+            fclose(f);
+        }
+        BOOTLOG("NET", "wifi_setting=%s", on ? "on" : "off");
+    }
+    if (!cfg_wifi_on && !cfg_host[0]) { net_pause(); st = NS_OFF; return; }
+    if (!save) { cfg_wifi_on = false; load_cfg(); if (st == NS_OFF || st == NS_FAILED) { assoc_fails = scan_fails = 0; net_begin_scan(); } }
+}
 // Joined an access point (Internet may work even when the debug host is not reachable).
 bool net_online(void) { return st >= NS_CONNECT && st <= NS_LINKED && Wifi_AssocStatus() == ASSOCSTATUS_ASSOCIATED; }
 
@@ -802,7 +940,7 @@ void net_pause(void)
     if (paused || !Wifi_CheckInit()) return;
     net_close();
     Wifi_DisableWifi();
-    paused = true;
+    paused = true; radio_used = join_wait = false; radio_rst = 0;
     // The ARM7 needs a few frames to stop the radio (dswifi9.h: "a frame or
     // two"). SD access before that is the ARM7 freeze class (TEST_LOG 1k).
     for (int i = 0; i < 15; i++) { crash_main_beat++; swiWaitForVBlank(); }
@@ -839,3 +977,6 @@ void net_shutdown(void)
         BOOTLOG("NET", "state=shutdown");
     }
 }
+int net_scan_new(void) { return Wifi_GetNumAP(); }
+// UITEST 0: the network of wifi.cfg.
+void net_test_cfg(char *ssid, char *pass) { snprintf(ssid, 34, "%.33s", cfg_ssid); snprintf(pass, 65, "%.64s", cfg_pass); cfg_ssid[0] = cfg_pass[0] = 0; }

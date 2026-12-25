@@ -1,20 +1,22 @@
 # Changelog
 
-## 0.5.0 beta (not published yet)
-
-First public beta.
+## 0.5.0 (first public beta)
 
 **Game Boy Advance**
-- Much faster: the median of the 59-game test went from 45.5 to 84.7 fps. All results are still exact.
-- Sound fault corrected: in many games the left and right sound data could go out of step. This made a buzz (for example in the Sword of Mana title; hand test on the DSi: the buzz is gone).
-- The flickering line at the edge of the picture is gone in Donkey Kong Country 3 and GT Advance 2.
-- Games with a save no longer freeze when the game folder is large.
+- Much faster: most tested games now run at full speed.
+- Sound: the left and right channels no longer go out of step. This made a buzz in many games.
+- Picture: no more flickering line at the edge of the screen in several games.
+- A long folder of games no longer delays saving. This made some games freeze.
+- After you leave a game, the console restarts into OpenDSi, no matter how you started it (Unlaunch).
 
 **Nintendo DS**
-- Commercial DS games start from the SD card. OpenDSi prepares each game in memory on the console. You do not patch games on a computer.
-- DS games save to the SD card.
+- Commercial games start from the SD card and save to it. OpenDSi prepares each game on the console: no patching on a computer.
+
+**Menu**
+- New, clearer look. It moves at 60 frames per second, also in long game lists.
+- First setup: makes the folders, asks for your region, tests the SD card and offers Wi-Fi.
+- Settings: volume, brightness, Wi-Fi with an on-screen keyboard, region with automatic summer time, SD card test.
 
 **System**
-- The SD card driver does not wait forever after a lost event, and it repeats a read or write that failed.
-- The fast mode is removed. OpenDSi is always exact.
-- The package has no network settings and no test programs. Wi-Fi is off.
+- The SD card driver repeats a failed read or write and never waits forever.
+- Wi-Fi is off until you turn it on.

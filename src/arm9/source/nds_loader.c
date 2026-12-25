@@ -483,6 +483,7 @@ static bool card_stage(FILE *f, const char *path, uint32_t fsize, const ndsinfo_
     if (!(np.found & NP_IDLE)) { fail(r, "card", "arm7_idle_not_found"); return false; }
     t0 = tm_ms();
     memset(SH, 0, sizeof *SH); memset((void *)CARD_MAP, 0, 8192); memset((void *)CARD_W9, 0, 0x8000);
+    { extern void ui_restart_block(uint16_t *b); *(uint32_t *)CARD_BOOT = 0; ui_restart_block((uint16_t *)CARD_BOOT); }
     if (!fat_open()) { fail(r, "card", "sd_format_not_known"); return false; }
     if (nds_test_frames ? !card_test_file(r) : !card_save(path, r)) return false;
     if (!nds_test_frames || !strcmp(nds_test_name, "rec")) card_rec_file();   // "NDSTEST n rec": a test run with the record, without the picture

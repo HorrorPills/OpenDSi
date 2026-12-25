@@ -27,9 +27,9 @@
   <text x="894" y="200" text-anchor="middle" font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="18" fill="#5B6E74">made from scratch.</text>
   <rect x="1030" y="6" width="236" height="258" rx="22" fill="#F5FCFE" stroke="#CAEDF3" stroke-width="2.5"/>
   <circle cx="1148" cy="64" r="34" fill="#31B1D5"/>
-  <path d="M1142 44 h12 v12 l12 20 a3 3 0 0 1 -2.6 4.5 h-30.8 a3 3 0 0 1 -2.6 -4.5 l12 -20 z" fill="#FFFFFF"/><path d="M1136 70 h24 l5 9 a2 2 0 0 1 -1.7 3 h-30.6 a2 2 0 0 1 -1.7 -3 z" fill="#31B1D5" opacity="0.45"/><rect x="1140" y="42" width="16" height="3" rx="1.5" fill="#FFFFFF"/>
-  <text x="1148" y="142" text-anchor="middle" font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#3D3D3D">Science-backed</text>
-  <text x="1148" y="176" text-anchor="middle" font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="18" fill="#5B6E74">Built on the latest</text>
-  <text x="1148" y="200" text-anchor="middle" font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="18" fill="#5B6E74">research papers on</text>
-  <text x="1148" y="224" text-anchor="middle" font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="18" fill="#5B6E74">ARM code translation.</text>
+  <rect x="1130" y="44" width="36" height="42" rx="5" fill="#FFFFFF"/><path d="M1148 52 v18 M1140 63 l8 8 l8 -8" stroke="#31B1D5" stroke-width="4.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M1139 78 h18" stroke="#31B1D5" stroke-width="4" stroke-linecap="round"/>
+  <text x="1148" y="142" text-anchor="middle" font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#3D3D3D">Plug and play</text>
+  <text x="1148" y="176" text-anchor="middle" font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="18" fill="#5B6E74">Copy your games to</text>
+  <text x="1148" y="200" text-anchor="middle" font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="18" fill="#5B6E74">the SD card. No</text>
+  <text x="1148" y="224" text-anchor="middle" font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="18" fill="#5B6E74">patching on a PC.</text>
 </svg>

@@ -10,6 +10,7 @@
 #define CARD_ENG7_LD 0x02FA0000u           // the loader puts it here; the start stub (boot7.s) copies it
 #define CARD_ENG7_N  0x4000u
 #define CARD_SH      0x02FB0000u
+#define CARD_BOOT    0x02FB7C00u           // 1 KB for 02000800h at the restart: Unlaunch starts OpenDSi again (ui_setup.h restart_block)
 #define CARD_MAP     0x02FB8000u           // uint16_t [4096]: ROM block (32 KB) -> slot + 1
 #define CARD_SLOTS_A 120u                  // 02400000h-027BFFFFh
 #define CARD_SLOTS_B 224u                  // 02800000h-02EFFFFFh
@@ -28,6 +29,7 @@ typedef struct {
     uint32_t log_exts, pad[7]; cardext_t log[8];                       // the loader writes: the player's run is recorded into this file (0: no record)
     volatile uint32_t fin, p4[7];                                            // ARM7 writes: how many sectors of the request before "cur" were read
 } cardsh_t;
+_Static_assert(sizeof(cardsh_t) <= CARD_BOOT - CARD_SH, "CARD_BOOT");
 #define SH ((cardsh_t *)CARD_SH)
 #define CARD_TRACE   0x02FC0000u           // test: {file sector, start time, end time, -} per request (time: VBlanks * 263 + line), 2048 entries
 #define CARD_SPILOG  0x02FC8000u           // test: {bytes sent, bytes read, width, first 8 bytes} per save chip command, 2048 entries of 16 bytes
