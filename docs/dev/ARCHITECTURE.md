@@ -142,14 +142,23 @@ checked against reference runs of many games before it is used.
 **Code layout.** The DSi has very small caches, so the place of hot code in memory changes the speed. The linker script
 `src/arm9/ld/odsi_arm9.ld` gives hot functions fixed places. Large changes can need new places.
 
-**Research.** Methods from these papers are in the translator:
+<a id="research"></a>
+**Research.** Each paper describes a method that OpenDSi uses. The code is our own; a paper can use the method in another way or on other hardware.
 
 | Method in OpenDSi | Paper |
 |---|---|
+| GBA condition flags live in the ARM9 condition flags, also across linked blocks | Yen et al.: [RISCing It All: Accelerating Binary Translation Using Software-Only Validated Flag Speculation](https://doi.org/10.1109/tmc.2026.3718184), 2026 |
+| Two levels: an interpreter and a fast translator with a switch between them; fixed registers for the state; one-entry inline caches at computed jumps | Xu, Kjølstad: [Deegen: A JIT-Capable VM Generator for Dynamic Languages](https://doi.org/10.1145/3798246), 2026 |
+| A standard library routine of the guest (the mixer of the usual GBA sound engine) runs as a native version | Tan et al.: [Practical and Efficient x86-64 Emulation on RISC-V](https://doi.org/10.1145/3767295.3803574), 2026 |
+| Fewer switches from translated code to helper functions; registers and flags stay in place in the memory stubs | Jiang et al.: [A System-Level Dynamic Binary Translator Using Automatically-Learned Translation Rules](https://doi.org/10.1109/cgo57630.2024.10444850), 2024 |
+| Work of earlier runs is used again: the list of translated blocks of each game is kept on the SD card and grows | Lin et al.: [Efficient Dynamic Binary Translation with Accumulative Persistent Code Caching](https://doi.org/10.1109/icpads56603.2022.00066), 2023 |
+| Measured hot functions get their place in memory at link time | Shen et al.: [Propeller: A Profile Guided, Relinking Optimizer for Warehouse-Scale Applications](https://doi.org/10.1145/3575693.3575727), 2023 |
 | Code memory in parts: hot blocks and their helpers stay in reach of one direct branch (±32 MB), small veneers do the rest; a changed branch is written back and removed from the instruction cache | Hartley, Zakkak, Nisbet, Kotselidis, Luján: [Just-In-Time Compilation on ARM—A Closer Look at Call-Site Code Consistency](https://doi.org/10.1145/3546568), 2022 |
+| The interpreter is the reference for the translator: both must give the same result | Polito, Ducasse, Tesone: [Interpreter-Guided Differential JIT Compiler Unit Testing](https://doi.org/10.1145/3519939.3523457), 2022 |
+| Translated code in levels by heat: main RAM, then NWRAM, then ITCM | Deng, Gao, Yan, Zou: [Research on CodeCache Management Strategy Based on Code Heat in Dynamic Binary Translator](https://doi.org/10.1109/qrs-c.2018.00117), 2018 |
 | Hash tables from the target of a computed jump to its translated code | d'Antras, Gorgovan, Garside, Luján: [Optimizing Indirect Branches in Dynamic Binary Translators](https://doi.org/10.1145/2866573), 2016 |
-| The most used blocks move to the small fast memories (ITCM, NWRAM) | Baiocchi, Childers, Davidson, Hiser: [Enabling dynamic binary translation in embedded systems with scratchpad memory](https://doi.org/10.1145/2362336.2399178), 2012 |
-| Code memory with a fixed size; the oldest part is removed in one large piece | Hazelwood, Smith: [Managing bounded code caches in dynamic binary optimization systems](https://doi.org/10.1145/1162690.1162692), 2006 |
+| The most used blocks move to the small fast memories (ITCM, NWRAM) | Baiocchi, Childers, Davidson, Hiser: [Enabling Dynamic Binary Translation in Embedded Systems with Scratchpad Memory](https://doi.org/10.1145/2362336.2399178), 2012 |
+| Code memory with a fixed size; the oldest part is removed in one large piece | Hazelwood, Smith: [Managing Bounded Code Caches in Dynamic Binary Optimization Systems](https://doi.org/10.1145/1162690.1162692), 2006 |
 
 ### 6.3 Frontend (src/arm9/source: gba_run.c, gba_video.c, gba_audio.c)
 

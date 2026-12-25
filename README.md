@@ -31,7 +31,7 @@ To leave a game, hold **L + R + START + SELECT**.
 
 - **GBA games run as DSi code.** OpenDSi translates the game to native DSi code while you play, and uses the full 133 MHz of the DSi.
 - **All in one program.** The menu, the GBA engine and the DS loader are one file, smaller than 1 MB.
-- **Based on research.** The translator uses methods from papers on code translation: [busy code within one jump](https://doi.org/10.1145/3546568), [fast jumps on ARM](https://doi.org/10.1145/2866573), [the busiest code in the fastest memory](https://doi.org/10.1145/2362336.2399178) and [a small code cache](https://doi.org/10.1145/1162690.1162692).
+- **Based on research.** The translator uses methods from 20 years of research, for example [flags that stay in the CPU](https://doi.org/10.1109/tmc.2026.3718184) (2026), [saved work for the next start](https://doi.org/10.1109/icpads56603.2022.00066) (2023) and [busy code within one jump](https://doi.org/10.1145/3546568) (2022). [All papers](docs/dev/ARCHITECTURE.md#research)
 - **Loads faster than a cartridge.** DS games typically load about 2× faster from the SD card.
 - **Your games by Wi-Fi.** Open Upload on the DSi to add, rename, delete and back up games and saves in your browser. The SD card stays in the console.
 - **Nothing to patch.** OpenDSi has its own GBA BIOS functions and prepares DS games in memory. You need no BIOS file, and your game files do not change.
