@@ -25,60 +25,60 @@ The DSi has no slot for GBA games, so OpenDSi plays them in software. Your progr
 
 ## How well does it run?
 
-Measured on a real DSi, in **exact mode** (the full GBA CPU, bit-for-bit the same result as a reference run).
-Test library: 59 GBA games, each played from the same saved moment. Above 60 fps = full speed with time to spare.
+> **This is the first public beta.** It was tested on **one** Nintendo DSi. Your reports help: see [Known issues](#known-issues).
 
-| 59-game library (build `cfea3e1`, 16 Dec 2026) | Result |
-|---|---|
-| Exact (bit-for-bit) | **59 / 59** |
-| Median | **45.5 fps** |
-| Mean | **51.9 fps** |
-| Full speed (60 fps or more) | **16 games** |
-| 45 fps or more | 30 games |
-| 30 fps or more | 49 games |
+### Game Boy Advance
 
-Some games from the library:
+Measured on a real DSi in **exact mode**: each result is the same, bit for bit, as the reference run on a computer.
+The test has 59 games, each played from the same saved moment. The speed limit is off, so a number above 60 is spare speed.
 
-| Game | fps | |
+| 59-game test | 16 Dec 2026 | Beta |
 |---|---|---|
-| Iridion 3D | 101.7 | ✅ Full speed |
-| Rayman Advance + Rayman 3 | 76.7 | ✅ Full speed |
-| Mario Golf: Advance Tour | 73.7 | ✅ Full speed |
-| WarioWare, Inc. | 72.5 | ✅ Full speed |
-| Crash Bandicoot XS / 2 | 71.4 / 67.7 | ✅ Full speed |
-| Eragon | 67.9 | ✅ Full speed |
-| Spider-Man 3 | 59.7 | ✅ Almost |
-| Mortal Kombat: Deadly Alliance | 57.7 | 🛠️ Close |
-| Mega Man Zero 4 | 45.6 | 🛠️ In progress |
-| Mario Kart: Super Circuit | 41.1 | 🛠️ In progress |
-| Donkey Kong Country 2 | 40.8 | 🛠️ In progress |
-| Super Mario World (SMA2) | 32.2 | 🛠️ In progress |
-| Doom II | 18.2 | 🛠️ In progress |
+| Exact | 59 / 59 | **59 / 59** |
+| Median speed | 45.5 fps | **85.9 fps** |
+| Games at 60 fps or more | 16 | **54** |
 
-Romhacks and RPGs, measured earlier (build v86, 1 Dec 2026, not yet measured again): Pokémon FireRed 96 fps,
-Pokémon Lazarus 82, Mother 3 76, Fire Emblem: The Sacred Stones 66, Fire Emblem: The Binding Blade 62,
-Advance Wars 2 47, Golden Sun: The Lost Age 39.
+| Game | 16 Dec 2026 | Beta | |
+|---|---|---|---|
+| Mega Man Zero 4 | 45.6 fps | **81.5 fps** | ✅ Full speed |
+| Mario Kart: Super Circuit | 41.1 fps | **68.4 fps** | ✅ Full speed |
+| Donkey Kong Country 2 | 40.8 fps | **83.2 fps** | ✅ Full speed |
+| Super Mario World (SMA2) | 32.2 fps | **68.5 fps** | ✅ Full speed |
+| Doom II | 18.2 fps | **45.4 fps** | 🛠️ Slow in large rooms |
 
-**Nintendo DS:** homebrew `.nds` games start and run ✅. Commercial DS games: 🛠️ in progress.
+In a cycle model of the DSi, 372 of 410 GBA files ran at full speed in all measured scenes. The others have slower scenes.
+All games: [COMPATIBILITY.md](COMPATIBILITY.md).
 
-OpenDSi is still in development. It gets faster every week. Full history: [TEST_LOG.md](TEST_LOG.md).
+### Nintendo DS
+
+DS games run directly on the DSi's own processor. **400 commercial DS games started and ran** on our test console.
+Only a few of them were played for longer (for example Mario Kart DS, Super Mario 64 DS and Yoshi Touch & Go).
+OpenDSi prepares each game in memory on the console: you never patch a game on a computer. Homebrew `.nds` files start too.
+
+## Known issues
+
+- **Slow scenes:** Doom II (large rooms), Need for Speed, Madden 2002, Star Wars: The New Droid Army, Corvette and Super Monkey Ball Jr. can be slower than 60 fps.
+  The sound of a GBA game can crackle when its speed is below 60 fps.
+- **Rare freeze:** we saw one freeze in our tests and did not find the cause. Hold the power button to turn the DSi off.
+- **DS games:** film scenes, long play and multiplayer are not fully tested.
+- **Hardware:** the DSi XL and 3DS family are not tested.
+- **Make a copy of your save files** (`.sav`) before you use the beta.
+
+**Report a problem:** open an [issue](https://github.com/HorrorPills/OpenDSi/issues). Write the name of the game, what you did, what you saw and your console model.
+If there is a file `/OpenDSi/logs/CRASH.LOG` on the SD card, add it. Do not add game files.
 
 ## Get started
 
-1. Copy the `dist/sd/` folder to your DSi's SD card.
+You need a DSi that can start homebrew from the SD card (we test with Unlaunch).
+
+1. Download the beta package and copy its contents to your DSi's SD card.
 2. Put your own games in `/roms/gba` and `/roms/nds` (subfolders are fine).
 3. Start OpenDSi on the DSi. Pick **GBA**, **NDS** or **SD Card** on the home screen, then a game.
    To leave a GBA game, press **L + R + START + SELECT**.
 
 GBA progress is saved next to the game as a `.sav` file.
 
-> The `dist/sd/OpenDSi.nds` build is the newest one, with the new UI (dev `e1e5abc`). Its GBA core is the verified
-> 59/59 core above plus one small speed-up that was exact in the simulator on all 59 games; the full 59-game DSi run
-> on this build is still to come.
-
-**Wi-Fi (optional):** write your network in `/OpenDSi/wifi.cfg` (`ssid=`, `pass=`), or leave it empty to use the
-DSi's own Wi-Fi settings. With Wi-Fi, the clock is set from the Internet at each boot (time zone: Central Europe
-by default; `/OpenDSi/clock.cfg` with `tz=<minutes from UTC> dst=<eu|none>` changes it; automatic time zones are planned).
+**Clock:** OpenDSi shows the time of your DSi. **Wi-Fi is off** in the beta: OpenDSi does not connect to anything.
 
 > OpenDSi does not include any games. Use copies of games that you own.
 
@@ -98,7 +98,8 @@ by default; `/OpenDSi/clock.cfg` with `tz=<minutes from UTC> dst=<eu|none>` chan
 
 ```sh
 source env.sh
-cd src && make        # makes OpenDSi.nds
+third_party/dswifi_ipv4/build.sh   # one time: the Wi-Fi library
+cd src && make                      # makes OpenDSi.nds
 ```
 
 **Clean-room:** our own code, no code from GBARunner2/3, TWiLight Menu++, nds-bootstrap, hiyaCFW, mGBA or other emulators.

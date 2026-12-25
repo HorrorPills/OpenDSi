@@ -2,7 +2,7 @@
 
 Device: Nintendo DSi, Unlaunch, DSi mode (`SCFG_EXT9=8307b100`).
 Network: "<home network>", 2.4 GHz channel 3, WPA2 (security=3), RSSI -49 to -52 dBm.
-Mac: 192.168.100.32, link port 7777. DSi: 192.168.100.34.
+Mac: 192.168.1.2, link port 7777. DSi: 192.168.1.3.
 Emulator: melonDS 1.1, DS mode, DLDI folder sync, slirp (host 10.64.0.1).
 Raw logs: `device_logs/` (not in git).
 

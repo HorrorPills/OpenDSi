@@ -3,6 +3,7 @@
 #include <nds.h>
 #include <fat.h>
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,13 @@ static int n_entries, cursor, scroll;
 static char cwd[256] = "/";
 static char message[160] = "";
 static char pending_run[256] = "";
+static bool launch_from_file;          // run_file from the launch request at boot: never restart again
+// NDS launch request path: absolute, .nds, < 250 bytes, no CR or LF (writer and reader, review #691)
+static bool has_ext(const char *n, const char *ext);
+static bool launch_path_ok(const char *p)
+{
+    return p[0] == '/' && strlen(p) < 250 && !strpbrk(p, "\r\n") && has_ext(p, ".nds");
+}
 
 // ---------------------------------------------------------------- util --
 
@@ -197,9 +205,17 @@ static const bool play_wifi_off = true;     // release: radio off while a game r
 // SD-heavy work: no Wi-Fi join meanwhile (see net_set_quiet).
 static void run_gba(const char *path, bool examine_only, uint32_t frames)
 {
+    // CRASH.LOG CONTEXT: the game is named before open, scan and save setup,
+    // and cleared on return (a later fault must not name this game). A long
+    // path keeps its tail (the file name).
+    size_t n = strlen(path);
+    snprintf(crash_rom, sizeof(crash_rom), "%s", n >= sizeof(crash_rom) ? path + n - (sizeof(crash_rom) - 1) : path);
     net_set_quiet(true);
     run_gba_inner(path, examine_only, frames);
     net_set_quiet(false);
+    { extern void sd_note(void); sd_note(); }           // T210
+    crash_rom[0] = 0;
+    crash_stage = "menu";                               // a later fault is not "gba_run" (DSi test 2026-12-20)
 }
 
 // Autorun AFTERRUN REBOOT (test benches): after a GBAPROBE run the logs are
@@ -226,6 +242,7 @@ static char (*autorun_lines)[256];
 static int autorun_n;
 static bool pcwin_auto;                                  // PCWIN AUTO (autorun)
 static bool shots_auto;                  // autorun SHOTS AUTO
+static bool batch_play;                  // autorun BATCHPLAY ON: batch items run in play mode, saves off (start test as the owner plays)
 static void batch_result(const char *path, const gba_run_result_t *r)
 {
     FILE *f = fopen(BATCH_OUT, "a");
@@ -267,8 +284,8 @@ static void batch_result(const char *path, const gba_run_result_t *r)
         char sp[48];
         mkdir(ODSI_DIR "/shots", 0777);
         snprintf(sp, sizeof(sp), ODSI_DIR "/shots/b%03d.bmp", batch_idx);
-        bool gbav_shot(const char *path);
-        gbav_shot(sp);
+        bool gbav_shot(const char *path), gbav_shot_put(const char *path);
+        if (!gbav_shot_put(sp)) gbav_shot(sp);          // the frame grabbed at the run end (per-line DMA on), else now
     }
 #ifndef ODSI_NOPCS
     // Full PC histograms per ROM (batchpcs.txt; src/tools/profagg.py splits them
@@ -499,7 +516,13 @@ static void run_gba_inner(const char *path, bool examine_only, uint32_t frames)
         set_msg("Run the GBA core. Push B to stop.");
         draw_top();
         if (play_wifi_off) net_pause();                 // no Wi-Fi next to SD reads (ARM7 freeze class)
-        ok = gba_run_probe(path, frames, st, &r);
+        if (batch_play) {                               // BATCHPLAY ON: play mode (pacing, sound, DSi clock), never a save write
+            bool ns = gba_no_save;
+            gba_no_save = true;
+            ok = gba_play(path, st, frames, &r);
+            gba_no_save = ns;
+        } else
+            ok = gba_run_probe(path, frames, st, &r);
         if (batch_idx >= 0) batch_result(path, &r);
         if (batch_loop) return;                         // BATCH1: radio stays off, next ROM in this boot
         if (afterrun_reboot) afterrun_restart(ok);      // test runs: restart, no radio rejoin (does not return)
@@ -529,6 +552,26 @@ static void run_file(const char *path, bool examine_only)
         return;
     }
     nds_result_t r;
+    struct stat lst;
+    if (!examine_only && !launch_from_file && launch_path_ok(path) && nds_heap_blocks_stage()) {
+        // A GBA game used the memory that the NDS stage needs (2026-12-20,
+        // Astra #659): restart and start the NDS before the menu and Wi-Fi.
+        // Only if no request file exists (ENOENT; any other stat error: no write).
+        errno = 0;
+        bool none = stat(ODSI_LAUNCH, &lst) != 0 && errno == ENOENT;
+        bool ok = false;
+        if (none) {
+            FILE *lf = fopen(ODSI_LAUNCH, "w");
+            ok = lf && fprintf(lf, "%s\n%s\nEND\n", ODSI_LAUNCH_TAG, path) > 0;
+            if (lf) ok = fclose(lf) == 0 && ok;
+        }
+        BOOTLOG("NDS_RELAUNCH", "path=%s none=%d write_ok=%d", path, none, ok);
+        if (ok) {
+            set_msg("Restart to start the game. Wait.");
+            draw_top();
+            afterrun_restart(true);                   // does not return
+        }
+    }
     set_msg(examine_only ? "Examine the file. Wait." : "Load the file. Wait.");
     draw_top();
     bool ok = nds_boot(path, examine_only, &r);
@@ -620,6 +663,7 @@ static void autorun_one(const char *line)
     message[0] = 0;                                     // v150a: a known knob that sets no message logged the last unknown line's error
     if (!strncmp(line, "RUN ", 4))
         run_file(line + 4, false);
+    else if (!strncmp(line, "NDSTEST ", 8)) { extern uint32_t nds_test_frames; extern char nds_test_name[24]; char *e; nds_test_frames = strtoul(line + 8, &e, 10); while (*e == ' ') e++; snprintf(nds_test_name, 24, "%s", e); }   // DS card game: picture + restart after n frames, no save files
     else if (!strncmp(line, "EXAMINE ", 8))
         run_file(line + 8, true);
 #ifdef ODSI_DEV
@@ -696,6 +740,14 @@ static void autorun_one(const char *line)
     else if (!strcmp(line, "XLNOXLT")) { extern u32 gba_xlnoxlt; gba_xlnoxlt = 1; }           // A/B: ARM->Thumb link off
     else if (!strcmp(line, "XLNOVRNGL")) { extern u32 gba_xlnovrng; gba_xlnovrng = 1; }   // A/B: loads only
     else if (!strcmp(line, "XLNOVRNGS")) { extern u32 gba_xlnovrng; gba_xlnovrng = 2; }   // A/B: stores only
+    else if (!strcmp(line, "XLNOVBLA")) {                // A/B: the ARM VBlank wait form native, no ARM VBlank skip (before T62)
+        extern u32 gba_xlnovbla, gba_spin_novbla;
+        gba_xlnovbla = gba_spin_novbla = 1;
+    }
+    else if (!strcmp(line, "XLNOIDLE")) {                // A/B: the Thumb idle counter form native, no idle skip (before T66)
+        extern u32 gba_xlnoidle, gba_spin_noidle;
+        gba_xlnoidle = gba_spin_noidle = 1;
+    }
     else if (!strcmp(line, "XLNOAREGC")) {               // A/B: ARM polling loops with a register compare interpreted (v110-v112)
         extern u32 gba_xlnoaregc;
         gba_xlnoaregc = 1;
@@ -732,6 +784,7 @@ static void autorun_one(const char *line)
     else if (!strcmp(line, "XLNODMAX")) { extern u32 gba_xlnodmax; gba_xlnodmax = 1; }       // A/B: immediate DMA starts leave native code (v146c)
     else if (!strcmp(line, "XLDTOLD")) { extern u32 gba_xldtold; gba_xldtold = 1; }   // A/B: dtab index before v151k
     else if (!strcmp(line, "XLMSROLD")) { extern u32 gba_xlmsrold; gba_xlmsrold = 1; }   // A/B: MSR CPSR always leaves tagged (before v151p)
+    else if (!strcmp(line, "XLDMAGOOLD")) { extern u32 gba_xldmago_old; gba_xldmago_old = 1; }   // A/B: T79 off (the old route)
     else if (!strcmp(line, "XLDMAARMOLD")) { extern u32 gba_xldmaarm_old; gba_xldmaarm_old = 1; }   // A/B: before v151t
     else if (!strcmp(line, "XLIRQRETOLD")) { extern u32 gba_xlirqret_old; gba_xlirqret_old = 1; }   // A/B: before v151u
     else if (!strcmp(line, "XLSWIOLD")) { extern u32 gba_xlswiold; gba_xlswiold = 1; }   // A/B: before v153a
@@ -892,8 +945,6 @@ static void autorun_one(const char *line)
         gba_romslots = (u32)atoi(line + 9);
     }
     else if (!strcmp(line, "NOTSKIP")) {                 // A/B: timer delay loops run every pass
-        extern u32 gba_spin_notimer;
-        gba_spin_notimer = 1;
     }
     else if (!strcmp(line, "XLNORESUME")) {              // A/B: no native resume after a break
         extern u32 gba_jit_noresume;
@@ -1089,8 +1140,6 @@ static void autorun_one(const char *line)
     }
     else if (!strcmp(line, "MEMHASH"))
         gba_memhash = true;
-    else if (!strcmp(line, "NOSAVE"))
-        gba_no_save = true;
     else if (!strncmp(line, "CRASHAT ", 8)) {            // DEV test: a data abort in the frame callback of GBA frame n
         extern u32 gba_crash_at;
         gba_crash_at = (u32)atoi(line + 8);
@@ -1100,19 +1149,30 @@ static void autorun_one(const char *line)
         snprintf(sh, sizeof(sh), ",%s,", line + 6);
         gba_shot_frames = sh;
     }
-    else if (!strncmp(line, "GBAPLAY ", 8)) {         // GBAPLAY <frames> <path>
-        char *sp = strchr(line + 8, ' ');
-        if (sp) {
-            play_frames = (uint32_t)atoi(line + 8);
-            run_gba(sp + 1, false, 0);
-            play_frames = 0xFFFFFFFF;
-        }
-    }
     else if (!strcmp(line, "JITA OFF"))
         gba_jita_on = false;
     else if (!strcmp(line, "JITA ON"))
         gba_jita_on = true;
 #endif
+    // Release too (test copies of release builds: play-mode timing, and never the player's .sav).
+    else if (!strncmp(line, "XLLIST ", 7)) { extern bool gba_xllist_off; gba_xllist_off = !strcmp(line + 7, "OFF"); }   // T176
+    else if (!strcmp(line, "NOSAVE"))
+        gba_no_save = true;
+    else if (!strncmp(line, "GBAPLAY ", 8)) {         // GBAPLAY <frames> <path>
+        char *sp = strchr(line + 8, ' ');
+        if (sp) {
+            play_frames = (uint32_t)atoi(line + 8);
+#ifndef ODSI_DEV
+            bool ns = gba_no_save;
+            gba_no_save = true;         // release: a test play run never writes the player's .sav (Astra #938)
+#endif
+            run_gba(sp + 1, false, 0);
+#ifndef ODSI_DEV
+            gba_no_save = ns;
+#endif
+            play_frames = 0xFFFFFFFF;
+        }
+    }
     else if (!strcmp(line, "FAST ON") || !strcmp(line, "FAST OFF")) { }   // fast mode removed (2026-12-13): ignored
     else if (!strncmp(line, "HEAPOFF ", 8)) {           // v148l: heap placement A/B (one binary): arena,table,cache offsets
         extern u32 gba_heapoff[3];
@@ -1139,9 +1199,13 @@ static void autorun_one(const char *line)
         gbav_shotmode = (u32)atoi(line + 9);
     }
     else if (!strncmp(line, "GOV ", 4)) { }             // fast mode removed (2026-12-13): ignored
+    else if (!strcmp(line, "BATCHPLAY ON"))             // batch items in play mode (release too; saves always off)
+        batch_play = true;
     else if (!strcmp(line, "SHOTS AUTO")) {             // batch: a screenshot of each ROM after its run (release too)
         bool gbav_shot_prep(void);
         shots_auto = gbav_shot_prep();
+        extern bool gba_endshot;
+        gba_endshot = shots_auto;
     }
     else if (!strcmp(line, "AFTERRUN REBOOT"))          // test runs: restart after GBAPROBE (no radio rejoin); release too
         afterrun_reboot = true;
@@ -1172,6 +1236,7 @@ static void autorun_one(const char *line)
     }
     else if (!strcmp(line, "LNNEW")) { extern uint32_t gbav_lnold; gbav_lnold = 0; }          // A/B: v144 incremental line tables
     else if (!strcmp(line, "LNOLD")) { extern uint32_t gbav_lnold; gbav_lnold = 1; }          // A/B: v143 line tables only
+    else if (!strncmp(line, "VFLIP ", 6)) { extern uint32_t gbav_vflip; gbav_vflip = (uint32_t)atoi(line + 6); }   // A/B T51: VRAM double buffer (1 on)
     else if (!strcmp(line, "DISPOFF")) { extern uint32_t gba_dmadisp_off; gba_dmadisp_off = 1; } // A/B: display DMA off only
     else if (!strncmp(line, "MEASURE ", 8))            // fps from GBA frame n (release too)
         gba_measure_from = (uint32_t)atoi(line + 8);
@@ -1241,6 +1306,7 @@ static void autorun_one(const char *line)
         crash_test_hang_fs();
     else if (!strcmp(line, "CRASH hardhang"))          // IRQs off: only the ARM7 watchdog can restart
         crash_test_hard_hang();
+    else if (({ extern bool box_cmd(const char *); box_cmd(line); })) {}          // T209, T210: CRASH nested, SDLOSE n
     else if (!strcmp(line, "CRASH wd7probe"))          // ARM7 watchdog trigger test (no real hang)
         crash_test_wd7_probe();
     else if (!strncmp(line, "NETWD ", 6)) {            // network watchdog timeout in s (0 = off; test)
@@ -1257,7 +1323,7 @@ static void autorun_one(const char *line)
     BOOTLOG("AUTORUN_RESULT", "cmd=\"%s\" msg=\"%s\"", line, flat[0] ? flat : "ok");
 }
 
-static void autorun(void)
+__attribute__((noinline)) static void autorun(void)   // noinline: its locals stay off main's frame (DTCM stack under a run)
 {
     const char *p = ODSI_DIR "/autorun.txt";
     FILE *f = fopen(p, "r");
@@ -1385,7 +1451,7 @@ static int settings_ui(void)
 // The UI (ui.c): home, browser, settings. Returns only when Wi-Fi has a job (pending_run).
 static void tools_menu(void);
 static bool ui_hook(void) { return pending_run[0] != 0; }
-static void go_home(bool intro)
+__attribute__((noinline)) static void go_home(bool intro)   // noinline: its locals stay off main's frame (DTCM stack under a run)
 {
     ui_poll_hook = ui_hook;
     for (;;) {
@@ -1467,6 +1533,34 @@ int main(int argc, char **argv)
             (unsigned long)(uintptr_t)getHeapStart(), (unsigned long)heap_lim0,
             (unsigned long)(uintptr_t)getHeapLimit(), (unsigned long)ODSI_MBOX_ADDR, heap_rc);
 
+    { extern void crash_box_init(void); crash_box_init(); }   // T209: the last session's black box
+    if (sd) {                       // one-shot NDS start after a restart (run_file: heap of a GBA run)
+        FILE *lf = fopen(ODSI_LAUNCH, "r");
+        if (lf) {
+            // Record: tag line, path line, END line, end of file. Check all of it
+            // first; an invalid or unknown file stays (it is never started).
+            static char tag[32], lp[256], end[8], more[4];   // static: not on the DTCM stack under a run
+            tag[0] = lp[0] = end[0] = more[0] = 0;
+            bool got = fgets(tag, sizeof(tag), lf) && fgets(lp, sizeof(lp), lf) && fgets(end, sizeof(end), lf);
+            bool eof = !fgets(more, sizeof(more), lf) && feof(lf) && !ferror(lf);   // a read error is not EOF
+            fclose(lf);
+            size_t k = strlen(lp);
+            bool valid = got && eof && !strcmp(tag, ODSI_LAUNCH_TAG "\n") && !strcmp(end, "END\n")
+                         && k > 1 && lp[k - 1] == '\n';
+            if (valid) lp[--k] = 0;
+            valid = valid && launch_path_ok(lp);
+            bool gone = valid && remove(ODSI_LAUNCH) == 0;   // before the start: a failed start must not loop
+            BOOTLOG("NDS_LAUNCH_FILE", "valid=%d removed=%d path=%s", valid, gone, valid ? lp : "-");
+            if (gone) {
+                crash_stage = "menu";
+                launch_from_file = true;    // no second restart (Astra #678)
+                tm_defer(false);            // write the boot lines before the jump (Astra #782)
+                run_file(lp, false);        // returns only on an error (nds_boot's guard, shown on the menu)
+                tm_defer(true);
+                launch_from_file = false;
+            }
+        }
+    }
     if (sd) {
         struct stat s;
         if (stat("/roms", &s) == 0)
@@ -1499,8 +1593,12 @@ int main(int argc, char **argv)
             net_poll();
             crash_main_beat++;
         }
+        // Linked: 2 s for the PC to take the rest of an old test chain away (it writes a new autorun.txt). After a hang the chain would
+        // go on by itself at the next power-on, with the image that hung (2026-12-24).
+        for (uint32_t g = tm_ms(); net_linked() && tm_ms() - g < 2000;) { cothread_yield_irq(IRQ_VBLANK); net_poll(); crash_main_beat++; }
         BOOTLOG("AUTORUN_GATE", "wait_ms=%lu linked=%d", (unsigned long)(tm_ms() - t), net_linked());
         autorun();
+        gba_no_save = false;            // a test's NOSAVE never reaches normal play this boot (Astra #938/#939)
         redraw();
     }
     if (!has_auto) go_home(true);
@@ -1510,7 +1608,7 @@ int main(int argc, char **argv)
         crash_poll();
         net_poll();
         if (pending_run[0]) {
-            char p[256];
+            static char p[256];             // static: not on the DTCM stack under a run
             snprintf(p, sizeof(p), "%s", pending_run);
             pending_run[0] = 0;
             bool examine = false;
@@ -1536,7 +1634,7 @@ int main(int argc, char **argv)
             dirty = true;
         }
         if ((k & (KEY_A | KEY_X)) && n_entries) {
-            char path[256];
+            static char path[256];          // static: not on the DTCM stack under a run
             if (!join(path, sizeof(path), cwd, ent_name(cursor))) {
                 set_msg("Path too long.");
                 dirty = true;

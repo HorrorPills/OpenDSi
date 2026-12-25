@@ -12,6 +12,13 @@
 #if defined(ARM9) && defined(__NDS__)
 #define GBA_HOT __attribute__((section(".itcm.text.gba"), target("arm"), noinline))
 #define GBA_WARM __attribute__((target("arm"), noinline))   // was hot, now rare: main RAM (ITCM space)
+// T95: out of ITCM (under 0.2 % of the DSi cycles in the mean of 59 games): the space is for the fixed
+// exit and I/O helpers of the translated code (xlate.c arena_reset), 4-13 % from main RAM.
+#ifdef ODSI_DEV
+#define GBA_COLDIT GBA_WARM
+#else
+#define GBA_COLDIT __attribute__((section(".late9"), target("arm"), noinline))
+#endif
 // GBA_HOTREL: ITCM in the release build only. The release ITCM has ~3 KB free
 // after the stubs (the DEV tools fill it). Main-RAM code called a few times
 // per line costs ~93 cycles per I-cache line on the DSi (DSi pc samples,
@@ -21,7 +28,7 @@
 #else
 #define GBA_HOTREL __attribute__((section(".itcm.text.gbarel"), target("arm"), noinline))
 #endif
-#define GBA_M4AFAST GBA_HOTREL      // m4a_head / m4a_try (xlate.c)
+#define GBA_M4AFAST GBA_COLDIT      // m4a_head / m4a_try (xlate.c); T95: 0.01 % each
 // v151g: the mixer itself (gba_m4a_fast, m4a_core2.s) in NWRAM: not run in any of the
 // 59 library ROMs (m4a_head finds no mixer loop); its 1.8 KB of ITCM went to the stubs.
 #define GBA_M4AMIX __attribute__((section(".nwram.text.m4a_mix"), target("arm"), noinline, long_call))
@@ -46,6 +53,9 @@
 // v144: one section per NWRAM function: the linker script pins each one in
 // its own slot (src/tools/hotlayout.py), so a change in one cannot move the others.
 #define GBA_NWS(f) __attribute__((section(".nwram.text." #f), aligned(32)))
+#define GBA_NWT2 __attribute__((section(".nwtail2"), noinline, target("arm")))   // T107: hot functions that were in main RAM
+#define GBA_NWT3 __attribute__((section(".nwtail3"), noinline, target("arm")))
+#define GBA_NWT4 __attribute__((section(".nwtail4"), noinline, target("arm"), aligned(32)))   // T146: out of ITCM (8.7 KB, 1.1 % of the time): the room is for hot translated blocks (xlate.c pool)
 #define GBA_NWTAIL __attribute__((section(".nwtail"), aligned(32)))   // v144: NWRAM, after all GBA_NW code (see odsi_arm9.ld)
 #define GBA_COLD __attribute__((section(".coldtail"), noinline))      // v144: cold main-RAM code, fixed area at the end of .text
 #define GBA_ARMFN __attribute__((target("arm")))   // ARM code (faster per instruction than Thumb)
@@ -57,13 +67,20 @@
 // GBA_NWB zero-init (.nwbss, zeroed by nwcode_init), GBA_NWR read-only data (copied with the NWRAM code).
 // Use only for data first touched after nwcode_init (boot, main.c).
 #define GBA_NWB __attribute__((section(".nwbss")))
+#define GBA_PSBSS __attribute__((aligned(32), section(".late9x.d")))   // T200: rare, main RAM after the cold area
+#define GBA_LATE __attribute__((noinline, long_call, section(".late9x")))
 #define GBA_NWR __attribute__((section(".nwram.rodata")))
 #else
+#define GBA_PSBSS
+#define GBA_LATE
 #define GBA_DTCMB
 #define GBA_NWB
 #define GBA_NWR
 #define GBA_NW
 #define GBA_NWS(f)
+#define GBA_NWT3
+#define GBA_NWT4
+#define GBA_NWT2
 #define GBA_NWTAIL
 #define GBA_COLD
 #define GBA_ARMFN
@@ -73,6 +90,7 @@
 #define GBA_HOT
 #define GBA_HOTD
 #define GBA_WARM
+#define GBA_COLDIT
 #endif
 
 typedef uint8_t u8;
@@ -128,7 +146,9 @@ typedef struct gba_s {
     u8 pf_live;            // translator: running block is Game Pak code with prefetch (stubs update pf_c)
     u8 pf_cap0, pf_nx0, xl_seq, t_epoch;  // WS0: credit cap 8*S16, N16-S16; M3: last native exit sequential (no event point); WAITCNT changes
     u8 tns16[16];          // N16 + S16 per region (Thumb pipeline refill)
-    u32 xvj_ptr;           // DEV XLVERIFY: native store journal (host addr, old value, width), 0 = off
+    union {
+    u32 xl_evl;            // translator T104: (cycles to the next event at the block's entry) << 16; 0: I/O not direct (lazy state, prefetch)
+    u32 xvj_ptr; };        // DEV XLVERIFY: native store journal (host addr, old value, width), 0 = off
     union {                // (DTCM is full: one word for two uses)
         u32 xvj_end;       // DEV XLVERIFY: journal end
         u32 xl_apcx;       // translator T14: target of the last translated add pc, pc, Rm (off under XLVERIFY)
@@ -235,7 +255,12 @@ typedef struct gba_s {
     stop_t stop;
     u32 stop_pc;
     u32 stop_opcode;
-    char stop_text[96];
+    char stop_text[56];    // (written at each stop: also STOP_FRAMES, once per frame)
+    // T124: hot words in the DTCM room of the longer text of before (reset: 0)
+    u32 h_rpw, h_nope[2], h_late;      // rp_wrapped, wait_nope, late_nope
+    u32 tm_owed;                       // T125: cycles up to the last sync that the timers have not got yet (gba_tm_flush)
+    u32 sio_on, sio_end;               // T137: serial transfer on the internal clock: on, end time (low word of cycles)
+    u32 h_free[3];
     void (*on_io_write)(void *ctx, u32 addr, u32 value, int size, u32 pc);
     void (*on_swi)(void *ctx, u32 num, u32 pc);
     void (*on_frame)(void *ctx, u32 frame);
@@ -258,14 +283,26 @@ typedef struct gba_s {
     u8 ev_ok;
     gba_rtc_t *rtc;        // NULL: no cartridge clock
 } gba_t;
+// T139: release: r10 (the running native code's cycles << 16) starts at -(limit + 1), so "event due after this taken branch"
+// is r10 >= 0; g->xl_used holds the cycles before the run + limit + 1 (the sum is the same), g->jit_dyn_lim is -1 << 16.
+#if defined(ARM9) && defined(__NDS__) && !defined(ODSI_DEV) && !defined(XLB_HOST)
+#define XL_BIAS 1
+#define XL_CNT(r) ((u32)((s32)(r) >> 16))
+#else
+#define XL_BIAS 0
+#define XL_CNT(r) (((r) & 0xFFFF) + ((r) >> 16))
+#endif
+
 
 // Per-line display effects (frontend; NULL = off; gba_mem.c): writes to
 // display registers 0x10-0x57 during lines 0-159 (CPU or DMA), two words
 // each: line << 24 | offset << 16 | new value, then the old value. The
 // frontend reads and clears it at VBlank. Not part of the GBA state.
 extern u32 *gba_lnlog, gba_lnlog_n, gba_lnlog_max;
+void gba_sio_start(gba_t *g);           // T137
 
-#define XL_HOT 12
+
+#define XL_HOT 6
 #define XL_NEVER 14
 #define XL_RUN 15
 static inline u32 xl_slot(u32 key) { return ((key >> 1) ^ (key >> 12)) & 2047; }
@@ -353,9 +390,15 @@ u32 gba_rom_id(gba_t *g);                                    // CRC of the ROM h
 void *gba_dma_state(u32 *n);
 void *gba_eeprom_state(u32 *n);
 void *gba_spin_state(u32 i, u32 *n);
+void gba_spin_late_reset(gba_t *g);
+void gba_tm_settle(gba_t *g);
+// T125: before any use of tm_counter / tm_last / tm_delay, a reload, or the sound FIFOs outside gba_tick
+static inline __attribute__((always_inline)) void gba_tm_flush(gba_t *g) { if (__builtin_expect(g->tm_owed, 0)) gba_tm_settle(g); }
 void *gba_atan_state(u32 i, u32 *n);
 void gba_rtc_write(gba_t *g, u32 a, u16 v);  // port write (0x080000C4-C9)
 void gba_rtc_patch(gba_t *g, u8 *page0);     // port values into a (re)loaded ROM page 0
+#define GBA_PRM_MAX 12288u                   // T180: words of RAM code records
+#define GBA_PRE_MAX 5440u                    // T176: blocks in the list of a game (xlate.c, gba_run.c)
 u8 *gba_rom_page0(gba_t *g);                 // ROM page 0 (loads it)
 u8 *gba_rom_page0_loaded(gba_t *g);          // ROM page 0 if in memory, else NULL
 void gba_bios_init(gba_t *g);
@@ -376,6 +419,7 @@ static inline void gba_bus_fix(gba_t *g)          // v109: a native read's bus_p
     if (g->bus_site) { u32 p = gba_bus_resolve((const u32 *)(uintptr_t)g->bus_site); if (p) g->bus_pc = p; g->bus_site = 0; }
 }
 enum { GBA_SAVE_FLASH128 = 0, GBA_SAVE_FLASH64, GBA_SAVE_SRAM, GBA_SAVE_NONE, GBA_SAVE_EEPROM };
+bool gba_sram_patch(const u8 *p, u32 n);     // T137
 int gba_save_type_from_tag(const char *tag);   // "FLASH1M_V..." etc. -> GBA_SAVE_*
 
 #define GBA_SCRATCH_SIZE 4096     // LZ77 and the renderer never run at the same time
@@ -393,6 +437,7 @@ bool gba_mem_alloc(gba_t *g);
 // IWRAM 1024..1151; gba_rdp(p) gives the mark byte of page p.
 #define GBA_RPAGES ((GBA_EWRAM_SIZE + GBA_IWRAM_SIZE) >> 8)
 extern u8 *gba_rdirty, *gba_rdirty_iw;
+extern const u8 *gba_iw_host;                  // T95: = g->iwram (the two mark arrays are separate blocks)
 static inline u8 *gba_rdp(u32 p)
 {
     return p < (GBA_EWRAM_SIZE >> 8) ? gba_rdirty + p : gba_rdirty_iw + (p - (GBA_EWRAM_SIZE >> 8));
@@ -405,13 +450,27 @@ static inline void gba_rmark(u32 a)            // a: GBA address in region 2 or 
 static inline void gba_rmark_host(const u8 *ewram, const u8 *h, u32 bytes)   // host span inside EWRAM/IWRAM
 {
     if (!bytes) return;
-    u32 o = (u32)(h - ewram);
-    for (u32 p = o >> 8; p <= (o + bytes - 1) >> 8; p++) gba_rdirty[p] = 0;
+    u32 o = (u32)(h - gba_iw_host);
+    u8 *m = gba_rdirty_iw;
+    if (o >= GBA_IWRAM_SIZE) { o = (u32)(h - ewram); m = gba_rdirty; }
+    for (u32 p = o >> 8; p <= (o + bytes - 1) >> 8; p++) m[p] = 0;
 }
 void gba_mem_free(gba_t *g);
 
 // Add the pending instruction count to cycles and instructions (1 cycle
 // each). Called before anything reads them.
+extern u8 gba_vmark[96];
+static inline void gba_vmark_fold(gba_t *g)
+{
+    u32 *m = (u32 *)(void *)gba_vmark;
+    for (u32 w = 0; w < 24; w++) {
+        u32 v = m[w] ^ 0x01010101u;
+        if (!v) continue;
+        m[w] = 0x01010101u;
+        v = (v | v >> 7 | v >> 14 | v >> 21) & 15;           // bytes 0-3 -> bits 0-3
+        g->vram_dirty[w >> 3] |= v << ((w & 7) * 4);
+    }
+}
 static inline void gba_fold(gba_t *g)
 {
     g->cycles += g->ins_pending;

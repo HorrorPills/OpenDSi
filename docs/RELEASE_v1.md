@@ -4,6 +4,20 @@ v1.0 = the first stable public build: correct, no crashes in the test library,
 no speed regression, a clean SD package and current documentation. Full speed
 on every game stays the long-term goal; it is not a v1.0 gate.
 
+## Beta 0.5.0: state on 2026-12-25
+
+| Item | State |
+|---|---|
+| Public source builds the tested program | PASS: same bytes as the tested build, only the header logo area differs |
+| No Nintendo logo in the program file | PASS in the file; the start on a real DSi is not tested yet |
+| No secrets, no home network address, no game data in the source | PASS (scan of all files) |
+| Package: program, licences, empty game folders only | script `src/tools/package.sh` |
+| README, CHANGELOG, known issues, issue form, third-party licences | written |
+| License | open: owner decision |
+| UI improvements | open: owner input |
+| First start with a new SD card | open: hand test |
+| Publish | open: owner decision |
+
 ## Gates (all must pass on the real DSi)
 
 | # | Gate | How | State |

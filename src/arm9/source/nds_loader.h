@@ -18,6 +18,7 @@ typedef struct {
 
 // Boots the file. Returns only on failure (or after a dry run).
 bool nds_boot(const char *path, bool dry_run, nds_result_t *r);
+bool nds_heap_blocks_stage(void);   // true after a GBA run: restart first (main.c launch.txt)
 
 // Writes a PREV_SESSION line if the last launch did not return.
 void nds_check_last_session(void);

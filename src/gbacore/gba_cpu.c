@@ -4,6 +4,11 @@
 #include <string.h>
 #include "gba.h"
 #include "gba_timing.h"
+#ifdef __NDS__
+#define GBA_L9 section(".late9"),
+#else
+#define GBA_L9
+#endif
 
 static u16 cond_lut[16] GBA_DTCMB;        // v150g: DTCM
 
@@ -39,7 +44,12 @@ static int bank_of(u32 mode)
 // Thumb entry/exit (v47-v50: stubs in main RAM, Lazarus 58.1 fps). Mode changes only.
 // v135: ITCM again (release): 2 calls per IRQ (entry, exit); cold in NWRAM after the
 // game's native code (library samples: up to 3.6 %).
+#if defined(ARM9) && !defined(ODSI_DEV)
+// T214: main RAM: cpsr_sw / gba_irq_go do the IRQ mode changes in line; some 5 calls per frame are left.
+__attribute__((GBA_L9 target("arm"), noinline)) void gba_set_mode(gba_t *g, u32 mode)
+#else
 GBA_HOTREL void gba_set_mode(gba_t *g, u32 mode)
+#endif
 {
     g->brk = 1;
     u32 old = g->cpsr & 0x1F;
@@ -49,10 +59,17 @@ GBA_HOTREL void gba_set_mode(gba_t *g, u32 mode)
         g->bank_r14[ob] = g->r[14];
         g->bank_spsr[ob] = g->spsr;
         if (ob == 1 || nb == 1) {                       // FIQ r8-r12
+#ifdef __NDS__
+            // T81: FIQ copy out of ITCM (Astra #1562, from astra_t63/firstgen2.py): gba_video.c's
+            // gba_fiq_bank_call keeps r0-r3 and ip, so the callers' register use stays as before.
+            register gba_t *a0 asm("r0") = g; register u32 a1 asm("r1") = mode;
+            __asm__ volatile("bl gba_fiq_bank_call" : : "r"(a0), "r"(a1) : "lr", "cc", "memory");
+#else
             for (int i = 0; i < 5; i++) {
                 if (ob == 1) { g->fiq_r8_12[i] = g->r[8 + i]; g->r[8 + i] = g->usr_r8_12[i]; }
                 if (nb == 1) { g->usr_r8_12[i] = g->r[8 + i]; g->r[8 + i] = g->fiq_r8_12[i]; }
             }
+#endif
         }
         g->r[13] = g->bank_r13[nb];
         g->r[14] = g->bank_r14[nb];
@@ -61,7 +78,7 @@ GBA_HOTREL void gba_set_mode(gba_t *g, u32 mode)
     g->cpsr = (g->cpsr & ~0x1Fu) | (mode & 0x1F);
 }
 
-static inline u32 cpsr_full(const gba_t *g) { return (g->cpsr & 0x0FFFFFFFu) | (g->nzcv & 0xF0000000u); }
+static inline __attribute__((always_inline)) u32 cpsr_full(const gba_t *g) { return (g->cpsr & 0x0FFFFFFFu) | (g->nzcv & 0xF0000000u); }
 
 static void set_cpsr(gba_t *g, u32 v)
 {
@@ -86,6 +103,7 @@ GBA_NWS(gba_msr_cpsr) GBA_ARMFN __attribute__((noinline)) void gba_msr_cpsr(gba_
 
 void gba_reset(gba_t *g)
 {
+    gba_spin_late_reset(g);
     if (!cond_lut[0xE]) cond_lut_init();
     memset(g->r, 0, sizeof(g->r));
     g->ev_ok = 0;
@@ -103,6 +121,17 @@ void gba_reset(gba_t *g)
     g->r[15] = 0x08000000;
     IO16(g, 0x130) = 0x03FF;
     IO16(g, 0x000) = 0x0080;   // DISPCNT after BIOS boot: forced blank on (GBATEK)
+    // T136: as our RegisterRamReset(0xFF), which the BIOS runs at power-on (GBATEK SWI 01h): the link port in general purpose
+    // mode, neutral background scaling. Sonic Advance 1/2 test RCNT first: 0 = started over a link cable, and the
+    // game waited for ever in its 4-player lobby.
+    IO16(g, 0x134) = 0x8000;
+    g->sio_on = 0;
+    // T137: the cartridge starts in the middle of a frame, not at line 0 (the BIOS ends when its own frame work ends). The exact
+    // line is not documented; 126 was the only one of 0, 1, 126, 160, 200 with which all 412 test games start (Daredevil hangs
+    // with 0 and 1: its first VBlank interrupt came before its sound set-up was done).
+    g->vcount = 126;
+    IO16(g, 0x006) = 126;
+    IO16(g, 0x020) = IO16(g, 0x026) = IO16(g, 0x030) = IO16(g, 0x036) = 0x0100;
     g->halted = false;
     gba_timing_update(g);
     g->pf_c = 0; g->t_nseq = 0;
@@ -398,7 +427,7 @@ GBA_NWS(pc_valid) static bool pc_valid(u32 pc)
 }
 
 extern u32 gba_irq_count;
-static void enter_irq(gba_t *g, u32 next_pc)
+GBA_NWT3 static void enter_irq(gba_t *g, u32 next_pc)
 {
     if (g->on_trace) { gba_fold(g); g->on_trace(g->ctx, 1, next_pc, (u32)g->cycles, g->r[13]); }
     g->epoch++;
@@ -443,10 +472,99 @@ static u32 do_swi(gba_t *g, u32 num, u32 pc, u32 next, u32 op)
 // for this one instruction). The interpreter's T_df + thumb_done: do_swi, then the
 // branch refill. The caller counts 1 instruction and *x cycles, and stops (brk).
 // Returns the next pc.
-GBA_NWTAIL __attribute__((noinline)) u32 gba_xl_swiwait(gba_t *g, u32 pc, u32 op, u32 *x)   // cold: NWRAM tail (no shift of hot code)
+// T110: every Thumb SWI that no block starts at goes this way (Advance GTA: ~100 trips per frame to the interpreter for Div and
+// CpuSet). The time of the instructions before it is added first: a BIOS call can read or write I/O. 0: not now.
+// T214: the same for MOVS pc, lr in ARM state (the return of an old division routine: Colin McRae, 26 per frame).
+__attribute__((GBA_L9 noinline, long_call)) u32 xl_movs_op(gba_t *g, u32 pc, u32 *tn, u32 *tx)
 {
+    if (g->pipe_n || g->on_trace || ((pc >> 24) - 2 > 1 && (pc >> 24) - 8 > 1) || rd32(g, pc, pc) != 0xE1B0F00E) return 0;
+    g->ins_pending += *tn;
+    if (*tx) GBA_CYC(g, *tx);
+    gba_fold(g);
+    *tn = *tx = 0;
+    return 0xE1B0F00E;
+}
+GBA_NWT3 u32 gba_xl_swi(gba_t *g, u32 pc, u32 *tn, u32 *tx)
+{
+    if (!(g->cpsr & F_T)) return xl_movs_op(g, pc, tn, tx);
+    if (g->pipe_n || g->on_trace || ((pc >> 24) - 2 > 1 && (pc >> 24) - 8 > 1)) return 0;
+    u32 op = rd16(g, pc, pc);
+    if ((op >> 8) != 0xDF) return 0;
+    g->ins_pending += *tn;
+    if (*tx) GBA_CYC(g, *tx);
+    gba_fold(g);
+    *tn = *tx = 0;
+    return op;
+}
+#if defined(ARM9) && !defined(ODSI_DEV)
+// T212: STMIA of three words to the registers of one DMA channel (source, destination, count + control) that starts it at once
+// (Super Monkey Ball Jr: 230 per frame, video memory -> IWRAM, 4 words). Native code leaves at such a store; the interpreter then
+// did 3 gba_write32 with a gba_sync each, 6 io_write16 and dma_quick. Here: the two addresses as plain registers and xl_dma_one,
+// under the rules of the DMA register leaf (xl_io.s: no hbl_lazy, no prefetch, no event due in the cycles not yet ticked).
+// n, x: counts not yet in g. Returns the cycles above 1, plus 1; 0: nothing done (the interpreter does it).
+u32 xl_dma_one(gba_t *g, u32 a, u32 val, u32 r10);
+// T214: a load or store of an I/O register with an event due (gba_xl_io left xl_iodue = the cycles not yet ticked there): xl_due, below.
+u32 xl_iodue GBA_DTCMB;
+__attribute__((GBA_L9 noinline, long_call, target("arm"), optimize("O2"))) u32 gba_xl_stm(gba_t *g, u32 pc, u32 t, u32 n, u32 x)
+{
+    if (((pc >> 24) - 2 > 1 && (pc >> 24) - 8 > 1) || g->pipe_n || g->on_trace || g->hbl_lazy || g->pf_live) return 0;
+    if (g->tick_pending + g->ins_pending + n + x >= g->next_event) return 0;
+    u32 op, rn, l;
+    if (t) { op = rd16(g, pc, pc); if ((op & 0xF800) != 0xC000) return 0; rn = op >> 8 & 7; l = op & 0xFF; }
+    else { op = rd32(g, pc, pc); if ((op & 0xFFD00000) != 0xE8800000) return 0; rn = op >> 16 & 15; l = op & 0xFFFF; }
+    u32 base = g->r[rn], o = base - 0x040000B0;
+    if (o > 36 || !(0x1001001u >> (o & 31) & 1 || o == 36) || (l >> rn & 1)) return 0;
+    u32 l2 = l & (l - 1), l3 = l2 & (l2 - 1);
+    if (!l3 || (l3 & (l3 - 1)) || l3 >= 0x8000) return 0;
+    u32a *io = (u32a *)&g->io[0xB0 + o];
+    u32 s0 = io[0], d0 = io[1], ep = g->epoch, mw = g->mem_writes;
+    io[0] = g->r[__builtin_ctz(l)];
+    io[1] = g->r[__builtin_ctz(l2)];
+    g->epoch = ep + 4;
+    g->mem_writes = mw + 4;
+    u32 c = xl_dma_one(g, 0x040000B8 + o, g->r[__builtin_ctz(l3)], 0);
+    if (!c) { io[0] = s0; io[1] = d0; g->epoch = ep; g->mem_writes = mw; return 0; }
+    if (t || (op & (1u << 21))) g->r[rn] = base + 12;
+    c = c - g->tn32[4] + t_data(g, base, 3, true, 0, pc);        // the store's own time instead of a single one's
+    u32 fc = t ? t_fetch(g, pc + 4, false) : t_fetch(g, pc + 8, true);
+    return c + (fc > 1 ? fc : 1);
+}
+#endif
+// T214: MOVS pc, lr (the return of an old division routine: Colin McRae, 26 per frame) as exec_arm and run_arm do it, without leaving xlate_enter.
+__attribute__((GBA_L9 noinline)) static u32 xl_movs(gba_t *g, u32 pc, u32 *x)
+{
+    u32 r = g->r[15] = g->r[14];
+    set_cpsr(g, g->spsr);
+    u32 npc = (g->cpsr & F_T) ? r & ~1u : r & ~3u, fc = t_fetch(g, pc + 8, true);
+    fc += t_branch(g, npc, g->cpsr & F_T);
+    *x = fc > 1 ? fc - 1 : 0;
+    return npc;
+}
+GBA_NWTAIL GBA_ARMFN __attribute__((noinline)) u32 gba_xl_swiwait(gba_t *g, u32 pc, u32 op, u32 *x)   // cold: NWRAM tail (no shift of hot code)
+{
+    if (__builtin_expect(op >> 31, 0)) return xl_movs(g, pc, x);
     g->r[15] = pc + 4;
-    u32 npc = do_swi(g, op & 0xFF, pc, pc + 2, op);
+    u32 npc;
+    if ((op & 0xFF) == 6 && g->r[1] && !g->on_swi) {        // T211: Div (FIFA 126 per frame, Cruis'n 97): do_swi + gba_hle_swi, both in main RAM
+        u32 a = g->r[0], b = g->r[1], sg = a ^ b, sa = a, q = 0;
+        if ((s32)a < 0) a = 0u - a;
+        if ((s32)b < 0) b = 0u - b;
+        if (a >= b) {
+            u32 k = (u32)__builtin_clz(b) - (u32)__builtin_clz(a);
+            b <<= k;
+            do { q <<= 1; if (a >= b) { a -= b; q |= 1; } b >>= 1; } while (k--);
+        }
+        g->phase = GBA_PH_OTHER;
+        g->epoch++;
+        g->brk = 1;
+        g->r[3] = q;
+        g->r[0] = (s32)sg < 0 ? 0u - q : q;
+        g->r[1] = (s32)sa < 0 ? 0u - a : a;
+        g->r[2] = 0xEF060000;
+        GBA_CYC(g, 40);
+        g->bios_last = 0xE3A02004;
+        npc = g->r[15] = pc + 2;
+    } else npc = do_swi(g, op & 0xFF, pc, pc + 2, op);
     u32 fc = t_fetch(g, pc + 4, false) + t_branch(g, npc, g->cpsr & F_T);
     *x = fc > 1 ? fc - 1 : 0;
     return npc;
@@ -816,7 +934,7 @@ not_dp:
 // is at base + (pc - lo). A ROM page load (rom_gen) invalidates the window.
 typedef struct { const u8 *base; u32 lo, lim, gen; } fwin_t;
 
-GBA_HOTREL static void fwin_fill(gba_t *g, fwin_t *w, u32 pc)   // release ITCM; DEV main RAM (the DEV ITCM is full, v28)
+GBA_NWT3 static void fwin_fill(gba_t *g, fwin_t *w, u32 pc)   // release ITCM; DEV main RAM (the DEV ITCM is full, v28)
 {
     w->lim = 0;                                         // no window
     w->gen = g->rom_gen;
@@ -862,6 +980,9 @@ GBA_HOTREL static void fwin_fill(gba_t *g, fwin_t *w, u32 pc)   // release ITCM;
 // the skip can start after it (was: one more measured pass per event).
 // Both forms also skip up to the event now (was: one real pass left before it).
 u32 gba_spin_noclean;                   // A/B: 1 = old rules (DSi autorun SPINNOCLEAN, probe env NOSPINCLEAN)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_spin_noclean 0
+#endif
 static u32 spin_cpc, spin_cC;
 GBA_NWTAIL void *gba_spin_state(u32 i, u32 *n) { *n = 4; return i ? &spin_cC : &spin_cpc; }   // savestate (gba_state.c)
 // No IRQ pending: an event at the loop branch (loop_sync before the check)
@@ -870,30 +991,87 @@ static inline bool spin_clean(gba_t *g, u32 npc, u32 C)
 {
     return !gba_spin_noclean && C && npc == spin_cpc && C == spin_cC && !(IO16(g, 0x200) & IO16(g, 0x202) & 0x3FFF);
 }
-u32 gba_spin_notimer GBA_DTCMB;                   // A/B: 1 = timer delay loops run every pass
-
-static bool spin_timer(gba_t *g, u32 npc, u64 max_instructions)
+u8 xl_moved GBA_DTCMB;                  // T100: xlate_enter committed its counts and went on after an event: the returned pc counts
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define W_TRACE(...) ((void)0)                          // T189: Mac tools and DEV only
+#else
+#define W_TRACE(...) do { if (g->on_trace) g->on_trace(g->ctx, 2, __VA_ARGS__); } while (0)
+#endif
+u32 gba_wait_pc GBA_DTCMB;                        // T93 (in the place of a T57 switch): head of the known wait loop (wait_go); gba_reset sets 1 = none
+// T57: the loop code for the spin detectors (they read up to npc + 8). One
+// pointer per check instead of up to 7 rd16 ROM reads (rom_fast: ~40 ARM9
+// instructions each; Iridion 3D: 273 of 506 instructions per spin_check).
+// Only plain memory: EWRAM, IWRAM, ROM 0x08-0x0C inside one ROM page; NULL
+// otherwise (the detectors then read through rd16 as before).
+#define SPIN_WIN 12                     // T66: the idle form reads up to npc + 10
+static inline __attribute__((always_inline)) const u16a *spin_code(gba_t *g, u32 npc)
 {
-    if (!(g->cpsr & F_T) || gba_spin_notimer) return false;
-    u32 op = rd16(g, npc, npc);
+    if (!(g->cpsr & F_T)) return NULL;                       // the detectors are Thumb only
+    switch (npc >> 24) {
+    case 0x02: return (npc & 0x3FFFE) + SPIN_WIN <= 0x40000 ? (const u16a *)&g->ewram[npc & 0x3FFFE] : NULL;
+    case 0x03: return (npc & 0x7FFE) + SPIN_WIN <= 0x8000 ? (const u16a *)&g->iwram[npc & 0x7FFE] : NULL;
+    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: {
+        u32 o = npc & 0x01FFFFFE;
+        if (o + SPIN_WIN > g->rom_size) return NULL;
+        if (g->rom) return (const u16a *)(g->rom + o);
+        if ((o & 0xFFFF) + SPIN_WIN > 0x10000) return NULL;
+        const u8 *pg = g->rom_pages[o >> 16];
+        return pg ? (const u16a *)(pg + (o & 0xFFFF)) : NULL;
+    }
+    }
+    return NULL;
+}
+// rare: one copy, main RAM (keeps the NWRAM layout). pc = npc as before (an open-bus
+// read records the loop pc as bus_pc, not the opcode address; Astra #921).
+__attribute__((noinline)) static u32 spin_rd16(gba_t *g, u32 pc, u32 a) { return rd16(g, pc, a); }
+#define SOP(k) (sop ? (u32)sop[(k) >> 1] : spin_rd16(g, npc, npc + (k)))
+
+#if defined(ARM9) && defined(__NDS__)
+__attribute__((noinline, long_call, section(".late9"), target("thumb"), optimize("Os")))   // T93: rare; its NWRAM space is wait_go's
+#endif
+static bool spin_is(gba_t *g, u32 npc, u32 n, u32 data, u32 C)
+{   // T99: C is the cost of one pass of the n-instruction loop at npc (one load or more: data cycles). A pass runs the loop,
+    // and every other instruction costs 1 cycle or more: the same cost = nothing else ran. (Was: the instruction count;
+    // translated code no longer counts instructions.)
+    bool t = g->cpsr & F_T;
+    u32 c = n * t_fetch(g, npc, !t) + t_branch(g, npc, t) + data;
+#ifdef SPINCK
+    extern u32 spin_ck[64]; static u32 k;
+    u64 i = g->instructions - g->spin_ins;
+    if (n == 6) return C == c;
+    if ((i == n) != (C == c)) { if (k < 15) { spin_ck[4 + 4 * k] = npc; spin_ck[5 + 4 * k] = (u32)i; spin_ck[6 + 4 * k] = C; spin_ck[7 + 4 * k] = c; k++; } spin_ck[1]++; } else if (i == n) spin_ck[0]++;
+#endif
+    return C == c;
+}
+#ifdef SPINCK
+u32 spin_ck[64];
+#endif
+#if defined(ARM9) && defined(__NDS__)
+__attribute__((noinline, long_call, section(".late9"), target("thumb"), optimize("Os")))
+#endif
+static bool spin_timer(gba_t *g, u32 npc, u64 max_instructions, const u16a *sop)
+{
+    if (!(g->cpsr & F_T) ) return false;
+    u32 op = SOP(0);
     if ((op & 0xF800) != 0x8800) return false;              // LDRH rd, [rb, #imm]
     u32 rd = op & 7, rb = (op >> 3) & 7;
-    u32 cmp = rd16(g, npc, npc + 2), br = rd16(g, npc, npc + 4);
+    u32 cmp = SOP(2), br = SOP(4);
     if (rd == rb || (cmp & 0xFF00) != (0x2800 | rd << 8) || (br != 0xD9FC && br != 0xD3FC)) return false;
     u32 a = g->r[rb] + ((op >> 6) & 31) * 2;
     if ((a & ~0xCu) != 0x04000100) return false;            // TM0..TM3 counter
     u32 n = (a >> 2) & 3;
     u16 ctl = IO16(g, 0x102 + 4 * n);
     if (!(ctl & 0x80) || (n > 0 && (ctl & 4))) return false;
-    bool one = g->spin_pc == npc && g->instructions - g->spin_ins == 3 &&
-               g->epoch - g->spin_epoch == 1 && g->mem_writes == g->spin_writes;
     u32 C = (u32)(g->cycles - g->spin_cycles);
+    bool one = g->spin_pc == npc && spin_is(g, npc, 3, t_data(g, 0x04000000, 1, false, 1, npc), C) &&
+               g->epoch - g->spin_epoch == 1 && g->mem_writes == npc;
     g->spin_pc = npc;                                        // next pass: measured from here
     g->spin_epoch = g->epoch;
-    g->spin_writes = g->mem_writes;
+    g->mem_writes = npc;   // T115: a write since the record makes it differ
     g->spin_cycles = g->cycles;
     g->spin_ins = g->instructions;
     u32 limit = (cmp & 0xFF) + (br == 0xD9FC);               // loop ends when counter >= limit
+    gba_tm_flush(g);
     u32 cnt = (u16)g->tm_counter[n];                         // as of the last sync (what a read returns)
     if (!one || !C || cnt >= limit) return true;
     static const u8 shift[4] = { 0, 6, 8, 10 };
@@ -906,7 +1084,7 @@ static bool spin_timer(gba_t *g, u32 npc, u64 max_instructions)
     u64 room = max_instructions - g->instructions;
     if ((u64)(k + 1) * 3 >= room) k = room > 6 ? (u32)((room - 1) / 3) - 1 : 0;
     if (!k) return true;
-    if (g->on_trace) g->on_trace(g->ctx, 2, npc, k, C);
+    W_TRACE(npc, k, C);
     g->cycles += (u64)k * C;
     g->instructions += (u64)k * 3;
     g->tick_pending += k * C;
@@ -927,16 +1105,22 @@ static bool spin_timer(gba_t *g, u32 npc, u64 max_instructions)
 // event (it overwrites rd and the flags). Attack on Voxelburg: 60 % of its
 // instructions are this wait.
 u32 gba_spin_novbl;                     // A/B: VBlank polling loops use the general skip only (old)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_spin_novbl 0
+#endif
 u32 gba_spin_novbl2;                    // A/B (v111): the adds/ands/cmp form uses the general skip only
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_spin_novbl2 0
+#endif
 u32 gba_vbl_dist(gba_t *g, bool set);   // gba_mem.c
-static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
+static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions, const u16a *sop)
 {
     if (!(g->cpsr & F_T) || gba_spin_novbl) return false;
-    u32 op = rd16(g, npc, npc);
+    u32 op = SOP(0);
     if ((op & 0xF800) != 0x8800) return false;              // LDRH rd, [rb, #imm]
     u32 rd = op & 7, rb = (op >> 3) & 7;
     if (g->r[rb] + ((op >> 6) & 31) * 2 != 0x04000004) return false;   // v116: not DISPSTAT: no more reads (Virtual Kasparov 08000932 polls IF)
-    u32 ts = rd16(g, npc, npc + 2), br = rd16(g, npc, npc + 4), rm, n = 3;
+    u32 ts = SOP(2), br = SOP(4), rm, n = 3;
     if ((ts & 0xFFC0) == 0x4200 && (br == 0xD0FC || br == 0xD1FC)) {   // TST; BEQ/BNE to the LDRH
         u32 t1 = ts & 7, t2 = (ts >> 3) & 7;
         if (t1 == rd && t2 != rd) rm = t2;
@@ -946,7 +1130,7 @@ static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
         // v111: ldrh rd, [rb]; adds rx, rm, #0; ands rx, rd; cmp rx, #0;
         // beq/bne to the LDRH (agbcc "while (!(REG_DISPSTAT & mask))";
         // Iridion 3D 08004e8e / 08004e9c): rx is set again each pass.
-        u32 c = rd16(g, npc, npc + 6), b2 = rd16(g, npc, npc + 8), rx = ts & 7;
+        u32 c = SOP(6), b2 = SOP(8), rx = ts & 7;
         rm = (ts >> 3) & 7;
         if ((ts & 0xFFC0) != 0x1C00 || br != (0x4000 | rd << 3 | rx) || c != (0x2800 | rx << 8) ||
             (b2 != 0xD0FA && b2 != 0xD1FA) || rx == rd || rx == rb || rx == rm) return false;
@@ -956,14 +1140,14 @@ static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
     if (rd == rb || rm == rb || rm == rd) return false;
     if (g->r[rb] + ((op >> 6) & 31) * 2 != 0x04000004 || g->r[rm] != 1) return false;
     u32 C = (u32)(g->cycles - g->spin_cycles);
-    bool one = g->spin_pc == npc && g->instructions - g->spin_ins == n &&
+    bool one = g->spin_pc == npc && spin_is(g, npc, n, t_data(g, 0x04000000, 1, false, 1, npc), C) &&
                (n == 3 ? g->epoch - g->spin_epoch == 1 : g->epoch - g->spin_epoch <= 1 ||   // v111 form: its pass may change nothing
                 spin_clean(g, npc, C)) &&
-               g->mem_writes == g->spin_writes;
+               g->mem_writes == npc;
     if (one && !gba_spin_noclean) { spin_cpc = npc; spin_cC = C; }
     g->spin_pc = npc;                                        // next pass: measured from here
     g->spin_epoch = g->epoch;
-    g->spin_writes = g->mem_writes;
+    g->mem_writes = npc;   // T115: a write since the record makes it differ
     g->spin_cycles = g->cycles;
     g->spin_ins = g->instructions;
     u32 t_exit = gba_vbl_dist(g, br == 0xD0FC);              // BEQ: loops while the flag is 0
@@ -973,13 +1157,14 @@ static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
     if (!one || !C || !t_exit) return true;
     u32 p = g->tick_pending;
     if (p + 1 >= t_exit || p + (gba_spin_noclean ? 2 * C : C) >= g->next_event) return true;
-    u32 k = (t_exit - 1 - p) / C;                            // pass k reads before p + k*C < t_exit
-    u32 ke = (g->next_event - 1 - p) / C - gba_spin_noclean;   // v139: up to the event (exact; was one real pass left before it)
-    if (ke < k) k = ke;
+    // pass k reads before p + k*C < t_exit; v139: up to the event (exact). One division:
+    // min(floor(a/C), floor(b/C)) = floor(min(a, b)/C).
+    u32 k = ((t_exit < g->next_event ? t_exit : g->next_event) - 1 - p) / C;
+    if (gba_spin_noclean) { u32 ke = (g->next_event - 1 - p) / C - 1; if (ke < k) k = ke; }   // old rule (A/B)
     u64 room = max_instructions - g->instructions;
     if ((u64)(k + 1) * n >= room) k = room > 2 * n ? (u32)((room - 1) / n) - 1 : 0;
     if (!k) return true;
-    if (g->on_trace) g->on_trace(g->ctx, 2, npc, k, C);
+    W_TRACE(npc, k, C);
     g->cycles += (u64)k * C;
     g->instructions += (u64)k * n;
     g->tick_pending += k * C;
@@ -999,25 +1184,28 @@ static bool spin_vblank(gba_t *g, u32 npc, u64 max_instructions)
 // remains before the exit line and before the next event.
 u32 gba_vcnt_skips;                     // passes skipped by spin_vcount (probe statistic)
 u32 gba_spin_novcnt;                    // A/B: VCOUNT compare loops use the general skip only (old)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_spin_novcnt 0
+#endif
 u32 gba_vcnt_dist(gba_t *g, u32 k, u32 c);   // gba_mem.c
-GBA_NWS(spin_vcount) __attribute__((noinline)) static bool spin_vcount(gba_t *g, u32 npc, u64 max_instructions)
+GBA_NWS(spin_vcount) __attribute__((noinline)) static bool spin_vcount(gba_t *g, u32 npc, u64 max_instructions, const u16a *sop)
 {
     if (!(g->cpsr & F_T) || gba_spin_novcnt) return false;
-    u32 op = rd16(g, npc, npc);
+    u32 op = SOP(0);
     if ((op & 0xF800) != 0x8800) return false;              // LDRH rd, [rb, #imm]
     u32 rd = op & 7, rb = (op >> 3) & 7;
     if (rd == rb || g->r[rb] + ((op >> 6) & 31) * 2 != 0x04000006) return false;   // VCOUNT
-    u32 cmp = rd16(g, npc, npc + 2), br = rd16(g, npc, npc + 4), c = (br >> 8) & 15;
+    u32 cmp = SOP(2), br = SOP(4), c = (br >> 8) & 15;
     if ((cmp & 0xFF00) != (0x2800 | rd << 8) || (br & 0xF0FF) != 0xD0FC || c == 6 || c == 7 || c >= 0xE) return false;
     const u32 n = 3;
     u32 C = (u32)(g->cycles - g->spin_cycles);
-    bool one = g->spin_pc == npc && g->instructions - g->spin_ins == n &&
+    bool one = g->spin_pc == npc && spin_is(g, npc, n, t_data(g, 0x04000000, 1, false, 1, npc), C) &&
                (g->epoch - g->spin_epoch <= 1 || spin_clean(g, npc, C)) &&   // a VCOUNT read may not count an epoch
-               g->mem_writes == g->spin_writes;
+               g->mem_writes == npc;
     if (one && !gba_spin_noclean) { spin_cpc = npc; spin_cC = C; }
     g->spin_pc = npc;                                        // next pass: measured from here
     g->spin_epoch = g->epoch;
-    g->spin_writes = g->mem_writes;
+    g->mem_writes = npc;   // T115: a write since the record makes it differ
     g->spin_cycles = g->cycles;
     g->spin_ins = g->instructions;
     if (!one || !C) return true;
@@ -1025,13 +1213,14 @@ GBA_NWS(spin_vcount) __attribute__((noinline)) static bool spin_vcount(gba_t *g,
     if (!t_exit) return true;
     u32 p = g->tick_pending;
     if (p + 1 >= t_exit || p + (gba_spin_noclean ? 2 * C : C) >= g->next_event) return true;
-    u32 k = (t_exit - 1 - p) / C;                            // pass k reads before p + k*C < t_exit
-    u32 ke = (g->next_event - 1 - p) / C - gba_spin_noclean;   // v139: up to the event (exact; was one real pass left before it)
-    if (ke < k) k = ke;
+    // pass k reads before p + k*C < t_exit; v139: up to the event (exact). One division:
+    // min(floor(a/C), floor(b/C)) = floor(min(a, b)/C).
+    u32 k = ((t_exit < g->next_event ? t_exit : g->next_event) - 1 - p) / C;
+    if (gba_spin_noclean) { u32 ke = (g->next_event - 1 - p) / C - 1; if (ke < k) k = ke; }   // old rule (A/B)
     u64 room = max_instructions - g->instructions;
     if ((u64)(k + 1) * n >= room) k = room > 2 * n ? (u32)((room - 1) / n) - 1 : 0;
     if (!k) return true;
-    if (g->on_trace) g->on_trace(g->ctx, 2, npc, k, C);
+    W_TRACE(npc, k, C);
     g->cycles += (u64)k * C;
     g->instructions += (u64)k * n;
     g->tick_pending += k * C;
@@ -1043,6 +1232,173 @@ GBA_NWS(spin_vcount) __attribute__((noinline)) static bool spin_vcount(gba_t *g,
     return true;
 }
 
+// T62: VBlank wait by polling (ARM): ldrh rd,[rb,#4]; ands rx,rd,#1 (or tst rd,#1);
+// beq/bne back to the ldrh, with rb = 0x04000000 (the ldrh reads DISPSTAT at 0x04000004).
+// The ARM twin of spin_vblank. Spyro Fusion 02000514 (EWRAM, user mode): 64 % of its GBA
+// instructions. The three words must be inside EWRAM or IWRAM (12-byte guard).
+// Skip rule (as the v111 Thumb form): since the last pass at this address, 3 instructions ran,
+// no memory write, and g->epoch grew by at most 1 (or spin_clean's rule: the same cycle
+// count, no IRQ pending). The DISPSTAT read updates g->io_mask, not epoch; epoch grows on
+// a timer counter read (io_read16), on irq_raise and on other events. Then every skipped
+// pass costs the same; one real pass remains before the flag flips and before the next
+// event (the loop overwrites rd, rx and the flags before anything can see them).
+// Main RAM (.late9, before the cold pad; .coldtail is full): only ARM loops in RAM call it; NWRAM and the arena
+// start stay where they were (NWS: __nwfree +1 KB, 59-gate est +0.84 %).
+#if defined(ODSI_DEV) || !defined(ARM9)
+u32 gba_spin_novbla;                    // A/B: ARM VBlank polling loops use the general skip only (old; DEV autorun XLNOVBLA, probe NOVBLASKIP)
+#else
+#define gba_spin_novbla 0               // release: no new variable (the BSS after it keeps its place)
+#endif
+// The last loop address whose code is not the form: spin_check calls again only for another
+// loop (an ARM counting loop paid a far call + 3 code reads per pass; Prehistorik +3.45 %).
+// In .late9 (data next to the code): no BSS variable moves.
+#if defined(ARM9) && defined(__NDS__)
+#define LATE9_DATA __attribute__((section(".late9.d")))
+#define LATE9_FN __attribute__((noinline, long_call, section(".late9"), target("thumb"), optimize("Os")))
+#else
+#define LATE9_DATA
+#define LATE9_FN __attribute__((noinline))   // host (Mach-O: no such sections)
+#endif
+#define late_nope g->h_late
+                                             // T66: the last loop address that is neither late form (one far call per loop change)
+LATE9_FN static bool spin_vblank_arm(gba_t *g, u32 npc, u64 max_instructions)
+{
+    if (gba_spin_novbla || gba_spin_noclean) return false;   // (old-rule A/B: the general skip only)
+    const u32 *w = (npc >> 24) == 2 ? (const u32 *)&g->ewram[npc & 0x3FFFC] : (const u32 *)&g->iwram[npc & 0x7FFC];
+    if ((npc >> 24) == 2 ? (npc & 0x3FFFF) > 0x40000 - 12 : (npc & 0x7FFF) > 0x8000 - 12) return false;   // three words inside the region
+    u32 op = w[0], ts = w[1], br = w[2];
+    if ((op & 0xFFF00FFF) != 0xE1D000B4 ||                   // LDRH rd, [rb, #4] (AL, pre-index, no writeback)
+        ((ts & 0xFFF00FFF) != 0xE2100001 && (ts & 0xFFF0FFFF) != 0xE3100001) ||   // ANDS rx, rd, #1 / TST rd, #1
+        (br != 0x0AFFFFFC && br != 0x1AFFFFFC)) {            // BEQ / BNE to the LDRH
+        late_nope = npc;                                     // not the form: no more calls for this loop
+        return false;
+    }
+    u32 rd = (op >> 12) & 15, rb = (op >> 16) & 15, rx = (ts >> 12) & 15;
+    if (rd == rb || rd == 15 || rb == 15 || g->r[rb] != 0x04000000 || ((ts >> 16) & 15) != rd) return false;
+    if ((ts & 0x0FF00000) == 0x02100000 && (rx == rb || rx == 15)) return false;
+    u32 C = (u32)(g->cycles - g->spin_cycles);
+    bool one = g->spin_pc == npc && spin_is(g, npc, 3, t_data(g, 0x04000000, 1, false, 1, npc), C) &&
+               (g->epoch - g->spin_epoch <= 1 ||             // or spin_clean (written out: Thumb code)
+                (C && npc == spin_cpc && C == spin_cC && !(IO16(g, 0x200) & IO16(g, 0x202) & 0x3FFF))) &&
+               g->mem_writes == npc;
+    if (one) { spin_cpc = npc; spin_cC = C; }
+    g->spin_pc = npc;                                        // next pass: measured from here
+    g->spin_epoch = g->epoch;
+    g->mem_writes = npc;   // T115: a write since the record makes it differ
+    g->spin_cycles = g->cycles;
+    g->spin_ins = g->instructions;
+    if (!one || !C) return true;
+    u32 (*volatile vd)(gba_t *, bool) = gba_vbl_dist;        // through a register: no new linker veneer (layout)
+    u32 t_exit = vd(g, br == 0x0AFFFFFC);                    // BEQ: loops while the flag is 0
+    u32 p = g->tick_pending, e = g->next_event;
+    if (!t_exit || p + 1 >= t_exit || p + C >= e) return true;
+    u32 k = ((t_exit < e ? t_exit : e) - 1 - p) / C;
+    u64 room = max_instructions - g->instructions;
+    if ((u64)(k + 1) * 3 >= room) k = room > 6 ? (u32)((room - 1) / 3) - 1 : 0;
+    if (!k) return true;
+    W_TRACE(npc, k, C);
+    g->cycles += (u64)k * C;
+    g->instructions += (u64)k * 3;
+    g->tick_pending += k * C;
+    g->spin_skipped += (u64)k * 3;
+    g->spin_cycles = g->cycles;
+    g->spin_ins = g->instructions;
+    g->brk = 1;                                              // 'left' is stale now
+    return true;
+}
+
+// T66: idle counter (Thumb, 6 instructions): ldr rd,[ra,#i]; adds rd,#1; str rd,[ra,#i];
+// ldr rd,[rb,#j]; cmp rd,rc (or #imm); b<cond> back to the first ldr. The word at ra+i counts
+// the passes (a CPU meter); the loop waits for the word at rb+j, which only an event (IRQ
+// handler, DMA) can change. The general skip cannot take it (one write per pass). Magi Nation
+// 0800036c: 12337 passes per frame, ~25 % of the DSi time (stub_ldf/stf[3]).
+// Exact: the measured pass had no event in it (tick_pending grew by its own cycles C, epoch
+// unchanged), took the same C as the pass before it (steady prefetch state), and no IRQ is
+// pending. Skip k passes up to the next event (v139 rule: a clean pass of the same C after an event
+// pass is enough; the next real pass meets the event): the word += k (one store,
+// marked as a real store), cycles k*C, instructions 6k, writes k. rd and the flags hold the
+// same values after every pass (the flag word does not change), so they stay as they are.
+#if defined(ODSI_DEV) || !defined(ARM9)
+u32 gba_spin_noidle;                    // A/B: idle counter loops use the general skip only (before T66; DEV autorun XLNOIDLE, probe NOIDLESKIP)
+#else
+#define gba_spin_noidle 0
+#endif
+// T92: known wait loop (wait_go below): address, refused address.
+#define wait_nope g->h_nope
+#define wait_pc gba_wait_pc
+static u32 idle_pc LATE9_DATA = 1, idle_C LATE9_DATA, idle_tp LATE9_DATA, idle_ep LATE9_DATA;
+static u64 idle_cyc LATE9_DATA, idle_ins LATE9_DATA;
+
+// The idle detector has no valid history after a reset or a state load.
+// An odd address cannot be the target of an aligned ARM or Thumb branch.
+static u32 w2_nope[16] LATE9_DATA;                           // T148: heads that are not a wait loop (w2_learn)
+LATE9_FN void gba_spin_late_reset(gba_t *g)
+{
+    g->tm_owed = 0;
+    late_nope = idle_pc = wait_pc = wait_nope[0] = wait_nope[1] = 1;
+    for (int i = 0; i < 16; i++) w2_nope[i] = 1;
+    idle_C = 0;
+}
+
+LATE9_FN static bool spin_idlecnt(gba_t *g, u32 npc, u64 max_instructions, const u16a *sop)
+{
+    if (gba_spin_noidle) return false;
+    u32 o0 = sop[0], o1 = sop[1], o2 = sop[2], o3 = sop[3], o4 = sop[4], o5 = sop[5];
+    u32 rd = o0 & 7, ra = (o0 >> 3) & 7, rb = (o3 >> 3) & 7, rc = (o4 >> 3) & 7;
+    if ((o0 & 0xF800) != 0x6800 || o1 != (0x3001 | rd << 8) || o2 != (o0 & ~0x0800u) ||   // LDR; ADDS rd,#1; STR (same address)
+        (o3 & 0xF807) != (0x6800 | rd) ||                                                 // LDR rd, [rb, #j]
+        ((o4 & 0xFFC7) != (0x4280 | rd) && (o4 & 0xFF00) != (0x2800 | rd << 8)) ||         // CMP rd, rc / CMP rd, #imm
+        (o5 & 0xF0FF) != 0xD0F9 || (o5 & 0x0F00) >= 0x0E00 ||                              // B<cond> to the first LDR
+        rd == ra || rd == rb || ((o4 & 0xFF00) == 0x4200 && rc == rd)) {
+        late_nope = npc;
+        return false;
+    }
+    u32 A = g->r[ra] + ((o0 >> 6) & 31) * 4, F = g->r[rb] + ((o3 >> 6) & 31) * 4;
+    u32 mA = (A >> 24) == 2 ? 0x3FFFF : 0x7FFF;
+    if ((A >> 24) - 2 > 1 || (F >> 24) - 2 > 1 || ((A | F) & 3) || ((A >> 24) == (F >> 24) && !((A ^ F) & mA)))
+        return true;                                         // the form, but not two plain RAM words: run it
+    // A counter store must not change any instruction we are about to skip.
+    // Include a word starting two bytes before the first Thumb halfword.
+    // spin_code already checked that the 12-byte loop stays in one bank.
+    if ((A >> 24) == (npc >> 24)) {
+        u32 a = A & mA, pc = npc & mA;
+        if (a < pc + 12 && pc < a + 4) return true;
+    }
+    u32 C = (u32)(g->cycles - idle_cyc), tp = g->tick_pending;
+    bool clean = idle_pc == npc && spin_is(g, npc, 6, t_data(g, A, 1, true, 1, npc) + t_data(g, A, 1, true, 0, npc) + t_data(g, F, 1, true, 1, npc), C) && g->epoch == idle_ep && tp - idle_tp == C && C;
+    bool one = clean && C == idle_C && !(IO16(g, 0x200) & IO16(g, 0x202) & 0x3FFF);
+    if (idle_pc != npc) idle_C = 0;
+    else if (clean) idle_C = C;                              // the last clean pass of this loop (an event pass does not reset it: v139 rule)
+    idle_pc = npc; idle_cyc = g->cycles; idle_ins = g->instructions; idle_tp = tp; idle_ep = g->epoch;
+    if (!one || tp + C >= g->next_event) return true;
+    u32 k = (g->next_event - 1 - tp) / C;                    // up to the event: pass k ends before it (the next real pass meets it)
+    u64 room = max_instructions - g->instructions;
+    if ((u64)(k + 1) * 6 >= room) k = room > 12 ? (u32)((room - 1) / 6) - 1 : 0;
+    if (!k) return true;
+    W_TRACE(npc, k, C);
+    u8 *m = (A >> 24) == 2 ? g->ewram : g->iwram;
+    *(u32a *)&m[A & mA] += k;
+    gba_rmark(A);
+    g->mem_writes += k;
+    g->cycles += (u64)k * C;
+    g->instructions += (u64)k * 6;
+    g->tick_pending += k * C;
+    g->spin_skipped += (u64)k * 6;
+    idle_cyc = g->cycles; idle_ins = g->instructions; idle_tp = g->tick_pending;
+    g->brk = 1;                                              // 'left' is stale now
+    return true;
+}
+
+// T66: one far call for both late forms (spin_check pays one compare: its NWRAM code does not grow)
+LATE9_FN static bool spin_late(gba_t *g, u32 npc, u64 max_instructions, const u16a *sop)
+{
+    if (!(g->cpsr & F_T)) {
+        if ((npc >> 24) - 2 <= 1) return spin_vblank_arm(g, npc, max_instructions);   // T62: ARM in RAM
+    } else if (sop && (sop[1] & 0xF8FF) == 0x3001) return spin_idlecnt(g, npc, max_instructions, sop);
+    late_nope = npc;
+    return false;
+}
+
 // Spin-loop skip (called on a short backward branch). A loop that came back
 // to the same target with the same registers and flags, no write and no
 // event in between, repeats identically until the next event: add whole
@@ -1052,20 +1408,62 @@ u32 gba_sck_pc[64], gba_sck_n[64], gba_sck_on;  // Mac probe: spin_check calls p
 u32 gba_svb[8];                         // Mac probe: spin_vblank outcomes
 #endif
 u32 gba_spin_io8;                       // A/B SPINIO8: an I/O poll whose registers changed (a new VCOUNT value) keeps the old snapshot up to 8 passes (before v125)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_spin_io8 0
+#endif
 u32 gba_spin_old8;                      // A/B: a mismatch keeps the old snapshot up to 8 passes also when only memory changed (old)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_spin_old8 0
+#endif
+// T74 D1: x / C for the general skip by a reciprocal of the loop period. m = ceil(2^32 / C),
+// e = m * C - 2^32 (0 <= e < C). (x * m) >> 32 = floor(x / C + x * e / (C * 2^32)); the
+// added part is below 1 / C when x * e < 2^32, and frac(x / C) <= (C - 1) / C, so then the
+// result is exact. Otherwise the plain division. C changes rarely (one loop at a time).
+static u32 sd_C GBA_DTCMB, sd_m GBA_DTCMB, sd_e GBA_DTCMB;
+static inline __attribute__((always_inline)) u32 spin_div(u32 x, u32 C)
+{
+    if (C != sd_C) { sd_C = C; sd_m = C > 1 ? 0xFFFFFFFFu / C + 1 : 0; sd_e = sd_m * C; }
+    if (C == 1) return x;
+    if (!(((u64)x * sd_e) >> 32)) return (u32)(((u64)x * sd_m) >> 32);
+    return x / C;
+}
 GBA_NWS(spin_check) GBA_WARM static void spin_check(gba_t *g, u32 npc, u64 max_instructions)
 {
 #ifdef GBA_IORHIST
     if (gba_sck_on) for (int i = 0; i < 64; i++) if (gba_sck_pc[i] == npc || !gba_sck_n[i]) { gba_sck_pc[i] = npc; gba_sck_n[i]++; break; }
 #endif
+    if (npc == wait_pc) {                                    // T92: known wait loop: the outer pass (wait_go) skips
+        g->spin_pc = npc;
+        g->spin_epoch = g->epoch - 1;                        // no snapshot
+        g->brk = 1;
+        return;
+    }
     gba_fold(g);
-    if (spin_timer(g, npc, max_instructions)) return;
-    if (spin_vblank(g, npc, max_instructions)) return;
-    if (spin_vcount(g, npc, max_instructions)) return;
+    const u16a *sop = spin_code(g, npc);
+    // T74 D1: one exact pre-test for the special forms. sop != NULL means Thumb in plain memory.
+    // spin_timer, spin_vblank and spin_vcount all need LDRH rd, [rb, #i] first, with rb + i =
+    // a timer counter, DISPSTAT or VCOUNT (and return false with no state change otherwise);
+    // spin_late's Thumb form (spin_idlecnt) needs ADDS rd, #1 second. A loop with neither
+    // (RAM flag waits: DKC2, Prehistorik, MMZ, Chessmaster) goes to the general skip at once.
+    bool forms = true;
+    if (sop) {
+        u32 op = sop[0], a = g->r[(op >> 3) & 7] + ((op >> 6) & 31) * 2;
+        forms = ((op & 0xF800) == 0x8800 && ((a & ~0xCu) == 0x04000100 || a == 0x04000004 || a == 0x04000006)) ||
+                (sop[1] & 0xF8FF) == 0x3001;
+    }
+    if (!forms) late_nope = npc;                             // what spin_late does for a Thumb loop of neither form
+    if (forms) {
+        // T93: spin_timer is in main RAM: call it only for its own form (a timer counter), or when the code is not readable here
+        if ((!sop || (sop[0] & 0xF800) == 0x8800) && ((g->r[(sop ? sop[0] >> 3 : 0) & 7] + (sop ? ((sop[0] >> 6) & 31) * 2 : 0)) & ~0xCu) == 0x04000100 &&
+            spin_timer(g, npc, max_instructions, sop)) return;
+        if (spin_vblank(g, npc, max_instructions, sop)) return;
+        if (spin_vcount(g, npc, max_instructions, sop)) return;
+        if (npc != late_nope && spin_late(g, npc, max_instructions, sop)) return;   // T62 ARM VBlank wait, T66 Thumb idle counter (main RAM)
+    }
     bool regs = npc == g->spin_pc && cpsr_full(g) == g->spin_cpsr;
     for (int i = 0; i < 15 && regs; i++)
         regs = g->r[i] == g->spin_r[i];
-    bool same = regs && g->epoch == g->spin_epoch && g->mem_writes == g->spin_writes;
+    bool same = regs && g->epoch == g->spin_epoch && g->mem_writes == npc;
     if (same) {
         u32 C = (u32)(g->cycles - g->spin_cycles), n = (u32)(g->instructions - g->spin_ins);
         // A loop that reads I/O can see line/timer changes: stop
@@ -1088,11 +1486,11 @@ GBA_NWS(spin_check) GBA_WARM static void spin_check(gba_t *g, u32 npc, u64 max_i
             gba_sync(g);
             g->in_loop_sync = 0;
         } else if (C && n && g->tick_pending < lim) {
-            u32 k = (lim - g->tick_pending - 1) / C;
+            u32 k = spin_div(lim - g->tick_pending - 1, C);
             u64 room = max_instructions - g->instructions;
             if ((u64)k * n >= room) k = room > n ? (u32)((room - 1) / n) : 0;
             if (k) {
-                if (g->on_trace) g->on_trace(g->ctx, 2, npc, k, C);
+                W_TRACE(npc, k, C);
                 g->cycles += (u64)k * C;
                 g->instructions += (u64)k * n;
                 g->tick_pending += k * C;
@@ -1116,12 +1514,10 @@ GBA_NWS(spin_check) GBA_WARM static void spin_check(gba_t *g, u32 npc, u64 max_i
     if (!same && !regs && npc == g->spin_pc && ++g->spin_miss < 8 && !gba_spin_old8 &&
         (gba_spin_io8 || g->io_reads == g->spin_ioreads))
         return;
-    if (!same && npc == g->spin_pc && gba_spin_old8 && ++g->spin_miss < 8)
-        return;
     g->spin_miss = 0;
     g->spin_pc = npc;
     g->spin_epoch = g->epoch;
-    g->spin_writes = g->mem_writes;
+    g->mem_writes = npc;   // T115: a write since the record makes it differ
     g->spin_ioreads = g->io_reads;
     g->io_mask = 0;
     g->spin_cpsr = cpsr_full(g);
@@ -1133,13 +1529,21 @@ GBA_NWS(spin_check) GBA_WARM static void spin_check(gba_t *g, u32 npc, u64 max_i
 
 // Event sync after an instruction (outside the instruction: DMA cycles of
 // this sync are not ticked, as before).
+#if !defined(ARM9) || defined(ODSI_DEV)
+#define PROF_ON 1                       // T100: release: no timer reads per event (1 % on the DSi, for one log line)
+#define PROF_T0 u32 t0 = g->prof_ticks ? g->prof_ticks() : 0
+#else
+#define PROF_T0
+#endif
 GBA_HOT static void loop_sync(gba_t *g)
 {
-    u32 t0 = g->prof_ticks ? g->prof_ticks() : 0;
+    PROF_T0;
     g->in_loop_sync = 1;
     gba_sync(g);
     g->in_loop_sync = 0;
+#ifdef PROF_ON
     if (g->prof_ticks) { g->prof_sync += g->prof_ticks() - t0; g->prof_events++; }
+#endif
 }
 
 // Threaded tail for Thumb handlers that continue at pc + 2 (no backward
@@ -1161,6 +1565,662 @@ typedef struct {
     u64 max_instructions;
     bool trace, jit;
 } rstate_t;
+
+// T92: known wait loop. A Thumb loop in ROM, straight code with one taken branch at its end, that
+// only reads RAM words, and that reads no register or flag before it writes it if it writes it
+// at all: one pass from any state with the same input registers (in: read, never written) gives
+// the same output registers and flags, as long as the RAM words hold the same values. Each pass:
+// n instructions, C cycles (the timing model has no state). Until an event changes a word the
+// loop goes on. The general skip measured such a loop again after each event (2-3 interpreted
+// passes, 2-3 checks, 2 outer passes; 240 events per frame: 15-25 % of the time in games that
+// wait for a RAM flag). Here one pass is run instruction by instruction and analysed; after that
+// an event costs one compare of the words, a change of a word costs one real pass.
+// gba_run calls this at its top (limits, halt and IRQ just tested, no IRQ to take) with pc = the
+// head. Exact: an event is processed at the first taken branch at or after its time: after
+// ceil(d / C) passes.
+#if defined(ARM9) && defined(__NDS__)
+// In spin_check's NWRAM slot (spin_timer went to .late9 for it): 240 calls per frame in wait games.
+#define WAIT_FN __attribute__((noinline, long_call, section(".nwram.text.spin_check"), target("thumb"), optimize("Os")))
+#else
+#define WAIT_FN __attribute__((noinline))
+#endif
+static struct {
+    u32 C, n, t_ep, in, out, nl, nzcv, keep, stale, path;
+    struct { const u32 *p; u32 m, v; } l[4];
+    u32 vr, vk, vc, vt, vx, vok;                             // T110 (path 3): VCOUNT's register, cmp #vk, b<vc>; cycles before the read; the exit line end (absolute), known
+    u32 r[15];                                               // in: values at the head; out: values after a pass
+} wt GBA_DTCMB;
+static void run_thumb(gba_t *g, rstate_t *st);
+
+// T94: the VCOUNT wait (spin_vcount's form: ldrh rd, [rb, #i]; cmp rd, #k; b<cond> to the ldrh). The
+// value read is a function of the time: line = (time since the last sync + line_cycle) / 1232. The
+// loop goes on until the first line end whose VCOUNT stops it (gba_vcnt_dist, kept as an absolute
+// time). Pass j reads at p + j * C (the ldrh is the first instruction). An event costs this
+// call only; the last pass and the exit run normally.
+LATE9_FN static bool wait_vc_learn(gba_t *g, u32 head, const u16a *w)
+{
+    u32 op = w[0], rd = op & 7, rb = (op >> 3) & 7, c = (w[2] >> 8) & 15;
+    if ((op & 0xF800) != 0x8800 || rd == rb || (w[1] & 0xFF00) != (0x2800 | rd << 8) || (w[2] & 0xF0FF) != 0xD0FC ||
+        c == 6 || c == 7 || c >= 0xE || g->r[rb] + ((op >> 6) & 31) * 2 != 0x04000006) return false;
+    wait_pc = 1;
+    if (spin_cpc == head && spin_cC) {                       // spin_vcount measured a clean pass
+        wt.C = spin_cC; wt.n = 3; wt.t_ep = g->t_epoch; wt.path = 2;
+        wt.in = 1u << rb; wt.out = rd; wt.keep = w[1] & 0xFF; wt.nl = c; wt.stale = 0;
+        for (int i = 0; i < 8; i++) wt.r[i] = g->r[i];
+        wait_pc = head;
+    }
+    return true;
+}
+
+WAIT_FN static bool wait_vc(gba_t *g, u32 pc, u64 room)
+{
+    u32 (*volatile vd)(gba_t *, u32, u32) = gba_vcnt_dist;   // through a register: no new veneer
+    u32 p = g->tick_pending, e = g->next_event, C = wt.C, base = (u32)g->cycles - p;   // base: time of the last sync
+    u32 X = wt.nzcv - base;                                  // to the exit line end
+    if (!wt.stale || X - 1 >= 228u * 1232u) {                // none, or it has passed
+        X = vd(g, wt.keep, wt.nl);
+        if (!X) return false;                                // it stops at the current value
+        wt.stale = X != 0xFFFFFFFFu;
+        wt.nzcv = base + X;
+    }
+    u32 k = p < e ? spin_div(e - p - 1, C) + 1 : 1;          // passes up to the one that meets the event
+    bool ev = true;
+    if (p >= X) return false;
+    if (p + (k - 1) * C >= X) { k = spin_div(X - p - 1, C) + 1; ev = false; }   // passes that read before the exit line
+    if ((u64)k * 3 + 64 >= room) return false;
+    W_TRACE(pc, k, C);
+    u32 lc = g->line_cycle + p + (k - 1) * C, v = g->vcount;   // the last pass's read
+    while (lc >= 16 * 1232) { lc -= 16 * 1232; v += 16; }
+    while (lc >= 1232) { lc -= 1232; v++; }
+    if (v >= 228) v -= 228;
+    g->r[wt.out] = v;
+    g->nzcv = (g->nzcv & 0x0FFFFFFF) | (v < wt.keep ? F_N : F_C) | (v == wt.keep ? F_Z : 0);
+    g->cycles += k * C;
+    g->instructions += k * 3;
+    g->tick_pending = p + k * C;
+    g->spin_skipped += k * 3;
+    if (!ev) return true;                                    // the next pass stops the loop
+    void (*volatile ls)(gba_t *) = loop_sync;
+    ls(g);
+    return true;
+}
+
+// T110: a wait loop that tests RAM words first and VCOUNT last (ldrh rd = VCOUNT; cmp rd, #k; b<cond> head; Megaman Zero 2 / 3
+// 08000652: 285 real passes per frame). With the same RAM words each pass is straight code: C cycles, VCOUNT read vt cycles after
+// its start. Skipped: the passes whose read comes before the next event and before the line end that stops the loop; the next
+// pass runs normally (its read processes the event, as before).
+#if defined(ARM9) && defined(__NDS__)
+__attribute__((noinline, long_call, section(".nwtail3"), target("thumb"), optimize("Os")))
+#else
+__attribute__((noinline))
+#endif
+static bool wait_vm(gba_t *g, u32 *ppc, u64 max_instructions, u64 room)
+{
+    u32 (*volatile vd)(gba_t *, u32, u32) = gba_vcnt_dist;
+    u32 p = g->tick_pending, lim = g->next_event, C = wt.C, base = (u32)g->cycles - p, X = wt.vx - base, k = 0;
+    if (!wt.vok || X - 1 >= 228u * 1232u) {
+        X = vd(g, wt.vk, wt.vc);
+        wt.vok = X && X != 0xFFFFFFFFu;
+        wt.vx = base + X;
+    }
+    if (X < lim) lim = X;
+    if (p + wt.vt < lim) k = spin_div(lim - p - wt.vt - 1, C) + 1;
+    if ((u64)k * wt.n + 64 >= room) return false;
+    if (!k) {
+        void (*volatile rt)(gba_t *, rstate_t *) = run_thumb;
+        fwin_t fw = { NULL, 0, 0, 0 };
+        rstate_t st = { *ppc, wt.n, *ppc, fw, max_instructions, true, false };
+        g->brk = 0;
+        rt(g, &st);
+        gba_fold(g);
+        *ppc = st.pc;
+        return true;
+    }
+    W_TRACE(*ppc, k, C);
+    for (u32 i = 0, m = wt.out; m; i++, m >>= 1) if (m & 1) g->r[i] = wt.r[i];
+    u32 lc = g->line_cycle + p + (k - 1) * C + wt.vt, v = g->vcount;   // the last pass's read
+    while (lc >= 16 * 1232) { lc -= 16 * 1232; v += 16; }
+    while (lc >= 1232) { lc -= 1232; v++; }
+    if (v >= 228) v -= 228;
+    g->r[wt.vr] = v;
+    g->nzcv = (g->nzcv & 0x0FFFFFFF) | (v < wt.vk ? F_N : F_C) | (v == wt.vk ? F_Z : 0);
+    g->cycles += k * C;
+    g->instructions += k * wt.n;
+    g->tick_pending = p + k * C;
+    g->spin_skipped += k * wt.n;
+    if (g->tick_pending >= g->next_event) {                  // the last pass's branch meets the event
+        void (*volatile ls)(gba_t *) = loop_sync;
+        ls(g);
+    }
+    return true;
+}
+
+static void run_arm(gba_t *g, rstate_t *st);
+// T148: wait loops in general (wait_go's path 4). wait_learn knows Thumb loops in ROM that test RAM words, and one VCOUNT form.
+// The library (src/tools/tas/waits.py) has many more: ARM code, code in RAM, VCOUNT or DISPSTAT with a mask, a byte read, VCOUNT
+// first and a RAM flag after it. Here the loop is decoded (no instruction runs): straight code, 2-10 instructions, the last one a
+// branch to the head, inner branches only as exits; loads only from fixed addresses: RAM words and at most one VCOUNT / DISPSTAT
+// read; no register is read before the pass writes it (else it is a counter). So a pass is a pure function of the registers it
+// only reads, the RAM words (they change only at events) and the line. w2_eval computes it: "goes on" and the register results.
+// A pass costs w2.C cycles (the timing has no state), its I/O read comes w2.vt cycles after its start. Skipped: all passes whose
+// read comes before the next event and before the line end that stops the loop (as wait_vm); without an I/O read: up to the pass
+// whose taken branch meets the event (as wait_go).
+enum { W2_RAM, W2_IO, W2_MOV, W2_MVN, W2_AND, W2_EOR, W2_ORR, W2_BIC, W2_ADD, W2_SUB, W2_LSL, W2_LSR, W2_ASR, W2_EXIT, W2_STAY, W2_LOOP, W2_IF, W2_S = 0x20, W2_CI = 0x40 };
+typedef struct { u8 k, d, n, m; u32 i; } w2op_t;             // d 15: no result; m 15: the operand is i; loads: n = shift, i = mask, m = word
+static struct {
+    u32 C, vt, n, in, out, thumb, io, stat, X, ok, nl, nc, mid, ad, alt;     // alt: T193: another branch to the head: two forms
+            // ad: registers that give an address (or chose the way): a new value = learn again
+    struct { const u32 *p; u32 v; } l[4];
+    const u16 *cp;
+    u16 code[20];                                            // loops in RAM: the code they were decoded from
+    u32 r[15];
+    struct { const u32 *p; u32 v; } k[2]; u32 nk;            // T166: address constants in RAM (literals of code in RAM): changed = learn again
+    w2op_t op[12];
+} w2 GBA_NWB;
+
+GBA_NWT4 static bool w2_eval(u32 *r, u32 *fp, u32 io)
+{
+    u32 f = *fp;
+    for (const w2op_t *o = w2.op;; o++) {
+        u32 b = o->m < 15 ? r[o->m] : o->i, a = r[o->n], v;
+        switch (o->k & 31) {
+        case W2_RAM: v = (*w2.l[o->m].p >> o->n) & o->i; break;
+        case W2_IO: v = (io >> o->n) & o->i; break;
+        case W2_MOV: v = b; break;
+        case W2_MVN: v = ~b; break;
+        case W2_AND: v = a & b; break;
+        case W2_EOR: v = a ^ b; break;
+        case W2_ORR: v = a | b; break;
+        case W2_BIC: v = a & ~b; break;
+        case W2_ADD: v = a + b;
+            if (o->k & W2_S) f = (f & ~(F_C | F_V)) | (v < a ? F_C : 0) | ((~(a ^ b) & (a ^ v)) >> 31 ? F_V : 0);
+            break;
+        case W2_SUB: v = a - b;
+            if (o->k & W2_S) f = (f & ~(F_C | F_V)) | (a >= b ? F_C : 0) | (((a ^ b) & (a ^ v)) >> 31 ? F_V : 0);
+            break;
+        case W2_LSL: v = a << o->i; f = (f & ~F_C) | ((a >> (32 - o->i)) & 1 ? F_C : 0); break;       // 1..31
+        case W2_LSR: v = a >> o->i; f = (f & ~F_C) | ((a >> (o->i - 1)) & 1 ? F_C : 0); break;
+        case W2_ASR: v = (u32)((s32)a >> o->i); f = (f & ~F_C) | ((a >> (o->i - 1)) & 1 ? F_C : 0); break;
+        case W2_EXIT: if (cond_ok(f, o->d)) return false; continue;
+        case W2_STAY: if (!cond_ok(f, o->d)) return false; continue;
+        case W2_IF: if (!cond_ok(f, o->d)) o++; continue;                                            // T166: ARM: a conditional MOV, ADD, ..
+        default: *fp = f; return cond_ok(f, o->d);
+        }
+        if (o->k & W2_CI) f = (f & ~F_C) | (o->i >> 31 ? F_C : 0);       // ARM logic, turned constant
+        if (o->k & W2_S) f = (f & ~(F_N | F_Z)) | (v & F_N) | (v ? 0 : F_Z);
+        if (o->d < 15) r[o->d] = v;
+    }
+}
+
+LATE9_FN static bool w2_learn(gba_t *g, u32 head)
+{
+    u32 slot = (head >> 1) & 15, rg = head >> 24;
+    bool t = g->cpsr & F_T, soft, lng = true;
+    if (w2_nope[slot] == head) return false;
+    wait_pc = 1;
+    const u8 *cp;                                            // the code: one plain piece
+    u32 len = t ? 20 : 40;
+    if (rg == 2 && (head & 0x3FFFF) + len <= 0x40000) cp = &g->ewram[head & 0x3FFFF];
+    else if (rg == 3 && (head & 0x7FFF) + len <= 0x8000) cp = &g->iwram[head & 0x7FFF];
+    else if (rg - 8 <= 4) {
+        u32 o = head & 0x01FFFFFF;
+        if (o + len > g->rom_size) goto nope;
+        if (g->rom) cp = g->rom + o;
+        else {
+            if ((o & 0xFFFF) + len > 0x10000) goto nope;
+            const u8 *pg = g->rom_pages[o >> 16];
+            if (!pg) return false;
+            cp = pg + (o & 0xFFFF);
+        }
+    } else goto nope;
+restart:
+    soft = false;
+    u32 rdm = 0, wrm = 0, kn = 0, fl = 0, n = 0, no = 0, pc = head, data = 0, fe = t_fetch(g, head, !t), cv[16], cpy = 0; u8 src[16];   // cpy: known as a copy of register src[]   // kn: written registers with a known constant (cv)
+    memset(&w2, 0, offsetof(__typeof__(w2), op));
+    for (bool end = false; !end; n++, pc += t ? 2 : 4) {
+        if (n == 10 || no >= 11 || pc - head >= len) goto nope;
+        w2op_t *o = &w2.op[no++];
+        u32 op = t ? *(const u16 *)(const void *)(cp + (pc - head)) : *(const u32a *)(const void *)(cp + (pc - head));
+        u32 k = 99, d = 15, rn = 16, m = 15, im = 0, sz = 0, a = 0, s = 0, tgt = 1, cond = 14;   // rn 16: not read
+        if (t) {
+            u32 r0 = op & 7, r3 = (op >> 3) & 7, r8 = (op >> 8) & 7, i5 = (op >> 6) & 31;
+            s = W2_S;
+            if (op < 0x1800) {
+                k = i5 ? W2_LSL + (op >> 11) : op < 0x800 ? W2_MOV : 99; d = r0; im = i5;
+                if (k == W2_MOV) m = r3; else rn = r3;
+            } else if (op < 0x2000) { k = op & 0x200 ? W2_SUB : W2_ADD; d = r0; rn = r3; if (op & 0x400) im = i5 & 7; else m = i5 & 7; }
+            else if (op < 0x4000) {
+                u32 q = (op >> 11) & 3;
+                im = op & 0xFF; k = q == 0 ? W2_MOV : q == 2 ? W2_ADD : W2_SUB; if (q) rn = r8; if (q != 1) d = r8;
+            } else if (op < 0x4400) {
+                m = r3; rn = d = r0;
+                switch ((op >> 6) & 15) {
+                case 0: k = W2_AND; break; case 1: k = W2_EOR; break; case 8: k = W2_AND; d = 15; break; case 10: k = W2_SUB; d = 15; break; case 11: k = W2_ADD; d = 15; break;
+                case 12: k = W2_ORR; break; case 14: k = W2_BIC; break; case 15: k = W2_MVN; rn = 16; break;
+                }
+            } else if ((op & 0xFF00) == 0x4500) { k = W2_SUB; d = 15; m = (op >> 3) & 15; rn = r0 | ((op >> 4) & 8); if (m == 15 || rn == 15) k = 99; }   // T166: CMP, high registers
+            else if ((op & 0xFF00) == 0x4600) { k = W2_MOV; s = 0; m = (op >> 3) & 15; d = r0 | ((op >> 4) & 8); if (m == 15 || d == 15) k = 99; }
+            else if ((op & 0xF800) == 0x4800) { sz = 4; a = ((pc + 4) & ~3u) + (op & 0xFF) * 4; d = r8; }
+            else if ((op & 0xE800) == 0x6800) { sz = op & 0x1000 ? 1 : 4; rn = r3; d = r0; im = i5 * sz; }
+            else if ((op & 0xF800) == 0x8800) { sz = 2; rn = r3; d = r0; im = i5 * 2; }
+            else if ((op & 0xF800) == 0x9800) { sz = 4; rn = 13; d = r8; im = (op & 0xFF) * 4; }
+            else if ((op >> 12) == 0xD && (cond = (op >> 8) & 15) < 14) tgt = pc + 4 + 2 * (s32)(s8)(op & 0xFF);
+            else if ((op >> 11) == 0x1C) { cond = 14; tgt = pc + 4 + (u32)((s32)(op << 21) >> 20); }
+        } else {
+            u32 hi = (op >> 25) & 7, q = (op >> 21) & 15;
+            cond = op >> 28;
+            d = (op >> 12) & 15; rn = (op >> 16) & 15;
+            if (hi == 5 && !(op & (1u << 24)) && cond < 15) { tgt = pc + 8 + (u32)((s32)(op << 8) >> 6); d = 15; rn = 16; }
+            else if (cond != 14 && (cond == 15 || (op & 0x0C100000))) goto nope;     // T166: conditional data processing without flags: W2_IF
+            else if ((op & 0x0F300000) == 0x05100000) { sz = op & (1u << 22) ? 1 : 4; im = op & 0xFFF; }
+            else if ((op & 0x0F7000F0) == 0x015000B0) { sz = 2; im = ((op >> 4) & 0xF0) | (op & 15); }
+            else if (hi == 1 || (hi == 0 && !(op & 0xFF0))) {
+                s = op & (1u << 20) ? W2_S : 0;
+                if (hi) { u32 ro = (op >> 7) & 30; im = op & 0xFF; if (ro) { im = im >> ro | im << (32 - ro); if (s && (q < 2 || q == 8 || q == 9 || q >= 12)) s |= W2_CI; } }
+                else if ((m = op & 15) == 15) goto nope;
+                if ((q & 12) == 8 && !s) goto nope;           // MRS / MSR / BX
+                if (d == 15 && (q & 12) != 8) goto nope;
+                switch (q) {
+                case 0: k = W2_AND; break; case 1: k = W2_EOR; break; case 2: k = W2_SUB; break; case 4: k = W2_ADD; break;
+                case 8: k = W2_AND; d = 15; break; case 9: k = W2_EOR; d = 15; break; case 10: k = W2_SUB; d = 15; break; case 11: k = W2_ADD; d = 15; break; case 12: k = W2_ORR; break;
+                case 13: k = W2_MOV; rn = 16; break; case 14: k = W2_BIC; break; case 15: k = W2_MVN; rn = 16; break;
+                }
+                if (rn == 15) goto nope;
+            }
+            if (sz) {
+                if (d == 15 || cond != 14) goto nope;
+                if (!(op & (1u << 23))) im = 0u - im;
+                if (rn == 15) { a = pc + 8 + im; rn = 16; }
+            }
+        }
+        if (tgt != 1) {                                      // b<cond>: its flags must come from this pass
+            if (cond != 14 && (!(fl & 1) || (cond != 0 && cond != 1 && cond != 4 && cond != 5 && fl != 7))) goto nope;
+            end = tgt == head;
+            if (!end && tgt > head && tgt <= pc) goto nope;   // an inner loop
+            *o = (w2op_t){ W2_LOOP, (u8)cond, 0, 15, 0 };
+            // T193: a conditional branch to the head that is not taken with the values of now: the loop can go on behind it (Megaman Zero 4: two
+            // bytes in RAM, then VCOUNT, both branch to the head: 250 real passes per frame). Nothing there: learned up to the branch, as before.
+            if (end && cond != 14 && !w2.io && !w2.mid && lng) {
+                u32 r[16], f = g->nzcv;
+                for (int i = 0; i < 15; i++) r[i] = g->r[i];
+                if (!w2_eval(r, &f, 0)) { end = false; soft = true; w2.ad = 0xFFFF; o->k = W2_EXIT; continue; }
+                if (t) for (u32 q = pc + 2 - head; q < len; q += 2) {   // taken now: a second branch to the head behind it?
+                    u32 x = *(const u16 *)(const void *)(cp + q);
+                    if ((x >> 12) == 0xD && ((x >> 8) & 15) < 14 && head + q + 4 + 2 * (s32)(s8)(x & 0xFF) == head) w2.alt = 1;
+                }
+            }
+            if (end) { if (soft) w2.alt = 1; continue; }
+            // T159: b<cond> forward to a 'b head' (compilers without optimization: Sports Illustrated Baseball waits for line 160
+            // this way): the two branches together are the end of the loop
+            if (t && cond != 14 && tgt > pc && rg >= 8 && ((tgt ^ head) >> 16) == 0 && (tgt & 0x01FFFFFF) + 2 <= g->rom_size) {
+                u32 q = *(const u16 *)(const void *)(cp + (tgt - head));
+                if ((q >> 11) == 0x1C && tgt + 4 + (u32)((s32)(q << 21) >> 20) == head) {
+                    data += t_branch(g, tgt, t);
+                    n++;
+                    w2.mid = 1;
+                    end = true;
+                    continue;
+                }
+            }
+            w2.ad = 0xFFFF;                                  // the way through the loop was taken with the values of now
+            if (cond != 14) {
+                bool tk = false;
+                if (!w2.io) {                                // which way with the values of now?
+                    u32 r[16], f = g->nzcv;
+                    for (int i = 0; i < 15; i++) r[i] = g->r[i];
+                    tk = w2_eval(r, &f, 0);
+                }
+                o->k = tk ? W2_STAY : W2_EXIT;
+                if (!tk) continue;
+            } else no--;
+            if (tgt < pc || w2.io) goto nope;                // a branch inside the loop: also an event point
+            w2.mid = 1;
+            data += t_branch(g, tgt, t);
+            pc = tgt - (t ? 2 : 4);
+            continue;
+        }
+        if (sz) {
+            if (rn < 15) {
+                if (!(wrm >> rn & 1)) a = g->r[rn] + im;
+                else if (kn >> rn & 1) { a = cv[rn] + im; if (cpy >> rn & 1) w2.ad |= 1u << src[rn]; }     // T166: a copy of a register: that one gives the address
+                else goto nope;                              // the address comes from a loaded value
+                if (!(wrm >> rn & 1)) { rdm |= 1u << rn; w2.ad |= 1u << rn; }
+            }
+            if (a & (sz - 1)) goto nope;
+            u32 ar = a >> 24, mask = sz == 4 ? 0xFFFFFFFFu : sz == 2 ? 0xFFFF : 0xFF;
+            kn &= ~(1u << d);
+            if ((ar == 2 || ar == 3) && rn == 16 && sz == 4 && rg < 8) {           // T166: a literal of code in RAM: constant while w2.k has the same value
+                if (w2.nk == 2) goto nope;
+                const u32 *p = ar == 2 ? (const u32 *)(const void *)&g->ewram[a & 0x3FFFC] : (const u32 *)(const void *)&g->iwram[a & 0x7FFC];
+                w2.k[w2.nk].p = p; w2.k[w2.nk++].v = *p;
+                *o = (w2op_t){ W2_MOV, (u8)d, 0, 15, *p };
+                kn |= 1u << d; cv[d] = *p; cpy &= ~(1u << d);
+            } else if (ar == 2 || ar == 3) {
+                if (w2.nl == 4) goto nope;
+                w2.l[w2.nl].p = ar == 2 ? (const u32 *)(const void *)&g->ewram[a & 0x3FFFC] : (const u32 *)(const void *)&g->iwram[a & 0x7FFC];
+                *o = (w2op_t){ W2_RAM, (u8)d, (u8)(8 * (a & 3)), (u8)w2.nl++, mask };
+            } else if ((a & ~1u) == 0x04000006 || (a & ~1u) == 0x04000004) {
+                if (sz == 4 || w2.io) goto nope;
+                w2.io = a & 2 ? 1 : 2;
+                w2.vt = n * fe + data;
+                *o = (w2op_t){ W2_IO, (u8)d, (u8)(8 * (a & 1)), 15, mask };
+            } else if (rn == 16 && ar - 8 <= 4 && sz == 4 && rg - 8 <= 4) {         // a literal in ROM
+                u32 v = rd32(g, pc, a);
+                *o = (w2op_t){ W2_MOV, (u8)d, 0, 15, v };
+                kn |= 1u << d; cv[d] = v;
+            } else goto nope;
+            data += t_data(g, a, 1, sz == 4, 1, pc);
+            wrm |= 1u << d;
+            continue;
+        }
+        if (k == 99) goto nope;
+        if (!t && cond != 14) {
+            if (d == 15 || !(fl & 1) || (cond != 0 && cond != 1 && cond != 4 && cond != 5 && fl != 7)) goto nope;
+            *o = (w2op_t){ W2_IF, (u8)cond, 0, 15, 0 };
+            o = &w2.op[no++];
+            if (!(wrm >> d & 1)) rdm |= 1u << d;             // else it keeps its value (then: read and written = a counter = nope)
+        }
+        bool mk = false; u32 mv = im;                        // MOV: the result is a constant of the loop
+        if (k == W2_MOV && cond == 14) {
+            if (m == 15) mk = true;
+            else if (!(wrm >> m & 1)) { mk = true; mv = g->r[m]; cpy |= 1u << d; src[d] = m; }
+            else if (kn >> m & 1) { mk = true; mv = cv[m]; if (cpy >> m & 1) { cpy |= 1u << d; src[d] = src[m]; } }
+        }
+        if (rn < 15 && !(wrm >> rn & 1)) rdm |= 1u << rn;
+        if (m < 15 && !(wrm >> m & 1)) rdm |= 1u << m;
+        *o = (w2op_t){ (u8)(k | s), (u8)d, (u8)(rn & 15), (u8)m, im };
+        if (rn == 16) o->n = 0;
+        if (s) fl |= k == W2_ADD || k == W2_SUB ? 7 : (k >= W2_LSL || (s & W2_CI)) ? 3 : 1;
+        if (d < 15) {
+            wrm |= 1u << d; kn &= ~(1u << d);
+            if (mk) { kn |= 1u << d; cv[d] = mv; }
+        }
+    }
+    if ((rdm & wrm) || !(w2.nl | w2.io)) goto nope;
+    w2.C = n * fe + t_branch(g, head, t) + data;
+    w2.n = n; w2.in = rdm; w2.out = wrm; w2.thumb = t; w2.ok = 0;
+    for (int i = 0; i < 15; i++) w2.r[i] = g->r[i];
+    if (rg < 8) { w2.nc = (pc - head) >> 1; w2.cp = (const u16 *)(const void *)cp; for (u32 i = 0; i < w2.nc; i++) w2.code[i] = w2.cp[i]; }
+    wt.path = 4; wt.t_ep = g->t_epoch;
+    wait_pc = head;
+    return true;
+nope:
+    if (soft) { lng = false; goto restart; }
+    w2_nope[slot] = head;
+    return false;
+}
+
+// Goes on with line v? DISPSTAT: 2 = it depends on the HBlank flag.
+GBA_NWT4 static u32 w2_line(gba_t *g, u32 v)
+{
+    u32 r[16], f = g->nzcv;
+    for (u32 i = 0, m = w2.in; m; i++, m >>= 1) r[i] = w2.r[i];
+    if (w2.io == 1) return w2_eval(r, &f, v);
+    u32 s = w2.stat | (v - 160 < 67) | (v == w2.stat >> 8) << 2;
+    bool a = w2_eval(r, &f, s);
+    f = g->nzcv;
+    return a == w2_eval(r, &f, s | 2) ? a : 2;
+}
+
+GBA_NWT4 static bool w2_go(gba_t *g, u32 *ppc, u64 max_instructions, u64 room)
+{
+    const u32 pc = *ppc, p = g->tick_pending, e = g->next_event, C = w2.C;
+    if (!!(g->cpsr & F_T) != w2.thumb) return false;
+    bool same = true;
+    u32 ch = 0;                                              // T161: a new value in a register that is only data (line n, then n + 1, ..): the same loop
+    for (u32 i = 0, m = w2.in; m; i++, m >>= 1) if ((m & 1) && g->r[i] != w2.r[i]) ch |= 1u << i;
+    same = !(ch & w2.ad);
+    for (u32 i = 0; i < w2.nc; i++) same &= w2.cp[i] == w2.code[i];
+    for (u32 i = 0; i < w2.nk; i++) same &= *w2.k[i].p == w2.k[i].v;
+    if (!same) {
+        bool (*volatile le)(gba_t *, u32) = w2_learn;
+        if (!le(g, pc)) return false;
+    } else if (ch) {
+        for (u32 i = 0; ch; i++, ch >>= 1) if (ch & 1) w2.r[i] = g->r[i];
+        w2.ok = 0;
+    }
+    u32 k, r[16], f = g->nzcv, base = (u32)g->cycles - p;
+    bool real = false;
+    for (u32 i = 0, m = w2.in; m; i++, m >>= 1) r[i] = g->r[i];
+    if (!w2.io) {
+        if (!w2_eval(r, &f, 0)) { if (w2.alt) wait_pc = 1; return false; }     // T193: the other form next time
+        k = p < e ? spin_div(e - p - 1, C) + 1 : 1;
+        if (w2.mid) { k--; real = true; }                    // the pass that meets the event runs: it can stop inside
+    } else {
+        u32 t = p + w2.vt, st = w2.io == 2 ? IO16(g, 0x004) & 0xFFF8u : 0, X = w2.X - base;
+        if (st != w2.stat) { w2.stat = st; w2.ok = 0; }
+        for (u32 i = 0; i < w2.nl; i++) { u32 v = *w2.l[i].p; if (v != w2.l[i].v) { w2.l[i].v = v; w2.ok = 0; } }
+        if (!w2.ok || X - 1 >= 228u * 1232u) {               // the first line end after which the loop stops
+            u32 lc = g->line_cycle + t, v = g->vcount, n = 0, a, memo = 0;
+            while (lc >= 1232) { lc -= 1232; n++; if (++v == 228) v = 0; }
+            for (u32 j = 0;; j++) {
+                if (w2.io == 2) {                            // four values: VBlank flag, match flag
+                    u32 q = 4 * ((v - 160 < 67) | (v == st >> 8) << 1);
+                    a = memo >> q & 15;
+                    if (!a) { a = 4 | w2_line(g, v); memo |= a << q; }
+                    a &= 3;
+                } else a = w2_line(g, v);
+                if (a == 2) { w2_nope[(pc >> 1) & 15] = pc; wait_pc = 1; return false; }
+                if (!a) { if (!j) { if (w2.alt) wait_pc = 1; return false; } X = n * 1232 - g->line_cycle; break; }
+                if (j == 228) { X = 0; break; }              // never: looked at again after each event
+                n++;
+                if (++v == 228) v = 0;
+            }
+            w2.ok = X != 0; w2.X = base + X;
+            if (!X) X = 0xFFFFFFFFu;
+        }
+        // T189: the loop ends in this pass: it runs here, then native code goes on behind the loop (was: the interpreter, up to its next
+        // taken branch or I/O store: Go! Go! Beckham, 160 waits per frame, one for each line's scroll value)
+        u32 lim = X < e ? X : e;
+        k = t < lim ? spin_div(lim - t - 1, C) + 1 : 0;
+        if ((w2.io == 2 || w2.mid) && k) k--;                // DISPSTAT: the last pass runs (its value has the HBlank flag); T159: an inner branch: it can stop there
+        real = w2.io == 2 || w2.mid || !k;
+        if (k && !real) {                                    // the last pass's read
+            u32 lc = g->line_cycle + t + (k - 1) * C, v = g->vcount;
+            while (lc >= 16 * 1232) { lc -= 16 * 1232; v += 16; }
+            while (lc >= 1232) { lc -= 1232; v++; }
+            if (v >= 228) v -= 228;
+            w2_eval(r, &f, v);
+        }
+    }
+    if ((u64)(k + 1) * w2.n + 64 >= room) return false;
+    W_TRACE(pc, k, C);
+    if (k) {
+        g->cycles += k * C;
+        g->instructions += k * w2.n;
+        g->tick_pending = p + k * C;
+        g->spin_skipped += k * w2.n;
+    }
+    if (real) {
+        void (*volatile rt)(gba_t *, rstate_t *) = w2.thumb ? run_thumb : run_arm;
+        // T189: the read of VCOUNT stops the interpreter (brk): it goes on to the end of the pass when gba_run would do nothing between
+        u32 fr = g->frames, n = w2.n, q = pc;
+        do {
+            fwin_t fw = { NULL, 0, 0, 0 };
+            rstate_t rs = { q, n, q, fw, max_instructions, true, false };
+            u32 i0 = (u32)g->instructions;
+            g->brk = 0;
+            rt(g, &rs);
+            gba_fold(g);
+            q = rs.pc; n -= (u32)g->instructions - i0;
+        } while ((s32)n > 0 && q - pc - 1 < 64 && g->stop == STOP_NONE && !g->halted && g->frames == fr && !g->pipe_n && !gba_irq_pending(g));
+        *ppc = q;
+        return true;
+    }
+    for (u32 i = 0, m = w2.out; m; i++, m >>= 1) if (m & 1) g->r[i] = r[i];
+    g->nzcv = f;
+    if (g->tick_pending >= g->next_event) {
+        void (*volatile ls)(gba_t *) = loop_sync;
+        ls(g);
+    }
+    return true;
+}
+
+LATE9_FN static bool wait_learn(gba_t *g, u32 *ppc, u64 max_instructions)
+{
+    { const u16a *w = spin_code(g, *ppc); if (w && wait_vc_learn(g, *ppc, w)) return false; }
+    void (*volatile rt)(gba_t *, rstate_t *) = run_thumb;    // through a register: no new veneer
+    const u32 head = *ppc, ep = g->epoch;
+    const u64 c0 = g->cycles;
+    u32 pc = head, n = 0, nl = 0, rdm = 0, wrm = 0, fl = 0, dep = 0, path = 0;   // fl: flags the pass wrote (1: N Z, 2: C, 4: V); dep: registers that come from a RAM word
+    bool pure = true, back = false, tk = false;
+    u32 vs = 0;                                              // T110: 1: the last instruction read VCOUNT, 2: then cmp, 3: then b<cond> to the head
+    wait_pc = 1;
+    for (int i = 0; i < 15; i++) wt.r[i] = g->r[i];
+    fwin_t fw = { NULL, 0, 0, 0 };
+    rstate_t st = { pc, 1, pc, fw, max_instructions, true, false };   // trace: no spin check; no native code
+    while (n < 16) {
+        const u16a *w = spin_code(g, pc);
+        if (!w) { pure = false; break; }
+        u32 op = w[0], t = op >> 12, a = 0, sz = 0;          // sz: bytes of a load
+        u32 r0 = 1u << (op & 7), r3 = 1u << ((op >> 3) & 7), r6 = 1u << ((op >> 6) & 7), r8 = 1u << ((op >> 8) & 7);
+        u32 R = 0, W = 0;                                    // registers read / written
+        if (t < 2) {                                         // shift #imm, add / sub (3 bits)
+            R = r3; W = r0; fl |= op >= 0x40 ? 3 : 1;
+            if (op >= 0x1800) { fl = 7; if (op < 0x1C00) R |= r6; }
+        } else if (t < 4) {                                  // MOV CMP ADD SUB #imm8
+            u32 k = (op >> 11) & 3;
+            if (k) R = r8;
+            if (k != 1) W = r8;
+            fl |= k ? 7 : 1;
+        } else if ((op >> 10) == 0x10) {                     // ALU: AND EOR TST NEG CMP CMN ORR BIC MVN
+            u32 k = (op >> 6) & 15;
+            if (!((0xDF03u >> k) & 1)) pure = false;
+            R = r3 | (k == 9 || k == 15 ? 0 : r0);
+            if (k != 8 && k != 10 && k != 11) W = r0;
+            fl |= k >= 9 && k <= 11 ? 7 : 1;
+        } else if ((op >> 10) == 0x11) {                     // high registers
+            u32 k = (op >> 8) & 3, d = (op & 7) | ((op >> 4) & 8), m = (op >> 3) & 15;
+            if (k == 3 || d == 15 || m == 15) pure = false;
+            R = 1u << m | (k == 2 ? 0 : 1u << d);
+            if (k != 1) W = 1u << d; else fl = 7;
+        } else if ((op >> 11) == 9) W = r8;                  // LDR rd, [pc, #]: constant
+        else if (t == 5) {
+            sz = (0x21241000u >> (4 * ((op >> 9) & 7))) & 15; a = g->r[(op >> 3) & 7] + g->r[(op >> 6) & 7];
+            R = r3 | r6; W = r0; pure = sz != 0;
+        } else if ((t == 6 || t == 7 || t == 8) && (op & 0x800)) {
+            sz = t == 6 ? 4 : t == 7 ? 1 : 2; a = g->r[(op >> 3) & 7] + ((op >> 6) & 31) * sz;
+            R = r3; W = r0;
+        } else if (t == 9 && (op & 0x800)) { sz = 4; a = g->r[13] + (op & 0xFF) * 4; R = 1u << 13; W = r8; }
+        else if (t == 0xA) { W = r8; if (op & 0x800) R = 1u << 13; }
+        else if (t == 0xD && ((op >> 8) & 15) < 14) { if (fl != 7 && !(fl && (op & 0x0E00) == 0)) pure = false; }   // EQ / NE: Z only
+        else if ((op >> 11) != 0x1C) pure = false;           // B is good
+        if (sz && pure) {
+            a &= ~(sz - 1);                                  // the bus address (LDR turns the word after the read)
+            u32 rg = a >> 24;
+            if (a == 0x04000006 && t == 8 && !vs && !tk) {   // T110: VCOUNT; only cmp + b<cond> to the head may follow
+                vs = 1; wt.vr = op & 7; wt.vt = (u32)(g->cycles + g->ins_pending - c0);
+            } else if (rg == 2 || rg == 3) {
+                const u32 *p = rg == 2 ? (const u32 *)(const void *)&g->ewram[a & 0x3FFFC] : (const u32 *)(const void *)&g->iwram[a & 0x7FFC];
+                if (nl == 4) pure = false;
+                else { wt.l[nl].p = p; wt.l[nl].m = (sz == 4 ? 0xFFFFFFFFu : sz == 2 ? 0xFFFFu : 0xFFu) << (8 * (a & 3)); wt.l[nl].v = *p & wt.l[nl].m; nl++; }
+            } else pure = false;
+            if (R & dep) pure = false;                       // the address must not come from a loaded value
+        }
+        if (vs == 1 && !sz) {
+            if ((op & 0xFF00) == (0x2800 | wt.vr << 8)) { vs = 2; wt.vk = op & 0xFF; } else pure = false;
+        } else if (vs == 2) {
+            u32 c = (op >> 8) & 15;
+            if (t == 0xD && c < 14 && c != 6 && c != 7 && pc + 4 + 2 * (s32)(s8)(op & 0xFF) == head) { vs = 3; wt.vc = c; } else pure = false;
+        } else if (vs == 1 && a != 0x04000006) pure = false;
+        if (sz || (R & dep)) dep |= W; else dep &= ~W;
+        rdm |= R & ~wrm;
+        wrm |= W;
+        if (!pure) break;
+        g->brk = 0;
+        st.pc = pc; st.left = 1; st.valid_block = pc;
+        rt(g, &st);
+        n++;
+        if (st.pc != pc + 2 && st.pc == head) { pc = head; back = true; break; }
+        if (vs == 1 && g->epoch == ep && g->stop == STOP_NONE && !(IO16(g, 0x200) & IO16(g, 0x202) & 0x3FFF)) g->brk = 0;   // T110: the read's sync, no event in it
+        if (st.pc != pc + 2) tk = true;
+        if (t >= 0xD) path = 1;                              // an inner branch: the path depends on the words, an event can come there
+        pc = st.pc;
+        if (g->brk) break;
+    }
+    gba_fold(g);
+    *ppc = pc;
+    if (rdm & wrm) pure = false;                             // an input that the pass changes (a counter)
+    if (vs) {
+        static u32 again LATE9_DATA;                         // an event in the VCOUNT read ended the pass: learn again (at most 32 times in a row)
+        if (vs == 3 && !tk) { path = 3; wt.vok = 0; again = 0; }
+        else if (pure && !back && ++again < 32) return true;
+        else pure = false;
+    }
+    if (pure && back && nl) {
+        if (g->epoch != ep || g->brk) return true;           // an event in the pass: C not known; again
+        wt.C = (u32)(g->cycles - c0); wt.n = n; wt.nl = nl; wt.t_ep = g->t_epoch;
+        wt.in = rdm; wt.out = wrm; wt.nzcv = g->nzcv; wt.keep = fl & 4 ? 0 : fl & 2 ? F_V : F_C | F_V; wt.stale = 0; wt.path = path;
+        for (int i = 0; i < 15; i++) if (wrm >> i & 1) wt.r[i] = g->r[i];
+        wait_pc = head;
+    } else if ((!pure || (back && !nl)) && !w2_learn(g, head)) {      // T166: a pure VCOUNT loop without a RAM word too (it was learned at every pass: Cartoon Network)
+        wait_nope[1] = wait_nope[0]; wait_nope[0] = head; }   // T148
+    return n != 0;
+}
+
+WAIT_FN static bool wait_go(gba_t *g, u32 *ppc, u64 max_instructions)
+{
+    const u32 pc = *ppc;
+    if (pc == wait_nope[0] || pc == wait_nope[1] || g->pipe_n) return false;
+    u64 room = max_instructions - g->instructions;
+    if (room < 64) return false;
+    if (pc == wait_pc && wt.path == 4 && g->t_epoch == wt.t_ep) return w2_go(g, ppc, max_instructions, room);   // T148
+    if ((pc >> 24) - 8 > 4 || !(g->cpsr & F_T)) {
+        bool (*volatile le)(gba_t *, u32) = w2_learn;
+        return le(g, pc) && w2_go(g, ppc, max_instructions, room);
+    }
+    if (pc != wait_pc || g->t_epoch != wt.t_ep) return wait_learn(g, ppc, max_instructions);
+    for (u32 i = 0, m = wt.in; m; i++, m >>= 1)
+        if ((m & 1) && g->r[i] != wt.r[i]) return wait_learn(g, ppc, max_instructions);
+    if (wt.path == 2) return wait_vc(g, pc, room);
+    u32 ch = wt.stale;
+    for (u32 i = 0; i < wt.nl; i++) {
+        u32 v = *wt.l[i].p & wt.l[i].m;
+        ch |= v ^ wt.l[i].v; wt.l[i].v = v;
+    }
+    if (ch && wt.path) return wait_learn(g, ppc, max_instructions);
+    if (wt.path == 3) return wait_vm(g, ppc, max_instructions, room);   // T110
+    if (ch) {                                                // changed: one real pass gives the new outputs (or ends the loop)
+        void (*volatile rt)(gba_t *, rstate_t *) = run_thumb;
+        fwin_t fw = { NULL, 0, 0, 0 };
+        rstate_t st = { pc, wt.n, pc, fw, max_instructions, true, false };
+        g->brk = 0;
+        rt(g, &st);
+        gba_fold(g);
+        *ppc = st.pc;
+        wt.stale = st.pc != pc;                              // left the loop: no outputs for these values
+        if (!wt.stale) {
+            wt.nzcv = g->nzcv;
+            for (u32 i = 0, m = wt.out; m; i++, m >>= 1) if (m & 1) wt.r[i] = g->r[i];
+        }
+        return true;
+    }
+    u32 p = g->tick_pending, e = g->next_event;
+    u32 k = (p < e ? spin_div(e - p - 1, wt.C) : 0) + (wt.path ^ 1);   // passes up to the taken branch that meets the event
+    if ((u64)k * wt.n + 64 >= room) return false;
+    W_TRACE(pc, k, wt.C);
+    if (k) {
+        for (u32 i = 0, m = wt.out; m; i++, m >>= 1) if (m & 1) g->r[i] = wt.r[i];
+        g->nzcv = (g->nzcv & wt.keep) | (wt.nzcv & ~wt.keep);
+    }
+    g->cycles += k * wt.C;
+    g->instructions += k * wt.n;
+    g->tick_pending = p + k * wt.C;
+    g->spin_skipped += k * wt.n;
+    if (wt.path) {                                           // inner branches: the pass that meets the event runs (it stops there)
+        void (*volatile rt)(gba_t *, rstate_t *) = run_thumb;
+        fwin_t fw = { NULL, 0, 0, 0 };
+        rstate_t st = { pc, wt.n, pc, fw, max_instructions, true, false };
+        g->brk = 0;
+        rt(g, &st);
+        gba_fold(g);
+        *ppc = st.pc;
+        return true;
+    }
+    void (*volatile ls)(gba_t *) = loop_sync;
+    ls(g);
+    return true;
+}
 
 #if defined(ODSI_IPROF) && defined(ARM9)   // build with CFLAGS+=-DODSI_IPROF (costs a check per instruction)
 // Interpreted-instruction profile (diagnostics): 64-byte buckets of pc,
@@ -1204,7 +2264,7 @@ u8 gba_xl_bm[2048] __attribute__((aligned(32)));   // T24c (gba.h xl_bm_ix)
 #endif
 __attribute__((optimize(ODSI_RT_OPT)))
 #endif
-GBA_HOT static void run_thumb(gba_t *g, rstate_t *st)
+GBA_NWT3 static void run_thumb(gba_t *g, rstate_t *st)
 {
     u32 pc = st->pc, left = st->left, valid_block = st->valid_block;
     fwin_t fw = st->fw;
@@ -1472,7 +2532,7 @@ GBA_HOT static void run_thumb(gba_t *g, rstate_t *st)
             // in between: each next iteration is identical until the next
             // event. Add whole iterations (cycles + instructions) up to just
             // before the event; the last part runs normally. Identical state.
-            if (__builtin_expect(npc < pc && pc - npc <= 32 && !trace, 0))
+            if (__builtin_expect(npc < pc && pc - npc <= 64 && !trace, 0))
                 spin_check(g, npc, max_instructions);
             // Native blocks (Thumb) after a taken branch. They run only if
             // they end before the next event: same state as interpreting.
@@ -1484,6 +2544,7 @@ GBA_HOT static void run_thumb(gba_t *g, rstate_t *st)
             if (__builtin_expect(jit, 0) && !g->brk && xl_want(g, npc | 1)) {
                 u32 jn, jx;
                 u32 jpc = g->jit_arm(g, npc | 1, g->next_event - g->tick_pending - g->ins_pending, left, &jn, &jx);
+                if (xl_moved) { xl_moved = 0; g->brk = 1; npc = jpc; }   // T100: events done inside: back to gba_run
                 if (jn) {
                     g->ins_pending += jn;
                     if (jx) TCYC(jx);
@@ -1576,6 +2637,7 @@ GBA_NWS(run_arm) static void run_arm(gba_t *g, rstate_t *st)
                 (xl_want(g, npc) || (__builtin_expect((op & 0x0FFFF010) == 0x008FF000, 0) && xl_apc(g, npc)))) {   // T14: add pc, pc, Rm
                 u32 jn, jx;
                 u32 jpc = g->jit_arm(g, npc, g->next_event - g->tick_pending - g->ins_pending, left, &jn, &jx);
+                if (xl_moved) { xl_moved = 0; g->brk = 1; npc = jpc; }   // T100
                 if (jn) {
                     g->ins_pending += jn;
                     if (jx) GBA_CYC(g, jx);
@@ -1631,10 +2693,42 @@ u32 gba_verify_steps(gba_t *g, u32 pc, bool thumb, u32 n, u32 *end_pc)
 }
 #endif
 
+#if defined(ARM9) && !defined(ODSI_DEV)
+// T214: the interpreter syncs in the access: the same sync here, then the access runs in native code (Super Monkey Ball Jr: the read
+// of the control after a DMA start, 23 per frame). n, x: counts not yet in g. 0: nothing done, ~0: synced, go on at *ppc.
+// An IRQ that can be taken now, a frame end or a stop comes after this instruction, not before it: the instruction is done here by
+// the interpreter; 1: then the caller's event point, 2: then gba_run (a frame ended or the run stops).
+static u64 run_max;
+__attribute__((GBA_L9 noinline, long_call, target("arm"), optimize("O2"))) u32 xl_due(gba_t *g, u32 *ppc, u32 n, u32 x)
+{
+    u32 fr = g->frames, due = xl_iodue;
+    xl_iodue = 0;
+    if (due != g->tick_pending + g->ins_pending + n + x || g->brk || g->pipe_n || g->on_trace || g->hbl_lazy || g->halted || g->stop != STOP_NONE) return 0;
+    g->ins_pending += n;
+    if (x) GBA_CYC(g, x);
+    gba_sync(g);
+    if (g->frames == fr && g->stop == STOP_NONE && !(!(g->cpsr & F_I) && (IO16(g, 0x208) & 1) && gba_irq_pending(g))) { g->brk = 0; return ~0u; }
+    rstate_t st = { *ppc, 1, *ppc, { NULL, 0, 0, 0 }, run_max, false, false };
+    if (g->cpsr & F_T) run_thumb(g, &st); else run_arm(g, &st);
+    *ppc = st.pc;
+    g->brk = 1;
+    return g->frames == fr && g->stop == STOP_NONE ? 1 : 2;
+}
+#endif
+
 u32 gba_xlnoapc GBA_DTCMB, gba_xl_apck GBA_DTCMB;       // T14 (gba.h xl_apc)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_xlnoapc 0
+#endif
 u32 gba_xlnohas GBA_DTCMB;                       // A/B T24c: 1 = only tagged pcs (before)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_xlnohas 0
+#endif
 u32 gba_jit_noresume GBA_DTCMB;                   // A/B: 1 = native code only after a taken branch (old)
-u32 gba_dbg_breaks GBA_DTCMB;           // outer-loop passes (breaks): GBA_BREAKS, batch column
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_jit_noresume 0
+#endif
+u32 gba_dbg_breaks;           // outer-loop passes (breaks): GBA_BREAKS, batch column
 u32 gba_irq_count GBA_DTCMB;                      // v132: IRQs taken (batch column)
 #ifdef ODSI_DEV
 u32 gba_hle_ticks, gba_hle_calls, gba_hle_steps;   // DEV: bios_irq_hle time (prof_ticks units), calls, steps
@@ -1649,7 +2743,74 @@ u32 gba_pass_ticks[8], gba_pass_t0, gba_pass_last = 8;   // DEV: time per pass b
 // (pipe_n) or between the two halves of a Thumb BL. Same budget rule as the
 // taken-branch hook. Returns the instructions run (*pc: where it stopped).
 // Once per break: ITCM in release (GBA_HOTREL), main RAM in DEV.
-GBA_HOTREL static u32 jit_resume(gba_t *g, u32 *pc, bool thumb, u32 left)
+static u32 bios_irq_fast(gba_t *g, u32 *ppc, u32 left);
+#ifdef ODSI_DEV
+u32 gba_xlnoev;                         // A/B: every event goes through gba_run (before T100)
+#else
+#define gba_xlnoev 0
+#endif
+// T100: an event point inside xlate_enter's loop: what loop_sync / gba_run's loop top / bios_irq_fast do between two native
+// runs, without the way out and back (about 1000 cycles, 250 times per frame). n, x: the counts not yet in g; due: the last
+// exit was a taken branch (event point). Returns the cycles to the next event (*ppc: where to go on, native), 0: leave to
+// gba_run (brk set) for everything rare: frame end, stop, wait loops, a stack outside IWRAM.
+static u64 run_max;                                          // T107: gba_run's instruction limit
+u32 gba_hbi(gba_t *g, u32 p, u32 adv), gba_irq_go(gba_t *g, u32 *ppc);
+GBA_HOTREL __attribute__((noinline)) u32 gba_xl_event(gba_t *g, u32 *ppc, u32 n, u32 x, bool due)
+{
+    u32 fr = g->frames;
+    g->ins_pending += n;
+    GBA_CYC(g, x);
+    gba_fold(g);
+    if (due && g->tick_pending >= g->next_event) {
+        if (gba_hbi(g, g->tick_pending, 0) != 1) gba_sync(g);  // T125
+    }
+again:                                                       // T107: also gba_run's wait loop skip (wait_go), then its checks again
+    g->brk = 1;
+    if (g->stop != STOP_NONE || g->frames != fr) return 0;
+    while (g->halted) {                                      // as gba_run: 16-cycle steps up to the event
+        if (!gba_irq_pending(g)) {
+            if (!IO16(g, 0x200)) return 0;
+            gba_sync(g);
+            if (g->stop != STOP_NONE || g->frames != fr) return 0;
+            if (gba_irq_pending(g)) break;                   // T141: as gba_run
+            u32 c = (g->next_event + 15) & ~15u, v = g->vcount;
+            v = v < 160 ? 160 - v : 160 + 228 - v;
+            if (g->line_cycle + c >= v * 1232) return 0;     // the step to VBlank: gba_run (its rule at the frame limit)
+            if (g->tick_pending || !gba_hbi(g, c, c)) {
+                gba_tick(g, c);
+                g->cycles += c;
+                g->next_event = gba_event_dist(g);
+            }
+            if (g->stop != STOP_NONE || g->frames != fr) return 0;
+            if (!gba_irq_pending(g)) continue;
+        }
+        break;
+    }
+    g->halted = false;
+    if (!(g->cpsr & F_I) && (IO16(g, 0x208) & 1) && gba_irq_pending(g)) {
+        u32 d = gba_irq_go(g, ppc);
+        if (d) return d;
+        enter_irq(g, *ppc);
+        *ppc = 0x18;
+        g->brk = 0;
+        if (!bios_irq_fast(g, ppc, 0x7FFFFFFF)) { g->brk = 1; return 0; }
+        gba_fold(g);
+    } else if (*ppc == g->spin_pc || *ppc == wait_pc) {
+        if (!wait_go(g, ppc, run_max)) return 0;
+        goto again;
+    }
+    if (g->tick_pending >= g->next_event) return 0;
+    g->brk = 0;
+    gba_dbg_breaks++;
+    return g->next_event - g->tick_pending;
+}
+
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define JR_FN __attribute__((section(".itcm.text.gbarel"), target("thumb"), noinline, optimize("Os")))   // T142: rare since T100: ITCM (keeps the NWRAM layout), but small
+#else
+#define JR_FN
+#endif
+JR_FN static u32 jit_resume(gba_t *g, u32 *pc, bool thumb, u32 left)
 {
     u32 a = *pc, key = thumb ? a | 1 : a;
     if (gba_jit_noresume || g->pipe_n || g->tick_pending >= g->next_event) return 0;
@@ -1660,7 +2821,8 @@ GBA_HOTREL static u32 jit_resume(gba_t *g, u32 *pc, bool thumb, u32 left)
     if (thumb && (rd16(g, a, a) & 0xF800) == 0xF800) return 0;   // second half of a Thumb BL
     u32 jn, jx;
     u32 jpc = g->jit_arm(g, key, g->next_event - g->tick_pending, left, &jn, &jx);
-    if (!jn) return 0;
+    if (xl_moved) *pc = jpc;                                 // T100 (the caller reads the state again)
+    if (!jn) return xl_moved && g->brk ? left : 0;
     g->ins_pending += jn;
     if (jx) GBA_CYC(g, jx);
     *pc = jpc;
@@ -1677,6 +2839,9 @@ GBA_HOTREL static u32 jit_resume(gba_t *g, u32 *pc, bool thumb, u32 left)
 // after a taken branch, stop at brk or the instruction limit). Scenes with an IRQ per
 // scanline spent most interpreter time here (FE8: 424 k of 553 k interpreted instructions).
 u32 gba_noirqhle GBA_DTCMB;                        // A/B: the interpreter runs the stub (before v93)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_noirqhle 0
+#endif
 // v133: in ITCM (release), ARM, -Os: the IRQ path ran it cold from NWRAM (I-cache
 // misses after the game's native code: DSi DEV Jimmy Neutron ~450 cycles per BIOS step).
 // v149k: the step-by-step stub is the rare path now (bios_irq_fast takes ~all IRQs): NWRAM;
@@ -1767,7 +2932,7 @@ u32 gba_noirqfast;
 #define gba_noirqfast 0
 #endif
 #if defined(ARM9) && !defined(ODSI_DEV) && !defined(ODSI_RIRQNW)
-__attribute__((section(".itcm.text.irqhle"), target("arm"), noinline, optimize("O2")))
+GBA_NWT3 GBA_ARMFN __attribute__((noinline, optimize("O2")))   // T125: rare now (gba_hbi); its ITCM room is gba_hbi's
 #else
 GBA_NWS(bios_irq_fast) GBA_ARMFN __attribute__((noinline, optimize("O2")))
 #endif
@@ -1840,14 +3005,16 @@ static u32 bios_irq_fast(gba_t *g, u32 *ppc, u32 left)
     return 0;
 }
 
-#ifdef ODSI_IPROF
-GBA_WARM            // v152c (review D1): the profiler build needs the ITCM room
+#if defined(ODSI_IPROF) || defined(ODSI_DEV)
+GBA_WARM            // v152c (review D1): the profiler build needs the ITCM room. DEV too: its run-time knobs
+                    // filled ITCM, so the load/store stubs went to main RAM (DEV fps far too low; T57)
 #else
-GBA_HOT
+GBA_NWT4
 #endif
 void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
 {
     u32 pc = g->r[15];
+    run_max = max_instructions;
     g->nzcv = g->cpsr;                  // flags live in nzcv during the run
     u32 valid_block = ~pc;          // forces a check on the first instruction
     const bool trace = g->on_insn != NULL;
@@ -1860,7 +3027,7 @@ void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
             stop(g, STOP_FRAMES, pc, 0, "frame or instruction limit reached");
             break;
         }
-        if (g->halted && gba_irq_pending(g)) { g->halted = false; woke = true; }   // v123: IE & IF already set: no sleep
+        if (g->halted && gba_irq_pending(g)) { g->halted = false; }   // T81: limits just checked, no extra pass; v123: IE & IF already set: no sleep
         if (g->halted) {
             if (IO16(g, 0x200) == 0) {
                 stop(g, STOP_HALT_FOREVER, pc, 0, "halt with IE=0: no IRQ can wake the CPU");
@@ -1868,24 +3035,30 @@ void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
             }
             // Halt runs in 16-cycle steps. No IRQ flag can change before the
             // next event, so skip the steps up to the event in one call.
-            u32 t0 = g->prof_ticks ? g->prof_ticks() : 0;
+            PROF_T0;
             g->phase = GBA_PH_HALT;
             g->in_loop_sync = 1;
             gba_sync(g);
+            if (gba_irq_pending(g)) { g->in_loop_sync = 0; continue; }   // T141: the sync (cycles of a sound DMA in the halt) reached an IRQ: awake now, not at the next event
             u32 k = (g->next_event + 15) / 16;
             gba_tick(g, 16 * k);
             g->in_loop_sync = 0;
             g->cycles += 16 * k;
             g->next_event = gba_event_dist(g);
+#ifdef PROF_ON
             if (g->prof_ticks) { g->prof_halt += g->prof_ticks() - t0; g->prof_halts++; }
-            if (gba_irq_pending(g)) { g->halted = false; woke = true; }
+#endif
+            if (gba_irq_pending(g)) { g->halted = false; woke = g->frames >= max_frames; }   // T81: one-instruction pass only at the frame limit
             else continue;
         }
         if (!(g->cpsr & F_I) && (IO16(g, 0x208) & 1) &&
             (IO16(g, 0x200) & IO16(g, 0x202) & 0x3FFF)) {
-            enter_irq(g, pc);
-            pc = 0x18;
+            if (trace || woke || g->pipe_n || gba_noirqhle || max_instructions - g->instructions < 0x10000 || !gba_irq_go(g, &pc)) {   // T126
+                enter_irq(g, pc);
+                pc = 0x18;
+            }
         }
+        if ((pc == g->spin_pc || pc == wait_pc) && !woke && !trace && wait_go(g, &pc, max_instructions)) continue;   // T92: a wait loop up to its next event
         // Inner loop. IRQ, halt and limit state change only at an event,
         // an I/O access, a CPSR/mode change, a BIOS call or a stop; each of
         // these sets g->brk. So the checks above run once per break, not
@@ -1898,7 +3071,7 @@ void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
         // loop checked the limits again after one instruction: keep that.
         u64 room = max_instructions - g->instructions;
         u32 left = woke ? 1 : (room > 0x7FFFFFFFu ? 0x7FFFFFFFu : (u32)room);
-        const bool thumb = g->cpsr & F_T;               // only BX changes it here (sets brk)
+        bool thumb = g->cpsr & F_T;                     // only BX changes it here (sets brk)
 #ifdef ODSI_DEV
         u32 *ptr = NULL;
         if (g->frames == 1200 && gba_ptr_n < 64) { ptr = gba_ptr[gba_ptr_n++]; ptr[0] = pc; ptr[1] = cpsr_full(g); ptr[2] = ptr[3] = 0xEEEEEEEE; }
@@ -1945,8 +3118,9 @@ void gba_run(gba_t *g, u32 max_frames, u64 max_instructions)
 #endif
             if (jn) {
                 left -= jn;
-                if (!left) { gba_fold(g); continue; }
+                if (!left || (pc == wait_pc && !gba_xl_has(thumb ? pc | 1 : pc))) { gba_fold(g); continue; }   // T189: native code came to a known wait loop that is not native: skip it now, not after a pass
             }
+            if (xl_moved) { xl_moved = 0; thumb = g->cpsr & F_T; }   // T100: another place, maybe another state
         }
         if (fw.gen != g->rom_gen) fw.lim = 0;           // a ROM page load (sets brk) may evict
         {

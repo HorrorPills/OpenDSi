@@ -31,6 +31,16 @@
 
 #include "../../gbacore/gba.h"
 #include "telemetry.h"
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_xlnoqs 0
+#else
+u32 gba_xlnoqs;                         // A/B: no quiet stores (T144)
+#endif
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_xlnopool 0
+#else
+u32 gba_xlnopool;                       // A/B: no ITCM pool (T146)
+#endif
 #ifdef ODSI_DEV
 extern u32 gba_xldump;
 u32 gba_xlcareful, gba_xltseginl, gba_xlnocareful, gba_xlnowg, gba_xlwgcheck, xl_wg_bad;
@@ -47,6 +57,8 @@ u32 gba_xlnodpipc;                       // A/B XLNODPIPC: op pc, Rn, #imm untra
 u32 gba_xlnoapoll;                       // A/B XLNOAPOLL: short ARM polling loops of RAM flags translated (before v115)
 u32 gba_xlapollio;                       // A/B XLAPOLLIO: I/O polling loops also interpreted (v110-v113)
 u32 gba_xlnoaregc;                       // A/B XLNOAREGC: polling loops with a register compare also interpreted (v110-v112)
+u32 gba_xlnovbla;                        // A/B XLNOVBLA: the ARM DISPSTAT VBlank wait form stays native (before T62)
+u32 gba_xlnoidle;                        // A/B XLNOIDLE: the Thumb idle counter form stays native (before T66)
 u32 gba_xlnosavest;                      // A/B XLNOSAVEST: 8-bit stores to 0x0E through the C I/O helper (before v108)
 u32 gba_xlnovid;                         // A/B XLNOVID: palette/VRAM/OAM accesses through the C I/O helper (before v106)
 u32 gba_xlnodisps;                      // A/B XLNODISPS: DISPCNT stores leave native code (before v148v)
@@ -86,6 +98,10 @@ u32 gba_xlnopend;                       // A/B XLNOPEND: chain lookups never dis
 u32 gba_xlramchain = 1;                 // DEV default = release (v145f)
 u32 gba_xlnolink, gba_xlnotime, gba_xlnodyn, gba_xlnoloopw, gba_xlmtab, gba_xlnoldf, gba_xltseg1, gba_xlnofe2, gba_xlstubmain, gba_xlsegall, gba_xloldchk, gba_xlnoio, gba_xlnom4a, gba_xlnomulpair, gba_xlnotirq;
 u32 gba_xlm4a = 1;                      // DEV default = release (M4AFAST=1, v145f)
+u32 gba_xlnovbf;                         // A/B XLNOVBF: no VRAM byte-store front-ends (T89; before)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_xlnovbf 0
+#endif
 #else
 #define gba_xlcareful 0
 #define gba_xltseginl 0
@@ -165,6 +181,8 @@ u32 gba_xlm4a = 1;                      // DEV default = release (M4AFAST=1, v14
 #define gba_xlnoapoll 0
 #define gba_xlapollio 0                // v115: I/O polls native (DSi v109 -> v110: Millonario 56.0 -> 46.9, Int. Karate 48.5 -> 40.6, M-Type 47.5 -> 40.9)
 #define gba_xlnoaregc 0
+#define gba_xlnovbla 0
+#define gba_xlnoidle 0
 #define gba_xlnodppc 0
 #define gba_xlnodpipc 0
 #define gba_xlnostmpc 0
@@ -254,7 +272,7 @@ _Static_assert(offsetof(gba_t, vram) >= 4096 && offsetof(gba_t, vram) < 8192 && 
 #ifndef XL_THUMB_STRAIGHT
 #define XL_THUMB_STRAIGHT 1             // straight-line Thumb blocks (fixed mapping, 8K table: TEST_LOG 1n)
 #endif
-#define XL_THUMB_MIN 8                  // ... if at least this many instructions
+#define XL_THUMB_MIN 1                  // ... if at least this many instructions
 #define CAP 30000                      // cycles per run (16-bit counts)
 #define XL_CAREFUL_N 32                 // careful copy: at most this many instructions (melonDS: 32 = +5.8 %, whole blocks = -38 %)
 #ifdef ODSI_DEV
@@ -275,12 +293,53 @@ static u32 rpgen[GBA_RPAGES] GBA_NWB;   // v150g: NWRAM
 #else
 #define XL_ITCM_SMALL __attribute__((section(".itcm.text.xlsmall")))
 #endif
+// T103: the mark byte of a clean page holds the low byte (1-254) of its generation (0: written since), so
+// a linked entry tests a page with one compare; the value is an immediate in the entry (gw_code). When the
+// low byte wraps, every such immediate for the page gets 255 (never a generation): gw_reg lists them, per
+// code copy (Star Wars, ISS: code and data in one page, 60 generations per frame).
+#define GW_REG 4096
+#define AX_LENT 36                        // T105: bytes from a block's ax_desc words to its linked entry
+static u32 *gw_ra[GW_REG];               // the instruction
+static u16 gw_rp[GW_REG];                // its page
+static u32 gw_rn;
+static bool gw_full;                     // the list was full: a wrap flushes (rp_wrapped)
+static gba_t *xg;                       // core (for the hotness filter reset)
+#define rp_wrapped xg->h_rpw
+static __attribute__((noinline, section(".late9"))) u32 rp_wrap(u32 *gn)
+{
+    u32 p = (u32)(gn - rpgen);
+    for (u32 i = 0; i < gw_rn; i++) {
+        if (gw_rp[i] != p) continue;
+        u32 *w = gw_ra[i];
+        *w |= 255;
+        DC_FlushRange(w, 4);
+        IC_InvalidateRange(w, 4);
+    }
+    if (gw_full) rp_wrapped = true;
+    return *gn = (*gn | 255) + 2;
+}
+static __attribute__((noinline, section(".late9"))) void gw_note(u32 *w, u32 p)
+{
+    if (gw_rn == GW_REG) { gw_full = true; return; }
+    gw_ra[gw_rn] = w; gw_rp[gw_rn++] = (u16)p;
+}
+static __attribute__((noinline, section(".late9"))) void gw_drop(const u32 *lo, const u32 *hi)   // code in [lo, hi) goes
+{
+    for (u32 i = 0; i < gw_rn; )
+        if (gw_ra[i] >= lo && gw_ra[i] < hi) { gw_rn--; gw_ra[i] = gw_ra[gw_rn]; gw_rp[i] = gw_rp[gw_rn]; } else i++;
+}
+XL_ITCM_SMALL static inline u8 rp_clean(u32 *gn)
+{
+    u32 v = ++*gn;
+    if (__builtin_expect((v & 255) == 255, 0)) v = rp_wrap(gn);
+    return (u8)v;
+}
 static bool rm_ok GBA_DTCMB;                      // translated stores mark pages (stubs emitted with marks)
 XL_ITCM_SMALL static inline u32 rpage(u32 a) { return (a >> 24) == 2 ? (a & 0x3FFFF) >> 8 : (GBA_EWRAM_SIZE >> 8) + ((a & 0x7FFF) >> 8); }
 XL_ITCM_SMALL static inline u32 rpage_gen(u32 p)
 {
     u8 *m = gba_rdp(p);
-    if (!*m) { *m = 1; rpgen[p]++; }
+    if (!*m) *m = rp_clean(&rpgen[p]);
     return rpgen[p];
 }
 
@@ -293,7 +352,7 @@ typedef struct {
     u8 bad, store, itcm;               // itcm: 1 = in ITCM, 2 = no room
     u8 fixed;                          // Thumb: fixed mapping, entered via tx_entry
     u8 pflive;                         // Game Pak code with prefetch: stubs keep the credit
-    u8 careful;                        // careful copy (key | XL_CAREFUL): a budget check before every instruction
+    u8 careful : 1, ahead : 1;         // ahead: made from the list (T180), not yet replaced; careful copy (key | XL_CAREFUL): a budget check before every instruction
     u32 *lent;                         // linked entry (budget check for the first segment), NULL: not linkable
     u8 mru;                            // set[0] only: way used last
     u8 smc;                            // translations again after a source change (self-modifying code)
@@ -307,10 +366,9 @@ _Static_assert(sizeof(ablock_t) == 32, "ablock_t: one D-cache line (release)");
 #endif
 
 typedef struct { u32 blocks, runs, declined, retrans, flushes, words; u64 insns; u32 xl_us, checks; u64 nat_t, all_t, tinsns; u32 itcm, itcm_free; u32 t_scan, t_emit, t_cache, recs; u32 coll, evicted; u64 decl_cyc; u32 decl0; u32 io_hit, io_miss; u64 m4a; u32 careful; } jita_stats_t;
-jita_stats_t jita_stats GBA_DTCMB;
+jita_stats_t jita_stats;                       // T124: main RAM (cold); its DTCM room holds wt (gba_cpu.c)
 
 static u32 *arena;
-static gba_t *xg;                       // core (for the hotness filter reset)
 static u32 aused;
 // Code ring (FIFO): [ring_lo, RING_END). Blocks are written at aused; the
 // region [aused, evict_pos) holds no live block. When room runs out, the
@@ -331,10 +389,20 @@ static ablock_t *atab GBA_DTCMB;
 #define XV_N 128
 static ablock_t xvar[XV_N];
 static u32 xvar_rr, xvar_hits, xvar_saves;
+// T208: one byte of each entry's key. xv_find read all 128 entries (4.6 KB: more than the data cache) for each changed block; now
+// 4 cache lines. A wrong or old tag only costs a look at the entry (its key decides); an entry with a key always has its tag.
+static u8 xv_tag[XV_N] __attribute__((aligned(32), section(".late9.d")));
+#define XV_TAG(k) ((((k) >> 1) ^ ((k) >> 9)) & 255)
 static const gba_t *tg GBA_DTCMB;                 // core during translation (ROM literals, timing tables)
 static u32 *stub_ld[2][4], *stub_st[2][4], *rstub[2], *rstub_ld[2], *tseg_stub, *tseg_k, *tseg_a;   // [prefetch variant]
 static u32 *vr_lit[2], vr_help[2], vr_miss[2];      // v121: [load] the range stub's helper literal, the helper (arena; 0: none)
 static u32 *stub_ldf[3][4];             // fast load front-ends (no prefetch): [guess IW, EW, ROM][amask], NULL: none
+// T89: VRAM byte-store front-ends [host register] (NULL: none) and their code area: words in xlate.c's existing
+// .late9 input section (asm below emit_vbf; a new section or .bss variable moved veneers / data).
+extern u32 *vbf_stubs[10], *vbf_areap;
+#define stub_vbf vbf_stubs
+#define vbf_area vbf_areap                   // T89: their code, in the arena allocation's 4 KB slack (ITCM is full)
+#define VBF_WORDS 256
 static u32 *stub_stf[2][4];             // fast ROM-block store front-ends [guess IW, EW][amask]: 1 reg, no SMC check
 static u32 *stub_ldp[2][4], *stub_stp[2][4], *stub_st0[4];   // fast RAM front-ends: prefetch loads/stores [IW, EW], no-prefetch IWRAM stores
 #ifdef ODSI_DEV
@@ -349,7 +417,18 @@ static bool xv_journal;                 // stubs emitted with the XLVERIFY store
 // also tried there: no measurable gain (TEST_LOG 1j), so blocks stay in RAM.
 extern char __itcm_end[];
 static u32 *itcm_base, itcm_words, itcm_used, itcm_stub_end;
-static u32 climit;                                       // words available at cb
+static u32 itcm_stub0;                  // T95: end of the memory stubs; the fixed exit and I/O helpers follow (arena_reset), to itcm_stub_end
+// T186: the emitter's state in one cache line (E() runs ~60 times per block).
+static struct { u32 *b_; u32 n_, lim_, cap_; int lit_; u32 pn_, px_; bool ovf_, ovc_; } __attribute__((aligned(32))) em = { .cap_ = 1100 };
+#define cb em.b_
+#define cn em.n_
+#define climit em.lim_                                    // words available at cb
+#define e_cap em.cap_                                     // words per block (stubs: more, see emit_stubs)
+#define nlit em.lit_
+#define pn em.pn_
+#define px em.px_
+#define ovf em.ovf_
+#define ovf_cap em.ovc_                                   // the overflow came from the per-block caps (e_cap, literals, misses), not the room
 
 // Hot-code tier in DSi NWRAM (WRAM-C after the C code + WRAM-B, to 0x03780000, cached): a block
 // that keeps being entered is translated again there (same code). Main-RAM
@@ -364,12 +443,16 @@ u32 gba_xltier = 1;                     // DEV default = release (TIER=1, v145f)
 #define gba_xltier 0
 #endif
 static u32 *tier_base GBA_DTCMB, tier_words GBA_DTCMB, tier_used GBA_DTCMB;
+#define TSC_N 20                        // T196: PC samples per 32 KB of the tier; the last 3 chunks chosen (8 bits each, + 1); the tier was full once
+static u16 tsc[TSC_N] __attribute__((section(".late9.d")));
+static u32 tsc_hist __attribute__((section(".late9.d"))), tier_full __attribute__((section(".late9.d")));
 static u32 tier_evpos;                  // v150e: tier ring: words [tier_used, tier_evpos) are free (tier_words: no ring wrap yet)
 static u32 tier_chunks;                 // v150e: tier chunks evicted (ring mode)
 u32 gba_xltierreset GBA_DTCMB;           // v150e knob TIERRESET 1: full tier reset when full (v150d and before); 0: ring
-#define TIER_END 0x03780000u          // WRAM-C 0x03700000 + WRAM-B 0x03740000 (256 KB each)
-#define TIER_END_A 0x037B0000u        // v150f: + WRAM-A slots 1-3 (192 KB) at 0x03780000
+#define TIER_END 0x03080000u          // WRAM-C 0x03700000 + WRAM-B 0x03740000 (256 KB each)
+#define TIER_END_A 0x030B0000u        // v150f: + WRAM-A slots 1-3 (192 KB) at 0x03780000
 static u32 tier_end = TIER_END;
+#define VRAM_NW 0x18000u              // T195: the last 96 KB of WRAM-A hold the GBA VRAM copy (was main RAM: a store waited ~25 cycles for the bus, a line read costs 93 cycles, here 40)
 u32 gba_xltiernoa GBA_DTCMB;           // v150f knob TIERNOA 1: no WRAM-A (448 KB tier, before v150f); per boot
 u32 jita_tier_lo, jita_tier_hi;         // PC sampler (gba_video.c)
 // v128: tier moves from PC samples. The sampler (gba_video.c, 3 per DS frame)
@@ -388,6 +471,19 @@ u32 jita_tier_lo, jita_tier_hi;         // PC sampler (gba_video.c)
 volatile u32 jita_samp[8] GBA_DTCMB, jita_samp_w GBA_DTCMB;
 static u32 jita_samp_r GBA_DTCMB;       // v150g: DTCM
 static u16 amap[A_ARENA_WORDS / 64];
+// T146: a third level for translated code: the free end of ITCM (the pool, ~8.8 KB: gba_run, gba_xl_io and dma_run went to
+// NWRAM). I-cache misses of tier code cost 8-16 % of the time in the slow games: an HBlank IRQ handler is evicted between two
+// lines. The PC sampler also reports tier pcs; a tier block with POOL_HEAT samples is translated once more into the pool
+// (b->itcm 3). Full and other blocks get hot (pool_miss samples): everything out, start again; each time the limit
+// doubles. Code runs at the last ITCM image (0x01FF8000: in branch reach of the tier).
+#define RE_MARK 0x7F00u                 // T149: b->hits: the next move is a new translation in the tier (known regions)
+#define POOL_MARK 0x7FF0u               // b->hits: the next move goes to the pool (more than any tier threshold)
+#ifndef POOL_HEAT
+#define POOL_HEAT 3
+#endif
+static u32 *pool_base, pool_n, pool_used, pool_miss, pool_lim, pool_moved, pool_flushes;   // words
+static u16 tmap[4096] __attribute__((section(".late9.d")));   // atab index + 1 of the last block that starts in each 256 bytes of the tier (8 KB: later data keeps its cache sets)
+#define IN_POOL(p) ((u32)((const u32 *)(p) - pool_base) < pool_n)
 #ifdef ODSI_RNOSTRPC
 #define XL_NOSTRPC 1
 #else
@@ -403,6 +499,11 @@ u32 gba_xltierhits GBA_DTCMB;
 // tier ring wrap up to TIER_HITS (the hot code does not fit: a9lib 640 KB, TIERHITS 32, ROMs with
 // >= 6 evicted chunks +5.6 % est, the others -1.8 %). Knob TIERADAPT 0: fixed (v150f-h).
 static u32 tier_hits GBA_DTCMB;
+static u32 tier_late GBA_DTCMB;         // T101: the threshold once the tier is TIER_EARLY / 8 full; before that tier_hits = 4 and
+                                        // no exit is linked to a block that can still move (linked blocks are not counted)
+#ifndef TIER_EARLY
+#define TIER_EARLY 6     // T195: was 5 of 140,288 words; now 6 of 115,712: the same amount
+#endif
 u32 gba_xltiernoadapt GBA_DTCMB;
 #define TIER_RESET_FRAMES 1800          // at most one tier reset per 30 s (else: no more moves until then)
 #define TIER_VEN 128                    // space for the two-word fallback veneers
@@ -463,6 +564,12 @@ static void vimm_valid(u32 *m, const u32 *s, u32 n)
 {
     for (u32 i = 0; i < 64; i++) if (vbit(m, i) && (i >= n || !vimm_ok(s[i]))) m[i >> 5] &= ~(1u << (i & 31));
 }
+// T116: words of RAM code that a game switches (Doom 2: B <-> NOP in its renderer). A block with several of them has a variant
+// per combination, more than XL_SMC_MAX: it stayed in the interpreter. A block ends before such a word now, and the next one
+// starts with it: a few variants each (xv_find). Direct mapped by word address.
+#define XV_W 64
+static u32 xl_vw[XV_W] __attribute__((section(".late9.d"))) = { 1 };
+static inline u32 xl_vwix(u32 a) { return ((a >> 2) ^ (a >> 8)) & (XV_W - 1); }
 #define XL_SMC_FRAMES 600               // sweep period: counts and marks cleared (code that changes once per scene comes back)
 static u32 smc_marked;
 #ifndef XLB_HOST
@@ -536,6 +643,7 @@ static bool tier_init(void)
     if (nw[0] != 0x12345678 || nw[0xFFFF] != 0x9ABCDEF0) { TRAPLOG("GBA_TIER", "off=rw"); return false; }
     tier_mpu();
     tier_end = gba_xltiernoa ? TIER_END : tier_map_a();
+    if (tier_end == TIER_END_A) tier_end -= VRAM_NW;    // T195
     u32 base = ((u32)(uintptr_t)__nwfree + 0xFFF) & ~0xFFFu;
     tier_base = (u32 *)(uintptr_t)base; tier_words = (tier_end - base) / 4; tier_used = TIER_FIRST; tier_evpos = tier_words; tier_nven = 0;
     if (!gba_xlnotkn) {
@@ -553,6 +661,7 @@ static bool tier_init(void)
         DC_FlushRange(tier_base + 2 * TIER_VEN, TK_WORDS * 4);
         IC_InvalidateRange(tier_base + 2 * TIER_VEN, TK_WORDS * 4);
     }
+    if (tier_end > TIER_END) { extern u8 *gba_vram_nw; gba_vram_nw = (u8 *)(uintptr_t)tier_end; }   // T195: from the next gba_mem_alloc
     jita_tier_lo = base; jita_tier_hi = tier_end;
     TRAPLOG("GBA_TIER", "on=1 base=%08lx words=%lu", (unsigned long)base, (unsigned long)tier_words);
     return true;
@@ -566,16 +675,10 @@ __attribute__((target("arm"), noinline)) static void drain_wb(void)
 }
 
 // ------------------------------------------------------------ emitter ---
-static u32 *cb;
-static u32 cn;
-static bool ovf;
 static struct { u32 at, val; } lit[128];
-static int nlit;
 
-static u32 e_cap = 1100;                // words per block (stubs: more, see emit_stubs)
-static bool ovf_cap;                    // the overflow came from the per-block caps (e_cap, literals, misses), not the room
 static int xl_nmax = AMAX;              // records per block now (halved for a retry after a cap overflow)
-static void E(u32 w)
+__attribute__((target("arm"), optimize("O2"))) __attribute__((noinline)) static void E(u32 w)
 {
     if (cn >= climit || cn >= e_cap) { ovf = true; if (cn < climit) ovf_cap = true; return; }
     cb[cn++] = w;
@@ -603,7 +706,7 @@ static u32 b_word(u32 cond, u32 from, u32 to) { return (cond << 28) | 0x0A000000
 // from a pool at the tier start. r12 holds g at these calls. Read the
 // target from DTCM to avoid pulling the veneer into the data cache.
 #ifndef XLB_HOST
-#define XL_ITCM_MIRROR 0x00800000u
+#define XL_ITCM_MIRROR 0x00FF8000u   // T97: the last image (0x01FF8000): in reach of the tier at 0x03E1F000-0x03EB0000
 static bool mirror_on, mirror_safe;
 #endif
 static const u32 *reach(const u32 *to)
@@ -678,7 +781,7 @@ static u32 astra_layout GBA_DTCMB;
 // the call, so the miss exit adds nothing. Range stubs never use this path.
 GBA_HOTREL __attribute__((optimize("Os"))) static u32 xl_pending(   /* v151n: release ITCM (was NWRAM) */const gba_t *g, const u32 *saved, const u32 *site)
 {
-    u32 r10 = saved[9], p = (r10 & 0xFFFF) + (r10 >> 16);
+    u32 r10 = saved[9], p = XL_CNT(r10);
     p += g->tick_pending + g->ins_pending + g->xl_used;
 #ifdef __arm__
     if (!(gba_astra2_off & 1)) return p;
@@ -738,13 +841,24 @@ GBA_NWS(xl_save_gate) __attribute__((used, target("arm"), optimize("O2"))) stati
     if (unmapped) insn = site[2];
     u32 f = insn & 0xFFFF0FFF;
     if (load ? (unmapped || (f != 0xE5DB0000 && f != 0xE1DB00D0)) : (f != 0xE5CB0000 || (!unmapped && ((insn >> 12) & 15) > 9))) { SGW(2); return 0; }
-    u32 used = (r10 + (r10 << 16)) >> 16;
+    u32 used = XL_CNT(r10);
     if ((s32)g->jit_dyn_lim >> 16 < (s32)(used + XL_IO_MARGIN)) { SGW(3); return 0; }
     SGW(4);
     if (load && !gba_xlnobuspc) g->bus_site = (u32)(uintptr_t)site;
     return 1;
 }
-GBA_NWS(xl_save_gate_ld) __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate_ld(gba_t *g, u32 r10, const u32 *site) { return xl_save_gate(g, r10, site, true); }
+// T163: loads: the host address of the byte (0 = the helper), flash too (Pokemon reads its 64 KB save byte by byte: the gate's checks
+// and then the whole helper for each one).
+GBA_NWS(xl_save_gate_ld) __attribute__((used, target("arm"), optimize("O2"))) static const u8 *xl_save_gate_ld(gba_t *g, u32 r10, const u32 *site, u32 a)
+{
+    if (!xl_save_gate(g, r10, site, true)) return NULL;
+    u32 ty = g->save_type;
+    if (ty == GBA_SAVE_SRAM) return &g->sram[a & 0x7FFF];
+    if (ty != GBA_SAVE_FLASH64 && ty != GBA_SAVE_FLASH128) return &g->xl_wsink[1];      // 0xFF
+    a &= 0xFFFF;
+    if (g->flash_id_mode && a < 2) return NULL;
+    return &g->sram[(u32)g->flash_bank << 16 | a];
+}
 GBA_NWS(xl_save_gate_st) __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate_st(gba_t *g, u32 r10, const u32 *site) { return xl_save_gate(g, r10, site, false); }
 
 // TM2CNT_H / TM3CNT_H (16-bit), enable changing (start or stop), no
@@ -764,9 +878,69 @@ static u32 xl_io_brk;                   // DEV: native I/O hits that set g->brk 
 #define TMR_MISS(k) return 0
 #endif
 static const u8 xl_tsh[4] = { 0, 6, 8, 10 };
-static u64 xl_timer_ctl(gba_t *g, u32 off, u16 v, const u32 *saved, const u32 *site)
+#define DMA_CTL(off) (0xC30C30u >> (((off) - 0xB0) >> 1) & 1)      // T222: (off - 0xB0) % 12 >= 8 for off = 0xB0-0xDF (as in gba_mem.c)
+// T148: cycles after the last sync to timer n's next overflow (its counter flushed); a cascaded one: not before the one it counts.
+GBA_NWS(xl_tm_rem) __attribute__((noinline)) static u32 xl_tm_rem(gba_t *g, u32 n)
 {
+    u16 c = IO16(g, 0x102 + 4 * n);
+    if (!(c & 0x80)) return 0x7FFFFFFF;
+    if (n && (c & 4)) return xl_tm_rem(g, n - 1);
+    return ((0x10000u - g->tm_counter[n]) << xl_tsh[c & 3]) - (u32)g->tm_last[n] + g->tm_delay[n];
+}
+// T148: 16-bit reads of other registers: a value that changes only at events and CPU stores (BG and window controls, timer
+// controls, the serial port: a transfer's end is an event), or a timer counter without an overflow in the cycles not yet ticked.
+// Fortress reads the serial registers and TM3 3,300 times per frame, Corvette and SSX measure their mixer with TM2 + TM3.
+// T179: IF with lazy timers (their IRQ on, but not in IE): up to date when none of them overflows in the cycles not yet ticked.
+GBA_NWS(xl_io_rare) __attribute__((noinline)) static bool xl_lazy_if(gba_t *g, const u32 *saved, const u32 *site)
+{
+    u32 p = xl_pending(g, saved, site);
+    if (p == ~0u) return false;
+    gba_tm_flush(g);
+    for (u32 n = 0; n < 4; n++) if ((g->irq_lazy >> n & 1) && p + 4 >= xl_tm_rem(g, n)) return false;
+    return true;
+}
+// A store to IE, IF or both (off, val; ie: the new IE): does it touch a lazy timer's bit? (IF acknowledge: a byte or halfword at 0x202, a word at 0x200)
+GBA_NWS(xl_io_rare) __attribute__((noinline)) static bool xl_lazy_st(gba_t *g, u32 os, u32 val, u32 ie)   // os: off | size << 16
+{
+    u32 off = os & 0xFFFF;
+    if (off >= 0x208) return false;
+    if (off == 0x203) val <<= 8; else if (off < 0x202) val = os >> 16 == 4 ? val >> 16 : 0;
+    return (ie | val) & ((u32)g->irq_lazy << 3);
+}
+GBA_NWS(xl_io_rare) __attribute__((noinline)) static s32 xl_io_rare(gba_t *g, u32 os, const u32 *saved, const u32 *site)   // os: off | size << 24
+{
+    u32 off = os & 0x00FFFFFE, sh = os >> 24 == 1 ? 8 * (os & 1) : 0, mk = os >> 24 == 1 ? 0xFF : 0xFFFF;   // T184: bytes (the serial library of Doom 2)
+    if (off >= 0x100 && off < 0x110 && !(off & 2)) {
+        u32 n = (off - 0x100) >> 2, p = xl_pending(g, saved, site);
+        gba_tm_flush(g);
+        if (p == ~0u || p + 4 >= xl_tm_rem(g, n)) return -1;
+        u16 c = IO16(g, 0x102 + 4 * n);
+        u32 v = g->tm_counter[n];
+        if ((c & 0x80) && !(n && (c & 4)) && p > g->tm_delay[n]) v += (p - g->tm_delay[n] + (u32)g->tm_last[n]) >> xl_tsh[c & 3];
+        g->epoch++;                                             // as io_read16
+        g->io_mask |= 4;
+        return (s32)((v & 0xFFFF) >> sh & mk);
+    }
+    if (!((off >= 0x100 && off < 0x110) || (off >= 0x120 && off < 0x12C) || off == 0x134 || (off >= 0x008 && off < 0x010))) return -1;
+    s32 v = (s32)gba_io_read_ns(g, 0x04000000 + off, 2);
+    g->io_reads--;                                              // the caller counts it
+    return (s32)((u32)v >> sh & mk);
+}
+void sio_write(gba_t *g, u32 v);
+static void xl_ne_cut(gba_t *g, u32 cnt, u32 rem0);
+// T181: timer 1 is like timer 2 when no FIFO runs from it and timer 2 does not count it.
+GBA_NWS(xl_tm_rem) __attribute__((noinline)) static bool xl_tm1_free(const gba_t *g)
+{
+    return !((IO16(g, 0x84) & 0x80) && (IO16(g, 0x82) & 0x4400)) && (IO16(g, 0x10A) & 0x84) != 0x84;
+}
+// T222: in NWRAM, in the space behind spin_vcount (from main RAM: 2,000 cycles per write in Corvette, 80 writes per frame; 4 Fantasticos); xl_pending
+// (ITCM) by pointer: the linker's Thumb veneer lies in main RAM.
+GBA_NWS(xl_timer_ctl) __attribute__((noinline)) static u64 xl_timer_ctl(gba_t *g, u32 off, u16 v, const u32 *saved, const u32 *site)
+{
+    u32 (*pend)(const gba_t *, const u32 *, const u32 *) = xl_pending;
+    __asm__("" : "+r"(pend));
     int n = (int)(off - 0x102) >> 2;
+    if (n == 1 && !xl_tm1_free(g)) return 0;                    // T181
     u16 old = IO16(g, off);
     bool on0 = old & 0x80, on1 = v & 0x80;
     if (!on0 && !on1) {
@@ -774,19 +948,27 @@ static u64 xl_timer_ctl(gba_t *g, u32 off, u16 v, const u32 *saved, const u32 *s
         // no counter effect). Seen: the Flash save loop's stop before reload
         // (Lazarus: ~57,000 per save).
     } else {
-        if (((old | v) & 0x04) || on0 == on1 || (gba_xlnotirq && ((old | v) & 0x40))) TMR_MISS(1);
-        if (n == 2 && (IO16(g, 0x10E) & 0x84) == 0x84) TMR_MISS(2);
-        u32 p = xl_pending(g, saved, site);
+        // T148: TM3 counting TM2 (no IRQ): no TM2 overflow in the cycles not yet ticked, then TM3 has no time in it
+        bool cas = ((old | v) & 0x04) != 0, up = n == 2 && (IO16(g, 0x10E) & 0x84) == 0x84;
+        if (on0 == on1 || (gba_xlnotirq && ((old | v) & 0x40)) || (cas && (n != 3 || ((old | v) & 0x40))) || (up && (IO16(g, 0x10E) & 0x40))) TMR_MISS(1);
+        gba_tm_flush(g);                                        // T125
+        u32 p = pend(g, saved, site);
         if (p == ~0u) TMR_MISS(3);
+        if ((cas || (up && on0)) && p + 4 >= xl_tm_rem(g, 2)) TMR_MISS(2);
+        if (cas && !(on0 ? old & 4 : v & 4)) TMR_MISS(2);       // the running mode decides
         if (on1 && (v & 0x40)) {            // start with IRQ: its first overflow
-            u64 ev = (u64)p + 2 + ((u64)(0x10000u - g->tm_reload[n]) << xl_tsh[v & 3]);
-            if (ev < g->next_event) TMR_MISS(4);
+            u32 ev = p + 2 + ((0x10000u - g->tm_reload[n]) << xl_tsh[v & 3]);   // (T222: 27 bits: no 64-bit shift call)
+            if (ev < g->next_event) {                           // T181: the run ends earlier (was: the interpreter; the Flash library's
+                u32 rem0 = g->next_event - p;                   // timeout timer, once per byte of a save)
+                g->next_event = ev;
+                xl_ne_cut(g, XL_CNT(saved[9]), rem0);
+            }
         }
-        if (on0) gba_timer_advance(g, n, p);
+        if (on0) { if (!cas) gba_timer_advance(g, n, p); }
         else {
             g->tm_counter[n] = g->tm_reload[n];
             g->tm_last[n] = 0;
-            g->tm_delay[n] = 2 + p;
+            g->tm_delay[n] = cas ? 2 : 2 + p;                   // cascaded: the delay is never used up
         }
     }
     if ((old | v) & 0x80) g->ev_ok = 0;  // as io_write16 (stays stopped: the next event cannot move)
@@ -806,12 +988,15 @@ static u64 xl_timer_ctl(gba_t *g, u32 off, u16 v, const u32 *saved, const u32 *s
 // interpreter's LDR, the time of region r & 15 (t_data). Out of line (rare).
 GBA_NWS(xl_io_high) __attribute__((noinline)) static u64 xl_io_high(gba_t *g, u32 a, u32 size, const u32 *site)
 {
-    if (!gba_xlnobuspc) g->bus_site = (u32)(uintptr_t)site;
-    u32 v = size == 4 ? gba_read32(g, a) : size == 2 ? gba_read16(g, a) : gba_read8(g, a);
+    bool st = size & 8;                                    // T148: a store there does nothing (gba_write*: only mem_writes); DKC 1: 1,680 per frame
+    size &= 7;
+    if (st) g->mem_writes++;
+    else if (!gba_xlnobuspc) g->bus_site = (u32)(uintptr_t)site;
+    u32 v = st ? 0 : size == 4 ? gba_read32(g, a) : size == 2 ? gba_read16(g, a) : gba_read8(g, a);
     if (size == 4 && (a & 3)) { u32 sh = (a & 3) * 8; v = (v >> sh) | (v << (32 - sh)); }   // as rot_read32
     xl_sink = v;
     u32 r = (a >> 24) & 15;
-    u32 d = (size == 4 ? g->tn32[r] : g->tn16[r]) + 1;     // t_data: loads + 1 internal cycle
+    u32 d = (size == 4 ? g->tn32[r] : g->tn16[r]) + !st;   // t_data: loads + 1 internal cycle
     if (g->pf_live) {
         u32 c = g->pf_c + d;
         g->pf_c = (u8)(c > g->pf_cap0 ? g->pf_cap0 : c);
@@ -833,8 +1018,11 @@ u32 gba_xlnodmawr;                      // A/B XLNODMAWR: native DMA starts into
 static u32 xl_dmr[8];                                // v148v DEV: DMA start refusals: 0 no enable 1 was on 2 timing/IRQ 3 dest 4 src 5 count 6 budget
 #endif
 u32 gba_xldmaarm_old;                   // A/B XLDMAARMOLD: non-immediate DMA enables leave native code (before v151t)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_xldmaarm_old 0
+#endif
 extern u32 gba_ev_probe_dmac(gba_t *g, int n, u16 v);
-__attribute__((noinline, cold)) static int xl_dma_ok(gba_t *g, u32 off, u32 size, u32 val, u32 saved9)
+GBA_NWT2 static int xl_dma_ok(gba_t *g, u32 off, u32 size, u32 val, u32 saved9)
 {
     int n = (int)(off - 0xB0) / 12;
     u16 v = (u16)(size == 4 ? val >> 16 : val), old = IO16(g, 0xBA + 12 * n);
@@ -852,8 +1040,9 @@ __attribute__((noinline, cold)) static int xl_dma_ok(gba_t *g, u32 off, u32 size
         // a FIFO refill): only when it does not (this block's budget came from
         // g->next_event). Chessmaster: its sound IRQ re-arms DMA1/2 (no repeat),
         // ~68 interpreter round trips per frame.
+        // T105: an earlier event after this access: the budget is cut (xl_io_do, xl_ne_cut).
         u32 pd_ = gba_ev_probe_dmac(g, n, v);
-        if (pd_ < g->next_event) DMR(2);
+        if (pd_ < g->next_event && pd_ <= g->tick_pending + g->ins_pending + g->xl_used + XL_CNT(saved9)) DMR(2);
         return n;
     }
     if (v & 0x7000) DMR(2);                                  // not immediate, or IRQ
@@ -884,8 +1073,10 @@ __attribute__((noinline, cold)) static int xl_dma_ok(gba_t *g, u32 off, u32 size
     u32 c = (w ? g->tn32[sr] + g->tn32[dr] : g->tn16[sr] + g->tn16[dr]) + 4 +
             (cntl - 1) * (w ? g->ts32[sr] + g->ts32[dr] : g->ts16[sr] + g->ts16[dr]);
     if (sr >= 8) c += ((cntl << (w ? 2 : 1)) / 0x20000 + 1) * (w ? g->tn32[sr] : g->tn16[sr]);
-    u32 used = (saved9 + (saved9 << 16)) >> 16;
-    if ((s32)g->jit_dyn_lim >> 16 < (s32)(used + c + XL_IO_MARGIN)) DMR(6);
+    u32 used = XL_CNT(saved9);
+    // T114: an event inside the DMA waits for the next taken branch or synced access, in the interpreter too (M3 rule): only
+    // the 16-bit fields of the budget count.
+    if ((s32)(used + c) > 28000 || ((s32)g->jit_dyn_lim >> 16) - (s32)(used + c) < -28000) DMR(6);
 #undef DMR
     return n;
 }
@@ -912,7 +1103,14 @@ __attribute__((noinline, cold)) static u32 xl_dma_store(gba_t *g, u32 a, u32 siz
 // (it syncs, the DMA runs there). g->hbl_lazy (set by hb_dist) gates this check; it is
 // cleared here when no such HBlank start can come before the next event. Returns the
 // limit for the pending cycles: lim, or the distance to that HBlank start if earlier.
-extern u32 gba_hb_visonly, gba_hb_lineend, gba_sync_all, gba_hb_allines;
+extern u32 gba_hb_allines;
+#ifdef ODSI_DEV
+extern u32 gba_hb_visonly, gba_hb_lineend, gba_sync_all;
+#else
+#define gba_hb_visonly 0
+#define gba_hb_lineend 0
+#define gba_sync_all 0
+#endif
 GBA_WARM static u32 xl_hbl_lim(gba_t *g, u32 lim)
 {
     u16 stat = IO16(g, 0x004);
@@ -928,6 +1126,111 @@ GBA_WARM static u32 xl_hbl_lim(gba_t *g, u32 lim)
     return d < lim ? d : lim;
 }
 
+// T105: a native store that moves the next event. The budget of the running code comes from the old one: jit_dyn_lim (its
+// due checks) and, through xl_avcut, xlate_enter's avail get the earlier end. cnt: the running code's cycles (r10),
+// rem0: cycles from this access to the old event.
+static u32 xl_avail GBA_DTCMB;                           // T205: avail of the running code (set before each run)
+static u32 xl_avcut GBA_DTCMB, xl_shift GBA_DTCMB;       // T139: xl_shift: cycles to add to r10 (taken out of xl_used)
+GBA_NWS(gba_xl_io) __attribute__((noinline, target("arm"), optimize("O2"))) static void xl_ne_cut(gba_t *g, u32 cnt, u32 rem0)
+{
+    // T205: against the end of the budget, not the old event (rem0): sound DMA off, then on: the event goes later (the budget
+    // stays), then back to the same place. The cut made avail negative: no event point and an exit at every branch, 64 blocks
+    // long (Sword of Mana: 18 times per frame, 22 % of the time).
+    (void)rem0;
+    s32 pos = (s32)(g->xl_used + cnt), rem = (s32)(g->next_event - g->tick_pending - g->ins_pending) - pos;
+    s32 rav = (s32)(xl_avail - xl_avcut) - pos;
+    if (rem >= rav) return;                                       // not earlier: the old end stays (one extra sync)
+    xl_avcut += (u32)(rav - rem);
+    s32 l = (s32)cnt + rem - 1;
+#if XL_BIAS
+    if (l < -1) { u32 d = (u32)(-1 - l); g->xl_used -= d; xl_shift += d; }
+#else
+    if (l < (s32)g->jit_dyn_lim >> 16) g->jit_dyn_lim = (u32)l << 16;
+#endif
+}
+// T105: stores that left native code (~1,000+ cycles each): DISPSTAT (NFS, Stuntman: line-match chains, ~110 per frame)
+// and a DMA control that stays or becomes disabled (Sword of Mana: ~140). As io_write16, without the sync: no line end or
+// HBlank start may lie in the p cycles not yet ticked (DISPSTAT), and the new next event must come after them. 0: the interpreter.
+GBA_NWS(gba_xl_io) __attribute__((noinline, target("arm"), optimize("O2"))) static bool xl_io_ctl(gba_t *g, u32 off, u32 size, u32 val, u32 p, u32 cnt)
+{
+    if (g->in_dma || g->hbl_lazy) return false;
+    if (off >= 0xB0) {                                            // CNT_H without the enable bit
+        IO16(g, off) = (u16)val;
+        g->ev_ok = 0;                                             // (events can only go: the old end stays)
+    } else {
+        u16 old = IO16(g, 4);
+        u32 v = size == 2 ? val : off & 1 ? (old & 0xFFu) | (val & 0xFF) << 8 : (old & 0xFF00u) | (val & 0xFF);
+        u32 lc = g->line_cycle + p;
+        if (lc >= XL_CYC_LINE || (lc >= 960 && !(old & 2))) return false;
+        IO16(g, 4) = (u16)((old & 7) | (v & 0xFFF8));
+        extern u64 ev_oabs;
+        g->ev_abs = ev_oabs = 0;                                  // T213: only the line and HBlank parts again (ev_lines)
+        u32 rem0 = g->next_event - p, ne = gba_event_dist(g);
+        if (ne <= p) { IO16(g, 4) = old; g->ev_ok = 0; return false; }
+        if (ne < g->next_event) { g->next_event = ne; xl_ne_cut(g, cnt, rem0); }
+    }
+    g->epoch++;
+    g->mem_writes += 2;                                           // wr16 + gba_write16 (as xl_timer_ctl)
+    return true;
+}
+// T177: 0: the interpreter, 1: a plain store may follow, 2: stored here. WAITCNT with the value it has (the EEPROM library, twice per
+// 8 bytes): io_write16 changes nothing.
+GBA_NWS(gba_xl_io) __attribute__((noinline, target("arm"), optimize("Os"))) static int xl_io_last(gba_t *g, u32 os, u32 val, const u32 *saved, const u32 *site)   // os: off | size << 24
+{
+        u32 off = os & 0x00FFFFFF;
+        // T184: the serial registers (halfword or byte; a write that starts a transfer makes an event: the interpreter) and a byte into a
+        // timer control: the serial library of Doom 2 and 4 Fantasticos (8 interpreter round trips per serial or timer IRQ)
+        if (off - 0x210 < 0xF0 && os >> 24 == 2) {              // T206: no register there (The Lord of the Rings: 0x040002BA for IF, in every HBlank IRQ)
+            IO16(g, off) = (u16)val;
+            g->mem_writes++; g->epoch++;
+            return 2;
+        }
+        bool sio = off - 0x120 < 12;
+        if (sio || os >> 24 == 1) {
+            if (!sio && off != 0x106 && off != 0x10A && off != 0x10E) return 0;
+            u32 v = val & 0xFFFF, o = off & ~1u;
+            if (os >> 24 == 1) {                                // as gba_write8
+                u32 cur = gba_io_read_ns(g, 0x04000000 + o, 2);
+                g->io_reads--;
+                v = off & 1 ? (cur & 0xFF) | (val & 0xFF) << 8 : (cur & 0xFF00) | (val & 0xFF);
+            }
+            if (!sio) { u8 c = g->pf_c; bool ok = xl_timer_ctl(g, o, (u16)v, saved, site) != 0; g->pf_c = c; return ok ? 2 : 0; }
+            if (o == 0x128) {
+                if (g->sio_on || (!(IO16(g, 0x134) & 0x8000) && (v & 0x2081) == 0x0081)) return 0;
+                sio_write(g, v);
+            } else IO16(g, o) = (u16)v;
+            g->mem_writes++; g->epoch++;
+            return 2;
+        }
+        if (off == 0x204) {
+            if ((val ^ IO16(g, 0x204)) & 0x5FFF) return 0;
+            g->mem_writes++; g->epoch++;
+            return 2;
+        }
+        if (off != 0x108 && off != 0x10C && !(off == 0x104 && xl_tm1_free(g))) return 0;
+        {
+            // TM2/TM3 reload. A running timer could overflow in the cycles
+            // not yet ticked, with the old value: only when its next overflow
+            // comes after this write (then the later tick sees only overflows
+            // after it, which use the new value, as in the interpreter).
+            u16 ctl = IO16(g, off + 2);
+            if (ctl & 0x80) {
+                int n = (int)(off - 0x100) >> 2;
+                bool cas = (ctl & 4) || (n == 2 && (IO16(g, 0x10E) & 0x84) == 0x84);
+                if (cas && ((IO16(g, 0x10E) & 0x40) || ((ctl & 4) && n != 3))) TMR_MISS(5);   // T148: cascades without an IRQ are no event
+                gba_tm_flush(g);                                // T125
+                u32 p = xl_pending(g, saved, site);
+                if (p == ~0u) TMR_MISS(6);
+                u64 rem = xl_tm_rem(g, (u32)n);
+                if ((u64)p + 4 >= rem) TMR_MISS(7);
+            }
+            if (off == 0x108 && (IO16(g, 0x10A) & 0x80) && (IO16(g, 0x10E) & 0xC4) == 0xC4) return 1;   // TM3 counts TM2 and has the IRQ: the next event can move (T182: without the IRQ it uses the counter only)
+        }
+        // T181: stored here as io_write16 does it, without the sync and the next-event pass (Flash library: twice per byte of a save)
+        g->tm_reload[(off - 0x100) >> 2] = (u16)val;
+        g->mem_writes++; g->epoch++;
+        return 2;
+}
 static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const u32 *saved, const u32 *site)
 {
     if (gba_xlnoio) return 0;
@@ -937,7 +1240,8 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
     {   // M3: an event can be due inside a block now; the interpreter's I/O
         // access syncs (processes it) there. Due at this access: miss.
         u32 p = xl_pending(g, saved, site);
-        if (p == ~0u || p >= g->next_event) return 0;
+        if (p == ~0u) return 0;
+        if (p >= g->next_event) { extern u32 xl_iodue; if (a - 0x04000000 < 0x400) xl_iodue = p; return 0; }   // T214: xl_due
     }
     u32 insn = site[1], val = 0;
     s32 vc_val = -1;                     // VCOUNT load answered here
@@ -995,15 +1299,23 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
                 // DISPCNT (only CPU writes change it): no time in them.
                 vc_val = off == 0x130 ? (s32)g->keys : (s32)IO16(g, 0x000);
                 g->io_mask |= 4;                 // as io_read16
-            } else if (!gba_xlnodmald && !gba_xlnoiox && off >= 0xB8 && end < 0xE0 && (off - 0xB0) % 12 >= 8 &&
-                       (off - 0xB0) / 12 == (end - 0xB0) / 12) {
+            } else if (!gba_xlnodmald && !gba_xlnoiox && off >= 0xB8 && end < 0xE0 && DMA_CTL(off) &&
+                       DMA_CTL(end)) {         // (T222: one channel: size <= 4)
                 // v148v: DMA count/control (busy polls: DBZ 87 k exits per 300 frames). Only CPU
                 // stores and DMA ends change them; no DMA end lies in the cycles not yet ticked
                 // (xl_pending above: no event due), immediate DMAs end inside their store.
                 // (v149a: fast mode too; the runaway was the fast-mode stall inside the helper's sync)
                 io_ns = !gba_xlnoirqd;
-            } else if (!irq_regs) return 0;   // others change with time (timers) or are rare
-            else if (g->irq_lazy && off <= 0x203 && end >= 0x202) return 0;   // v151g: IF may lag (timer IRQ not in IE)
+            } else if (off == 0x005 && size == 1 && !gba_xlnoiox) {
+                vc_val = IO16(g, 0x004) >> 8;    // T105: the line of the match: CPU stores only
+                g->io_mask |= 1;
+            } else if (((off >= 0xB0 && end < 0xE0 && !DMA_CTL(off) && !DMA_CTL(end)) || (off >= 0x210 && end < 0x300) || (off >= 0x010 && end < 0x058)) && !gba_xlnoiox) {     // T222: 0x010-0x057: display registers, mostly write-only (Inspector Gadget reads them all: 22 per frame)
+                io_ns = true;                    // T206: DMA addresses: write-only (open bus, bus_site below): no time in them. Games read them back
+                                                 // after the store (Dragon Ball Z - Advance Adventure: 320 exits per frame)
+            } else if (!irq_regs) {          // T148: others: xl_io_rare
+                if (size > 2 || gba_xlnoiox || (vc_val = xl_io_rare(g, off | size << 24, saved, site)) < 0) return 0;
+            }
+            else if (g->irq_lazy && off <= 0x203 && end >= 0x202 && !xl_lazy_if(g, saved, site)) return 0;   // v151g: IF may lag (timer IRQ not in IE)
             else io_ns = !gba_xlnoirqd;      // v148w: IE/IF/IME change at events and CPU stores only
         } else if (irq_regs) {           // no IRQ may become pending in the block
             u32 ie = IO16(g, 0x200), iff = IO16(g, 0x202), ime = IO16(g, 0x208);
@@ -1014,7 +1326,10 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
                 else if ((b & ~1u) == 0x208) ime = (ime & ~(0xFFu << sh)) | (v << sh);
             }
             if ((ime & 1) && (ie & iff & 0x3FFF) && !(g->cpsr & 0x80)) return 0;
-            if (g->irq_lazy) return 0;   // v151g: IF may lag / an IE store may make a lazy timer IRQ an event: the interpreter
+            // v151g: IF may lag / an IE store may make a lazy timer IRQ an event: the interpreter. T114: not for IME, and not
+            // for an acknowledge without the lazy timers' bits: those bits of IF are not in IE, and a later overflow sets them.
+            // T179: an IE store without the lazy timers' bits changes nothing for them (Powerpuff, ISS: two per HBlank IRQ).
+            if (g->irq_lazy && xl_lazy_st(g, off | size << 16, val, ie)) return 0;
             if (!gba_xlnoirqd && ((size == 2 && off != 0x20A) || (size == 4 && off == 0x200))) {
                 // v148v: the store as io_write16 does it, without gba_write16's sync, brk and
                 // next-event pass: no event is due in the cycles not yet ticked (xl_pending
@@ -1024,7 +1339,12 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
                 g->mem_writes++; g->epoch++;
                 irq_direct = true;
             }
-        } else if (size == 2 && (off == 0x10A || off == 0x10E)) {
+        } else if (!gba_xlnoiox && ((off >= 4 && end <= 5) ||
+                   (size == 2 && off >= 0xBA && off <= 0xDE && (off - 0xBA) % 12 == 0 && !(val & 0x8000)))) {
+            u32 p = xl_pending(g, saved, site), r10 = saved[9];    // T105
+            if (p == ~0u || !xl_io_ctl(g, off, size, val, p, XL_CNT(r10))) return 0;
+            irq_direct = true;
+        } else if (size == 2 && (off == 0x10A || off == 0x10E || off == 0x106)) {
             return xl_timer_ctl(g, off, (u16)val, saved, site);
         } else if (!gba_xlnoiox && off >= 0xB0 && end < 0xE0 && (off - 0xB0) / 12 == (end - 0xB0) / 12
                    && (end - 0xB0) % 12 <= 9) {      // SAD, DAD, CNT_L of one channel, not CNT_H
@@ -1034,29 +1354,20 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
             if (dma_n < 0) return 0;
         } else if (!gba_xlnoiox && size >= 2 && off >= 0x008 && end < 0x056) {
             // BG control / scroll / affine, window, mosaic, blend: plain stores
-            // in the core (io_write16 default; no event input; the DS frame
-            // is drawn from them at VBlank).
+            // in the core (io_write16 default; no event input).
+            // T217: gba_write16 logs them with the line of g->vcount: right only if no line end lies in the cycles not yet
+            // ticked. Else the interpreter (it syncs first). xl_io4_c takes nearly all of them before.
+            if (g->line_cycle + xl_pending(g, saved, site) >= XL_CYC_LINE) return 0;
             // DMA source / destination (and the 16-bit count): stored only;
             // the channel latches them when its control enables it.
         } else if (!gba_xlnodmald && !gba_xlnodisps && !gba_xlnoiox && size == 2 && off == 0x000) {
             // v148v: DISPCNT: a plain store in the core; read only at VBlank (gba_render, an event)
             // and by VRAM byte stores (the C helper, at run time). Colin McRae: 64 k exits / 300 frames.
-        } else if (size == 2 && (off == 0x108 || off == 0x10C)) {
-            // TM2/TM3 reload. A running timer could overflow in the cycles
-            // not yet ticked, with the old value: only when its next overflow
-            // comes after this write (then the later tick sees only overflows
-            // after it, which use the new value, as in the interpreter).
-            u16 ctl = IO16(g, off + 2);
-            if (ctl & 0x80) {
-                int n = (int)(off - 0x100) >> 2;
-                if ((ctl & 4) || (n == 2 && (IO16(g, 0x10E) & 0x84) == 0x84)) TMR_MISS(5);   // cascades
-                u32 p = xl_pending(g, saved, site);
-                if (p == ~0u) TMR_MISS(6);
-                u64 rem = ((u64)(0x10000u - g->tm_counter[n]) << xl_tsh[ctl & 3]) - g->tm_last[n] + g->tm_delay[n];
-                if ((u64)p + 4 >= rem) TMR_MISS(7);
-            }
-        } else {
-            return 0;
+            if (g->line_cycle + xl_pending(g, saved, site) >= XL_CYC_LINE) return 0;      // T217
+        } else {                             // T177: rare ones out of line (TM2/TM3 reload, WAITCNT)
+            int k = size != 4 ? xl_io_last(g, off | size << 24, val, saved, site) : 0;
+            if (!k) return 0;
+            irq_direct = k == 2;
         }
     } else if (r == 0x0E || r == 0x0F) {
         // 8-bit bus: 16/32-bit stores stay with the interpreter; v105: wider loads
@@ -1064,9 +1375,9 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
         if (size != 1 && (store || gba_xlnoopen)) return 0;
         // SRAM can cost more than the block's budget assumed per access: only
         // far from the next event (used: r10 = instructions + extra << 16).
-        u32 used = (saved[9] + (saved[9] << 16)) >> 16;
+        u32 used = XL_CNT(saved[9]);
         if ((s32)g->jit_dyn_lim >> 16 < (s32)(used + XL_IO_MARGIN)) return 0;   // (M3: lim may be negative)
-    } else if ((r == 0 || r == 1 || (r >= 0x10 && !gba_xlnohigh)) && !store && !gba_xlnoopen) {
+    } else if ((r == 0 || r == 1 || (r >= 0x10 && !gba_xlnohigh)) && (!store || r >= 0x10) && !gba_xlnoopen) {
         // v105: BIOS (protected: last BIOS fetch) and unmapped 0x01 (open bus
         // from bus_pc, set below): plain reads with no time in them (Justice
         // League Chronicles walks a list through such addresses, ~4,000 per frame).
@@ -1074,9 +1385,9 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
         // region: 2.4 M interpreted passes in 600 frames). Their time is the
         // region (r & 15) one, as t_data: the save-region margin check too.
         if (r >= 0x10) {                 // (own path: the common one stays as before v140)
-            u32 used = (saved[9] + (saved[9] << 16)) >> 16;
+            u32 used = XL_CNT(saved[9]);
             if ((s32)g->jit_dyn_lim >> 16 < (s32)(used + XL_IO_MARGIN)) return 0;
-            return xl_io_high(g, a, size, site);
+            return xl_io_high(g, a, size | (u32)store << 3, site);
         }
     } else if (r >= 0x0A && r <= 0x0D && !store && !gba_xlnocart) {
         // v151b: Game Pak WS1/WS2 loads (WS0 0x08/0x09 has the stub's own path): value
@@ -1084,14 +1395,18 @@ static inline __attribute__((always_inline)) u64 xl_io_do(gba_t *g, u32 a, const
         // (address / 2), time t_data of region r as below. Not the EEPROM chip (0x0D of
         // an EEPROM game: serial state). Xploder Advance: a strlen over 0x0B3Cxxxx (past
         // its 128 KB ROM) left native code at every byte (99 % interpreted, 5.8 fps).
-        if (r == 0x0D && g->save_type == GBA_SAVE_EEPROM) return 0;
+        if (r == 0x0D && g->save_type == GBA_SAVE_EEPROM && size != 4) return 0;   // T206: a word: not the chip (cart_read32; Justice League Chronicles: 3,700 exits per frame)
     } else if (r < 5 || r > 7) {
         return 0;
     }
     if (!store && !gba_xlnobuspc) g->bus_site = (u32)(uintptr_t)site;   // v109: bus_pc resolved when used (gba_bus_fix)
     if (store) {
         if (irq_direct) { }
-        else if (__builtin_expect(dma_n >= 0, 0)) dma_c = xl_dma_store(g, a, size, val);   // v146c
+        else if (__builtin_expect(dma_n >= 0, 0)) {
+            u32 cnt = XL_CNT(saved[9]), rem0 = g->next_event - (g->tick_pending + g->ins_pending + g->xl_used + cnt);
+            dma_c = xl_dma_store(g, a, size, val);   // v146c
+            if ((size == 4 ? val >> 16 : val) & 0x3000) xl_ne_cut(g, cnt, rem0);   // T105
+        }
         else {
         g->mem_writes++;                 // as the interpreter's wr8/16/32
         if (size == 4) gba_write32(g, a, val);
@@ -1143,7 +1458,39 @@ GBA_WARM __attribute__((used)) u64 gba_xl_io_hbl(gba_t *g, u32 a, const u32 *sav
     if (p != ~0u && xl_hbl_lim(g, ~0u) <= p) return 0;                 // v152d (review E3): the interpreter
     return gba_xl_io(g, a, saved, site);
 }
-GBA_NWS(gba_xl_io) __attribute__((used, noinline, target("arm"), optimize("O2"))) u64 gba_xl_io(gba_t *g, u32 a, const u32 *saved, const u32 *site)
+// T104: g->xl_evl for the native code that runs now: one compare (xl_evl - used > 0) tells an I/O thunk that no event
+// is due in the cycles not yet ticked and that no lazy state (HBlank DMA, timer IRQ flags) or prefetch credit is live.
+// Set before each native run and after each C I/O access (it can sync).
+static inline __attribute__((always_inline)) void evl_set(gba_t *g)
+{
+#ifndef ODSI_DEV
+    s32 e = (s32)(g->next_event - g->tick_pending - g->ins_pending - g->xl_used);
+    if (g->next_event >= 0x40000000u || e > 0x7FFF) e = 0x7FFF;
+#if XL_BIAS
+    if (e < -0x7FFF || (g->hbl_lazy | g->pf_live)) e = (s32)0x80000000;   // T139: never "before the event"
+    else { e = (s32)((u32)e << 16); if (g->irq_lazy) e--; }
+    g->xl_evl = (u32)e;
+    return;
+#endif
+    if (e < 0 || (g->hbl_lazy | g->pf_live)) e = 0;
+    e <<= 16;
+    if (g->irq_lazy && e) e--;                               // T124: bit 0: lazy timer IRQ flags: only for the IRQ register thunks
+    g->xl_evl = (u32)e;
+#endif
+}
+__attribute__((section(".itcm.text.xlio"), noinline, target("arm"), optimize("O2"))) static void xl_evl_set(gba_t *g) { evl_set(g); }
+#if XL_BIAS
+// T139: xl_ne_cut moved the end of the run: the caller adds the cost (high word) to r10. A miss: r10 stays, so xl_used goes back.
+__attribute__((section(".nwram.text.rs_irq"), noinline)) static u64 xl_shift_fix(gba_t *g, u64 r)      // T223: was main RAM (170 cycles for 14 instructions; Need for Speed 41 per frame)
+{
+    u32 d = xl_shift; xl_shift = 0;
+    if ((u32)r) return r + ((u64)d << 32);
+    g->xl_used += d;
+    return r;
+}
+#endif
+// T213: small Thumb code: ~6,000 cycles per frame in 3.5 KB; the ITCM left over holds the hottest translated blocks (~70 cycles per frame and byte)
+__attribute__((section(".itcm.text.xlio"), used, noinline, target("thumb"), optimize("Os"))) u64 gba_xl_io(gba_t *g, u32 a, const u32 *saved, const u32 *site)   // T146: was ITCM
 {
 #ifdef ODSI_DEV
     u8 brk0 = g->brk;
@@ -1152,6 +1499,10 @@ GBA_NWS(gba_xl_io) __attribute__((used, noinline, target("arm"), optimize("O2"))
     u32 xio_t0 = cpuGetTiming();
 #endif
     u64 r = xl_io_do(g, a, saved, site);
+#if XL_BIAS
+    if (__builtin_expect(xl_shift, 0)) r = xl_shift_fix(g, r);
+#endif
+    xl_evl_set(g);
 #ifdef ODSI_DEV
     xio_ticks += cpuGetTiming() - xio_t0; xio_calls++;
     if (r) { jita_stats.io_hit++; iom_note(a, site, 1); } else { jita_stats.io_miss++; iom_note(a, site, 0); }
@@ -1226,22 +1577,23 @@ static void stub_time(u32 D, bool pf, bool cart)
 // The dirty byte is at (gba_rdirty - (EWRAM >> 8)) + (host >> 8).
 // EWRAM is 256-aligned. r12 = g supplies the zero byte. The short form
 // uses the store's shifted offset and leaves the base intact.
-static bool short_ram(void) { return !(gba_astra4_off & 8); }
-static u32 mark_base(void)
+static inline __attribute__((always_inline)) bool short_ram(void) { return !(gba_astra4_off & 8); }   // T89: stays inline (a veneer moved the others)
+// T95: one base per region (reg: 0 IWRAM, 1 EWRAM): the arrays are in DTCM / NWRAM.
+static u32 mark_base(u32 reg)
 {
-    return (u32)(uintptr_t)gba_rdirty - ((u32)(uintptr_t)tg->ewram >> 8)
+    return (u32)(uintptr_t)(reg ? gba_rdirty : gba_rdirty_iw) - ((u32)(uintptr_t)(reg ? tg->ewram : tg->iwram) >> 8)
            - (short_ram() ? 0u : (u32)(uintptr_t)tg);
 }
 static u32 rm_lit_at;
 static void rm_lit(void)
 {
     rm_lit_at = cn;
-    E(mark_base());
+    E(mark_base(0)); E(mark_base(1));
 }
-static void emit_mark(u32 x, u32 h)
+static void emit_mark(u32 x, u32 h, u32 reg)
 {
     if (!rm_ok) return;
-    E(0xE51F0000 | (x << 12) | ((cn + 2 - rm_lit_at) * 4));    // ldr rX, [pc, #-off]  (lit)
+    E(0xE51F0000 | (x << 12) | ((cn + 2 - rm_lit_at - reg) * 4));    // ldr rX, [pc, #-off]  (lit)
     if (short_ram()) {
         E(0xE7C0C420 | (x << 16) | h);                        // strb r12, [rX, rH, lsr #8]
         return;
@@ -1277,12 +1629,30 @@ static void save_time(bool load)
 // loads set bus_pc). Cost g->tn16[14] (+ 1 for loads); stores: mem_writes += 2
 // (as wr8 + gba_write8). SRAM: g->sram[a & 0x7FFF] (stores: save_dirty,
 // epoch++). EEPROM / no save: loads read 0xFF (xl_wsink[1]), stores have no
-// effect (xl_wsink[0]). Flash: the helper. Go! Go! Beckham [E] (EEPROM) reads
+// effect (xl_wsink[0]). Flash stores: the helper. Go! Go! Beckham [E] (EEPROM) reads
 // and writes 0x0E000000 ~3,000 times per frame each.
 // Entered from the dispatch (r11 >> 24 == 0x0E); out: branch to ret / jr
 // (r11 = host), or the helper jump (r0 free: odsi_xl_io reads r11).
 static void emit_save_access(bool load, u32 jr_at, u32 ret_at)
 {
+    if (load) {                         // T163
+        E(0xE92D500E);                  // stmfd sp!, {r1-r3, r12, lr}
+        E(0xE1A0000C);                  // mov r0, r12       (g)
+        E(0xE1A0100A);                  // mov r1, r10       (counts)
+        E(0xE1A0200E);                  // mov r2, lr        (site)
+        E(0xE1A0300B);                  // mov r3, r11       (address)
+        E(0xE59FC000);                  // ldr r12, [pc]
+        E(0xEA000000);                  // b over
+        E((u32)(uintptr_t)xl_save_gate_ld);
+        E(0xE12FFF3C);                  // blx r12
+        E(0xE8BD500E);                  // ldmfd sp!, {r1-r3, r12, lr}
+        E(0xE3500000);                  // cmp r0, #0
+        E(0x059CF000 | OFF_XLIO);       // ldreq pc, [r12, #xl_io]
+        E(0xE1A0B000);                  // mov r11, r0
+        save_time(true);
+        E(b_word(0xE, cn, ret_at));
+        return;
+    }
     E(0xE52D1004);                      // str r1, [sp, #-4]!
     E(0xE92D500E);                      // stmfd sp!, {r1-r3, r12, lr}
     E(0xE1A0000C);                      // mov r0, r12       (g)
@@ -1290,7 +1660,7 @@ static void emit_save_access(bool load, u32 jr_at, u32 ret_at)
     E(0xE1A0200E);                      // mov r2, lr        (site)
     E(0xE59F3000);                      // ldr r3, [pc]
     E(0xEA000000);                      // b over
-    E((u32)(uintptr_t)(load ? xl_save_gate_ld : xl_save_gate_st));
+    E((u32)(uintptr_t)xl_save_gate_st);
     E(0xE12FFF33);                      // blx r3
     E(0xE8BD500E);                      // ldmfd sp!, {r1-r3, r12, lr}
     E(0xE3500000);                      // cmp r0, #0
@@ -1356,7 +1726,10 @@ static void emit_stub(bool load, u32 amask, bool pf)
     // v105: word loads: no alignment check. RAM and ROM pages: the DSi's ARM9
     // (ARMv5, legacy mode) rotates an unaligned LDR like the GBA's ARM7TDMI;
     // the I/O helper serves only SRAM ones (the byte repeated: rotation-free).
-    if (amask && !(load && amask == 3 && !gba_xlnoopen)) { E(0xE31B0000 | amask); fx[nf++] = 0x10000000 | cn; E(0); }   // tst r11, #m ; bne miss
+    // T150: a store there: the GBA drops the low address bits (below; SSX Tricky's decompressor: strh at odd addresses, 4,000 per
+    // frame, and the interpreter went on from each of them to the end of the block).
+    u32 bodd = 0;
+    if (amask && !(load && amask == 3 && !gba_xlnoopen)) { E(0xE31B0000 | amask); if (load) fx[nf++] = 0x10000000 | cn; else bodd = cn; E(0); }   // tst r11, #m ; bne miss
     E(0xE1A00C2B);                      // mov r0, r11, lsr #24
     bool vid = !gba_xlnovid && (load || amask);
     bool sav = !amask && !gba_xlnosavest && !gba_xlnoio;
@@ -1436,6 +1809,7 @@ static void emit_stub(bool load, u32 amask, bool pf)
     E(0xE1A0B88B);                      // mov r11, r11, lsl #17
     E(0xE080B8AB);                      // add r11, r0, r11, lsr #17
     stub_time(1 + I, pf, false);
+    if (!load) emit_mark(0, 11, 0);     // written-page mark (r0 is free here)
     u32 biwhit = cn; E(0);              // b hit
     u32 ew = cn;
     if (!load) {
@@ -1446,8 +1820,8 @@ static void emit_stub(bool load, u32 amask, bool pf)
     E(0xE1A0B70B);                      // mov r11, r11, lsl #14
     E(0xE080B72B);                      // add r11, r0, r11, lsr #14
     stub_time((amask == 3 ? 6 : 3) + I, pf, false);
+    if (!load) emit_mark(0, 11, 1);
     u32 hit = cn;
-    if (!load) emit_mark(0, 11);        // written-page mark (r0 is free here)
     u32 jr = cn;                        // v106: video stores join here (XLVERIFY journal, then return)
 #ifdef ODSI_DEV
     if (!load && xv_journal) {          // XLVERIFY: journal the store (host address, old value, width)
@@ -1477,9 +1851,20 @@ static void emit_stub(bool load, u32 amask, bool pf)
     u32 vat[3] = { 0, 0, 0 };
     if (vid) {
         for (int k = 0; k < 3; k++) {
-            u32 r = 5 + (u32)k;
+            u32 r = 5 + (u32)k, lit = cn;
+            const bool vmk = r == 6 && !load && rm_ok && short_ram();
+            if (vmk) { E((u32)(uintptr_t)gba_vmark); E((u32)(uintptr_t)tg->vram); }
             vat[k] = cn;
-            if (r == 6) {
+            if (vmk) {                  // T111: one byte mark (was: a bit in vram_dirty, 14 instructions; 4600 stores per frame in NFS MW)
+                E(0xE1A0B78B);          // mov r11, r11, lsl #15
+                E(0xE1A0B7AB);          // mov r11, r11, lsr #15   (o = a & 0x1FFFF)
+                E(0xE35B0B60);          // cmp r11, #0x18000
+                E(0x224BB902);          // subhs r11, r11, #0x8000
+                E(0xE51F0000 | (cn + 2 - lit) * 4);          // ldr r0, [pc, #-off]   (gba_vmark)
+                E(0xE7C0C52B);          // strb r12, [r0, r11, lsr #10]
+                E(0xE51F0000 | (cn + 2 - lit - 1) * 4);      // ldr r0, [pc, #-off]   (g->vram)
+                E(0xE080B00B);          // add r11, r0, r11
+            } else if (r == 6) {
                 E(0xE1A0078B);          // mov r0, r11, lsl #15
                 E(0xE1A007A0);          // mov r0, r0, lsr #15     (o = a & 0x1FFFF)
                 E(0xE3500B60);          // cmp r0, #0x18000
@@ -1514,6 +1899,12 @@ static void emit_stub(bool load, u32 amask, bool pf)
         }
     }
     if (sav) { cb[bsav] = b_word(0x0, bsav, cn); emit_save_access(load, load ? ret : jr, ret); }
+    if (bodd) {
+        cb[bodd] = b_word(0x1, bodd, cn);
+        E(0xE35B0408);                  // cmp r11, #0x08000000
+        E(0x33CBB000 | amask);          // biclo r11, r11, #m
+        E(b_word(0x3, cn, bodd + 1));   // blo back   (else: the save memory rotates bytes: miss)
+    }
     u32 miss = cn;
     E(0xE49D0004);
     E(0xE128F000);
@@ -1630,7 +2021,7 @@ static void emit_stf(u32 reg, u32 amask, const u32 *full)
 {
     emit_fast_prefix(reg, amask, full);
     fast_ram_hit(reg, reg ? (amask == 3 ? 6 : 3) : 1);
-    emit_mark(0, 11);                   // written-page mark (r0 free, flags untouched)
+    emit_mark(0, 11, reg);              // written-page mark (r0 free, flags untouched)
     E(0xE49D0004);                      // ldr r0, [sp], #4
     E(0xE28EF004);                      // add pc, lr, #4
 }
@@ -1675,7 +2066,7 @@ static void emit_fe(u32 reg, u32 amask, bool load, bool pf, const u32 *full)
         E(0xE2810000 | tg->pf_cap0);    // add r0, r1, #cap       (min(c + D, cap))
         E(0xE5CC0000 | OFF_PFC);        // strb r0, [r12, #pf_c]
     }
-    if (!load) emit_mark(0, 11);        // written-page mark
+    if (!load) emit_mark(0, 11, reg);   // written-page mark
     E(0xE8BD0003);                      // ldmfd sp!, {r0, r1}
     E(0xE28EF004);                      // add pc, lr, #4
     cb[bfb] = b_word(0xE, bfb, cn);
@@ -1727,6 +2118,13 @@ static void short_range(bool ew, bool load, u32 *smc, u32 *wrap)
     if (load) E(0xE28AA801);
 }
 
+static void emit_mark2(u32 reg)              // first and last byte of a range store (r11 = host, r1 = bytes)
+{
+    emit_mark(0, 11, reg);
+    E(0xE08B1001);                           // add r1, r11, r1
+    E(0xE2411001);                           // sub r1, r1, #1
+    E(0xE7C0C421);                           // strb r12, [r0, r1, lsr #8]
+}
 static void emit_rstub(bool load, bool pf)
 {
     E(0xE52D0004);                      // str r0, [sp, #-4]!
@@ -1798,16 +2196,12 @@ static void emit_rstub(bool load, bool pf)
     u32 iw = cn, ew, bm2, bm3, bh, hit;
     if (short_ram() && !pf) {
         short_range(false, load, &bsmc[0], &bm2);
+        if (!load && rm_ok) emit_mark2(0);
         bh = cn; E(0);
         ew = cn;
         short_range(true, load, &bsmc[1], &bm3);
+        if (!load && rm_ok) emit_mark2(1);
         hit = cn;
-        if (!load && rm_ok) {
-            emit_mark(0, 11);
-            E(0xE08B1001);                   // add r1, r11, r1
-            E(0xE2411001);                   // sub r1, r1, #1
-            E(0xE7C0C421);                   // strb r12, [r0, r1, lsr #8]
-        }
     } else {
         if (!load) {                        // v152b (review E5): the running block's code, also through a RAM mirror
             E(0xE3CBB8FF);                  // bic r11, r11, #0xFF0000
@@ -1861,11 +2255,7 @@ static void emit_rstub(bool load, bool pf)
         E(0xE080B72B);                      // add r11, r0, r11, lsr #14
         hit = cn;
         if (!load && rm_ok) {               // written-page marks: first and last byte of the range
-            emit_mark(0, 11);
-            E(0xE59E1000);                  // ldr r1, [lr]   (bytes)
-            E(0xE08B1001);                  // add r1, r11, r1
-            E(0xE2411001);                  // sub r1, r1, #1
-            emit_mark(0, 1);
+            ovf = true;                     // T95: this form (A/B switch, prefetch) does not know the region here
         }
         cb[biwt] = b_word(0xE, biwt, tim);
         cb[bewt] = b_word(0xE, bewt, ewt);
@@ -1943,7 +2333,7 @@ static const u32 irqregs_code[132] = {
     0xE59C0104, 0xE040000A, 0xE040080A, 0xE3500000, 0xBA00007D, 0xE5DC0087,
     0xE3500000, 0x1A00007A, 0xE28C0C16, 0xE1D00BBA, 0xE3500000, 0x1A000076,
     0xE92D03FE, 0xE59E1000, 0xE1A02C21, 0xE35200EA, 0x1A00006E, 0xE1A01401,
-    0xE08E1341, 0xE2811008, 0xE1A0280A, 0xE1A02822, 0xE082282A, 0xE5913000,
+    0xE08E1341, 0xE2811008, 0xE1A0280A, 0xE1A02822, 0xE082284A, 0xE5913000,
     0xE3C300FF, 0xE22004E2, 0xE220088A, 0xE2300A0A, 0x020300FF, 0x00822000,
     0x05B13004, 0xE3C300FF, 0xE22004E2, 0xE220088A, 0xE2300B2A, 0x020300FF,
     0x00822000, 0xE28C1A01, 0xE59106A4, 0xE0822000, 0xE59106B0, 0xE0822000,
@@ -1962,10 +2352,367 @@ static const u32 irqregs_code[132] = {
     0x1A00000C, 0xE5954000, 0xE59C00FC, 0xE2800002, 0xE58C00FC, 0xE28AA803,
     0xE58CE0EC, 0xE59FB01C, 0xE58B4000, 0xE8BD03FE, 0xE49D0004, 0xE128F000,
     0xE49D0004, 0xE28EF004, 0xE8BD03FE, 0xEA000000, 0x00000000, 0xE1A00000 };
+// irqregs.s with --defsym LAZYIF=1: words 10..36.
+// The short pending-cycle calculation frees space for the timer guards.
+u32 gba_native_if_old;
+static const u32 lazy_if_code[27] = {
+    0xE3500000, 0x1A000004, 0xE92D03FE, 0xE1A0280A, 0xE1A02822, 0xE082284A,
+    0xEA000013, 0xE92D03FE, 0xE28C8C0B, 0xE1D88AB6, 0xE2088078, 0xE1D081A8,
+    0x1A000068, 0xE59E1004, 0xE3110601, 0x1AFFFFF2, 0xE31B0002, 0x0A000063,
+    0xE2011A0F, 0xE3510A09, 0x8A000060, 0xE2511A01, 0x459D4028, 0x579D4521,
+    0xE1140180, 0x1A00005B, 0xEAFFFFE7,
+};
+// T104: direct IRQ register accesses. An access to IE, IF or IME went stub -> kio -> irqregs: ~150 cycles, up to 2,000
+// times per frame (each interrupt handler: ISS 13 % of its time). The first run of such a site points its BL to a
+// shared routine in ITCM (io_patch): 16-bit stores (one entry per host register), 16-bit loads, the 32-bit load of IE | IF.
+// It tests the address, one limit (g->xl_evl) and "no IRQ becomes pending", and does what irqregs does. Any other
+// case: the full stub as before. irqregs itself is rare now: in NWRAM (iot_area).
+#define IOT_WORDS 136
+_Static_assert(sizeof irqregs_code / 4 - 1 + 2 <= IOT_WORDS, "irqregs does not fit in iot_area");
+static u32 iot_area[IOT_WORDS] __attribute__((section(".nwend"), aligned(32)));
+static u32 *io_st0, *io_ld2, *io_ld4, *io_word;
+// T223: IE / IF / IME accesses that the routines of io_emit decline: code in the ROM with prefetch (its credit: pf_c), stores of a register
+// without a DSi register (ldr lr, [r12, #reg] ; strh lr, [r11]), loads. Before: xl_io_do, 440-530 cycles each (The Simpsons - Road Rage 201 per frame,
+// Final Fantasy VI 171, Super Monkey Ball Jr 114: its timer 0 has the IRQ on, but not in IE). Same checks and effects as xl_io_do. One entry for all forms: it reads the instruction.
+_Static_assert(offsetof(gba_t, io) == 0x9a4 && offsetof(gba_t, tn16) == 0x44 && offsetof(gba_t, tn32) == 0x64 && offsetof(gba_t, pf_c) == 0x85 && offsetof(gba_t, pf_live) == 0x87 && offsetof(gba_t, pf_cap0) == 0x88 &&
+               offsetof(gba_t, irq_lazy) == 0x16BA && offsetof(gba_t, hbl_lazy) == 0x16BB && offsetof(gba_t, tick_pending) == 0x16A4 && offsetof(gba_t, next_event) == 0x16A8 && offsetof(gba_t, ins_pending) == 0x16B0 &&
+               offsetof(gba_t, xl_used) == 0xb4 && offsetof(gba_t, epoch) == 0xf4 && offsetof(gba_t, mem_writes) == 0xf8 && offsetof(gba_t, io_reads) == 0xfc && offsetof(gba_t, io_mask) == 0x108 &&
+               offsetof(gba_t, bus_site) == 0xec && offsetof(gba_t, cpsr) == 0x40, "rs_irq offsets");
+#ifndef ODSI_DEV
+extern const u32 rs_irq[1];
+__asm__(".pushsection .nwram.text.rs_irq, \"ax\", %progbits\n .arm\n .balign 32\n .global rs_irq\n"
+    "rs_irq:\n push {r0, lr}\n push {r1-r9}\n mrs r1, cpsr\n"
+    "    add r6, r12, #0x1600\n ldrh r2, [r6, #0xba]\n ldr r3, [r6, #0xa4]\n ldr r4, [r6, #0xb0]\n ldr r5, [r6, #0xa8]\n ldr r7, [r12, #0xb4]\n"
+    "    ldr r0, [lr, #4]\n add r3, r3, r4\n add r3, r3, r7\n mov r4, r10, lsl #16\n add r3, r3, r4, lsr #16\n add r3, r3, r10, asr #16\n"
+    "    cmp r2, #0x100\n bhs 8f\n cmp r3, r5\n bhs 8f\n mov r6, r2, lsl #3\n"      // lazy HBlank DMA; an event due before this access; r6 = the IF bits of lazy timers (their IRQ on, not in IE)
+    "    sub r8, r11, #0x04000000\n subs r8, r8, #0x200\n cmpne r8, #2\n cmpne r8, #8\n bne 8f\n"
+    "    ldr r5, =0xe1cb00b0\n bic r2, r0, #0xf000\n cmp r2, r5\n beq 1f\n"
+    "    add r5, r5, #0x100000\n cmp r2, r5\n moveq r7, #1\n beq 4f\n"
+    "    ldr r5, =0xe59b0000\n cmp r2, r5\n bne 2f\n cmp r8, #0\n bne 8f\n mov r7, #2\n b 4f\n"
+    // the value: of the miss entry's register (r0-r9: on the stack), or of g->r
+    "1:  mov r4, r0, lsr #12\n and r4, r4, #15\n cmp r4, #9\n bhi 8f\n subs r4, r4, #1\n movmi r4, #9\n ldr r0, [sp, r4, lsl #2]\n add r9, lr, #8\n b 3f\n"
+    "2:  ldr r2, [lr, #8]\n ldr r5, =0xe1cbe0b0\n cmp r2, r5\n bne 8f\n mov r4, r0, lsr #8\n ldr r5, =0xe59ce0\n cmp r4, r5\n bne 8f\n"
+    "    and r0, r0, #0xff\n ldr r0, [r12, r0]\n add r9, lr, #12\n"
+    // store: r2 = IE | IF << 16, r3 = IME after it
+    "3:  add r5, r12, #0xb00\n ldr r2, [r5, #0xa4]\n ldrh r3, [r5, #0xac]\n mov r0, r0, lsl #16\n cmp r8, #2\n movhi r3, r0, lsr #16\n biceq r2, r2, r0\n"
+    "    movlo r2, r2, lsr #16\n movlo r2, r2, lsl #16\n orrlo r2, r2, r0, lsr #16\n"
+    "    moveq r4, r0, lsr #16\n movne r4, #0\n orr r4, r4, r2\n cmp r8, #8\n tstne r4, r6\n bne 8f\n"          // as xl_lazy_st: the new IE or the acknowledged bits touch a lazy timer
+    "    tst r3, #1\n tstne r2, r2, lsr #16\n ldrne r4, [r12, #0x40]\n eorne r4, r4, #0x80\n tstne r4, #0x80\n bne 8f\n"    // an IRQ would be pending
+    "    str r2, [r5, #0xa4]\n strh r3, [r5, #0xac]\n ldr r2, [r12, #0xf4]\n ldr r4, [r12, #0xf8]\n add r2, r2, #1\n add r4, r4, #1\n str r2, [r12, #0xf4]\n str r4, [r12, #0xf8]\n"
+    "    ldrb r3, [r12, #0x48]\n b 5f\n"
+    // load: r7 = halfwords
+    "4:  cmp r6, #0\n beq 7f\n cmp r7, #2\n cmpne r8, #2\n beq 8f\n"                // IF may lag (lazy timer)
+    "7:  ldr r2, [r12, #0xfc]\n ldr r3, [r12, #0x108]\n add r2, r2, r7\n orr r3, r3, #4\n str r2, [r12, #0xfc]\n str r3, [r12, #0x108]\n str lr, [r12, #0xec]\n"
+    "    add r11, r12, #0xb00\n add r11, r11, #0xa4\n add r11, r11, r8\n cmp r7, #2\n ldrneb r3, [r12, #0x48]\n ldreqb r3, [r12, #0x68]\n add r3, r3, #1\n add r9, lr, #4\n"
+    // the time, the prefetch credit
+    "5:  ldrb r2, [r12, #0x87]\n add r10, r10, r3, lsl #16\n str r9, [sp, #40]\n cmp r2, #0\n beq 6f\n"
+    "    ldrb r2, [r12, #0x85]\n ldrb r4, [r12, #0x88]\n add r2, r2, r3\n cmp r2, r4\n movhi r2, r4\n strb r2, [r12, #0x85]\n"
+    "6:  msr cpsr_f, r1\n pop {r1-r9}\n pop {r0, pc}\n"
+    // any other case: the full stub after its pushes ([sp] = cpsr, [sp, #4] = r0)
+    "8:  ldr r0, [lr, #4]\n ldr r2, =0xe59b0000\n bic r3, r0, #0xf000\n cmp r3, r2\n mov r4, r0, lsr #20\n ldr r3, =rs_full\n moveq r2, #12\n beq 9f\n"
+    "    ldr r2, =0xe1d\n cmp r4, r2\n moveq r2, #8\n movne r2, #0\n"
+    "9:  ldr r3, [r3, r2]\n str r3, 10f\n ldr r0, [sp, #36]\n str r0, [sp, #40]\n str r1, [sp, #36]\n msr cpsr_f, r1\n pop {r1-r9}\n ldr pc, 10f\n"
+    "10: .word 0\n .ltorg\n .popsection\n");
+extern u32 *rs_full[5];
+#endif
+u32 *io_irq; static u32 io_idle;                          // calls of io_patch that found nothing to do
+#ifndef ODSI_DEV
+__attribute__((noinline, section(".late9"))) static void io_emit(void)
+{
+    const u32 oie = (u32)offsetof(gba_t, io) + 0x200, evl = (u32)offsetof(gba_t, xl_evl);
+    u32 sl[4]; int ns = 0;
+    io_st0 = cb + cn;
+    for (u32 h = 0; h < 10; h++) { E(0xE52D0004); E(0xE1A00000 | h); E(b_word(0xE, cn, (u32)(io_st0 - cb) + 34)); }   // push r0 ; mov r0, rh ; b
+    // T223: entry io_st0 + 30: ldr lr, [r12, #reg] ; strh lr, [r11] (a register without a DSi register: The Simpsons - Road Rage 201 per frame, Final
+    // Fantasy VI 171): lr one word on: the end is the same, the slow case sees it (its [lr] is the LDR, not a branch)
+    E(0xE52D0004); E(0xE5BE0004); E(0xE20000FF); E(0xE79C0000);   // push r0 ; ldr r0, [lr, #4]! ; and r0, #255 ; ldr r0, [r12, r0]
+    // store: r0 = the value, [sp] = the saved r0
+    E(0xE92D000E);                                            // push {r1-r3}
+    E(0xE10F1000);                                            // mrs r1, cpsr
+    ldr_g(2, evl);
+    E(0xE24BB301);                                            // sub r11, r11, #0x04000000
+    E(0xE3120001);                                            // tst r2, #1             (lazy timer IRQ flags; T223: not for IME: Super Monkey Ball Jr)
+    E(0x122B3008); E(0x13130008);                             // eorne r3, r11, #8 ; tstne r3, #8
+    E(0x13A02102);                                            // movne r2, #0x80000000
+    E(0xE052200A);                                            // subs r2, r2, r10
+    E(0xE24BBC02);                                            // sub r11, r11, #0x200
+    sl[ns++] = 0xD0000000 | cn; E(0);                         // ble slow
+    E(0xE35B0008); E(0x135B0002); E(0x135B0000);              // cmp r11, #8 ; cmpne #2 ; cmpne #0
+    sl[ns++] = 0x10000000 | cn; E(0);                         // bne slow
+    ldr_g(2, oie);                                            // r2 = IE | IF << 16
+    ldr_g(3, oie + 8);                                        // r3 = IME
+    E(0xE35B0002);                                            // cmp r11, #2
+    E(0x81A03000);                                            // movhi r3, r0
+    E(0x01C22800);                                            // biceq r2, r2, r0, lsl #16
+    E(0x31A00800); E(0x31A02822); E(0x31820000 | 2u << 12); E(0x31A02862);   // lo: r0 <<= 16 ; r2 >>= 16 ; r2 |= r0 ; ror #16
+    E(0xE3130001);                                            // tst r3, #1
+    E(0x11120822);                                            // tstne r2, r2, lsr #16
+    E(0x159C0000 | OFF_CPSR);                                 // ldrne r0, [r12, #cpsr]
+    E(0x12200080);                                            // eorne r0, r0, #0x80
+    E(0x13100080);                                            // tstne r0, #0x80        (ne: an IRQ would be pending)
+    sl[ns++] = 0x10000000 | cn; E(0);                         // bne slow
+    E(0xE28C0000 | 0xC00 | (oie >> 8));                       // add r0, r12, #(io + 0x200) & 0xFF00
+    str_g(0xE, 2, oie);
+    E(0xE1C030B0 | ((oie + 8) & 0xF0) << 4 | ((oie + 8) & 15));   // strh r3, [r0, #..]
+    E(0xE28C0000 | OFF_EPOCH);                                // add r0, r12, #epoch
+    E(0xE890000C); E(0xE2822001); E(0xE2833001); E(0xE880000C);   // epoch + 1, mem_writes + 1
+    E(0xE28AA800 | xg->tn16[4]);
+    E(0xE128F001);                                            // msr cpsr_f, r1
+    E(0xE8BD000E); E(0xE49D0004);                             // pop {r1-r3} ; pop {r0}
+    E(0xE28EF008);                                            // past the block's own store
+    u32 slow = cn;
+    for (int i = 0; i < ns; i++) { u32 a = sl[i] & 0xFFFFFFF; cb[a] = b_word(sl[i] >> 28, a, cn); }
+    E(0xE28BB301); E(0xE28BBC02);                             // r11 = the address again
+    E(0xE59E2000); E(0xE3120301); E(0x124EE004);              // T223: ldr r2, [lr] ; tst r2, #0x04000000 ; subne lr, lr, #4
+    E(0xE128F001); E(0xE8BD000E);
+    E(0xE10F0000); E(0xE52D0004);                             // push cpsr: the full stub after its pushes
+    E(0xE51FF004); E((u32)(uintptr_t)(stub_st[0][1] + 3));
+    (void)slow; ns = 0;
+    // loads: r11 = the register in g->io, the block's own load reads it
+    for (int k = 0; k < 2; k++) {
+        if (!k) io_ld2 = cb + cn; else io_ld4 = cb + cn;
+        E(0xE92D0007);                                        // push {r0-r2}
+        E(0xE3A02001 + (u32)k);                               // mov r2, #1 / #2  (halfwords)
+        if (!k) E(b_word(0xE, cn, cn + 3));
+    }
+    E(0xE10F1000);                                            // mrs r1, cpsr
+    ldr_g(0, evl);
+    E(0xE24BB301);
+    E(0xE3100001);                                            // tst r0, #1
+    E(0x13A00102);                                            // movne r0, #0x80000000
+    E(0xE24BBC02);
+    E(0xE050000A);                                            // subs r0, r0, r10
+    sl[ns++] = 0xD0000000 | cn; E(0);                         // ble slow
+    E(0xE35B0000);                                            // cmp r11, #0
+    E(0x13520001);                                            // cmpne r2, #1        (words: IE | IF only)
+    sl[ns++] = 0x10000000 | cn; E(0);                         // bne slow
+    E(0xE35B0008); E(0x135B0002); E(0x135B0000);
+    sl[ns++] = 0x10000000 | cn; E(0);
+    ldr_g(0, OFF_IOREADS);
+    E(0xE28BB000 | 0xC00 | (oie >> 8));                       // add r11, r11, #(io + 0x200) & 0xFF00
+    E(0xE0800002);                                            // add r0, r0, r2
+    str_g(0xE, 0, OFF_IOREADS);
+    str_g(0xE, SB, OFF_BUSSITE);
+    E(0xE28BB000 | (oie & 255));
+    E(0xE08BB00C);                                            // add r11, r11, r12
+    E(0xE28AA800 | ((u32)xg->tn16[4] + 1u));
+    E(0xE128F001); E(0xE8BD0007);
+    E(0xE28EF004);
+    for (int i = 0; i < ns; i++) { u32 a = sl[i] & 0xFFFFFFF; cb[a] = b_word(sl[i] >> 28, a, cn); }
+    E(0xE28BB301); E(0xE28BBC02);
+    E(0xE128F001); E(0xE8BD0007);
+    E(0xE52D0004); E(0xE10F0000); E(0xE52D0004);              // as the full stub's pushes; r0 and the flags are free now
+    E(0xE59E0004); E(0xE3100301);                             // ldr r0, [lr, #4] ; tst r0, #0x04000000   (ldr: a word)
+    E(0x059FF000); E(0xE59FF000);                             // ldreq pc, =halfword stub ; ldr pc, =word stub
+    E((u32)(uintptr_t)(stub_ld[0][1] + 3)); E((u32)(uintptr_t)(stub_ld[0][3] + 3));
+}
+__attribute__((used, noinline, section(".late9"))) void io_patch(u32 *miss, u32 a)
+{
+    u32 op = miss[1], x = a - 0x04000200u, f = op & 0xFFFF0FFF, rt = (op >> 12) & 15, bl = miss[-1];
+    u32 *t = NULL; bool un = (op & 0xFFFFFF00) == 0xE59CE000 && miss[2] == 0xE1CBE0B0;      // T223
+    if ((bl >> 24) != 0xEB || (x && x != 2 && x != 8) || xg->hbl_lazy) { }
+    else if (xg->pf_live || (xg->irq_lazy && !((f == 0xE1CB00B0 || un) && x == 8))) {     // T223
+        // (lazy timer IRQs: irqregs has its own way for the others; a load of IF is always the C route then: no detour by rs_irq)
+        if (un || (xg->pf_live && (f == 0xE1CB00B0 ? rt <= 9 : (f == 0xE1DB00B0 || (f == 0xE59B0000 && !x)) && !(xg->irq_lazy && (x == 2 || f == 0xE59B0000))))) t = (u32 *)(uintptr_t)rs_irq;
+        rs_full[0] = (u32 *)stub_st[0][1] + 3; rs_full[2] = (u32 *)stub_ld[0][1] + 3; rs_full[3] = (u32 *)stub_ld[0][3] + 3;
+    }
+    else if (un) t = io_st0 + 30;
+    else if (f == 0xE1CB00B0 && rt <= 9) t = io_st0 + 3 * rt;
+    else if (f == 0xE1DB00B0) t = io_ld2;
+    else if (f == 0xE59B0000 && !x && xg->tn32[4] == xg->tn16[4]) t = io_ld4;
+    if (t) {
+        s32 d = (s32)(t - (miss + 1));
+        if ((d < -0x800000 || d >= 0x800000) && mirror_on && mirror_safe && (u32)(t - itcm_base) < itcm_words) d += XL_ITCM_MIRROR / 4;
+        if (d >= -0x800000 && d < 0x800000 && bl != (0xEB000000 | ((u32)d & 0xFFFFFF))) {
+            miss[-1] = 0xEB000000 | ((u32)d & 0xFFFFFF);
+            DC_FlushRange(miss - 1, 4);
+            IC_InvalidateRange(miss - 1, 4);
+            io_idle = io_idle > 32 ? io_idle - 32 : 0;        // T223: sites of new blocks still come: keep the trap while it finds some (4 Fantasticos: mostly nothing, 2 % of the time)
+            return;
+        }
+    }
+    if (++io_idle > 4096) *io_word = (u32)(uintptr_t)io_irq;  // nothing to patch here: no more trap
+}
+__attribute__((section(".late9"), naked, used, target("arm"))) static void io_trap(void)
+{
+    __asm__ volatile(
+        "    push    {r1-r3, r12, lr}\n"
+        "    mov     r0, lr\n"
+        "    mov     r1, r11\n"
+        "    bl      io_patch\n"
+        "    pop     {r1-r3, r12, lr}\n"
+        "    ldr     r0, =io_irq\n"
+        "    ldr     pc, [r0]\n"
+        "    .ltorg\n");
+}
+#endif
+#if defined(ARM9) && !defined(ODSI_DEV) && !defined(XLB_HOST)
+// T120: display register stores (STRH / STR at 0x04000008-0x04000055). They went stub -> kio -> odsi_xl_dma -> xl_vbyte ->
+// xl_io4_c: ~230 cycles, 2,400 per frame in Sword of Mana, 1,900 in Colin McRae. rs_patch points the BL of such a site here
+// after its first run by that route. Same checks and effects as xl_io4_c; "event due, lazy state, prefetch" is one compare
+// (g->xl_evl, T104). r1 bit 0 (a mode bit, not restored): a second halfword follows. Any other case: the full stub.
+_Static_assert(offsetof(gba_t, xl_evl) == 0x9c && offsetof(gba_t, line_cycle) == 0x16a0 && offsetof(gba_t, vcount) == 0x1748 && offsetof(gba_t, xl_used) == 0xb4, "rs_st offsets");
+u32 *rs_full[5];
+extern const u32 rs_sth[30], rs_stw[30], rs_end[1];
+__asm__(".pushsection .nwtail3, \"ax\", %progbits\n .arm\n .balign 32\n .global rs_sth, rs_stw, rs_end\n"
+    ".macro RSENT r, to\n str r0, [sp, #-4]!\n mov r0, \\r\n b \\to\n .endm\n"
+    ".macro RSCHK\n push {r1-r9}\n mrs r1, cpsr\n ldr r2, [r12, #0x9c]\n sub r11, r11, #0x04000000\n"
+    " subs r2, r2, r10\n sub r3, r11, #8\n .endm\n"
+    "rs_sth:\n .irp r, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9\n RSENT \\r, 1f\n .endr\n"
+    "rs_stw:\n .irp r, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9\n RSENT \\r, 2f\n .endr\n"
+    "1:  RSCHK\n ble 8f\n mov r3, r3, ror #1\n cmp r3, #0x26\n bhi 20f\n bic r1, r1, #1\n"
+    "3:  add r6, r12, #0x1600\n"
+    "    ldr r2, [r6, #0xa0]\n ldr r3, [r6, #0xa4]\n ldr r4, [r6, #0xb0]\n ldr r5, [r6, #0x148]\n"   // line_cycle, tick_pending, ins_pending, vcount
+    "    add r2, r2, r3\n add r2, r2, r4\n ldr r4, [r12, #0xb4]\n add r3, r12, #0x9a0\n add r2, r2, r10, asr #16\n add r2, r2, r4\n subs r2, r2, #1232\n bhs 7f\n"   // T217: xl_used, r10: the line of the store, not of the start of the native run
+    "4:  ldr r2, [r12, #0xf4]\n and r4, r1, #1\n add r2, r2, #1\n add r2, r2, r4\n str r2, [r12, #0xf4]\n str r12, [r12, #0xf8]\n"
+    "    ldr r6, =gba_lnlog_max\n add r3, r3, r11\n"
+    "5:  ldrh r2, [r3, #4]\n mov r4, r0, lsl #16\n mov r4, r4, lsr #16\n strh r0, [r3, #4]\n"
+    "    cmp r5, #160\n bhs 6f\n sub r7, r11, #0x28\n cmp r7, #0x18\n cmphs r4, r2\n beq 6f\n"
+    "    ldm r6, {r7, r8, r9}\n cmp r9, #0\n beq 6f\n add r8, r8, #1\n cmp r8, r7\n bhi 6f\n str r8, [r6, #4]\n"
+    "    orr r4, r4, r11, lsl #16\n orr r4, r4, r5, lsl #24\n add r9, r9, r8, lsl #2\n str r4, [r9, #-4]\n"   // T211: one word
+    "6:  tst r1, #1\n bne 9f\n add r10, r10, #0x10000\n msr cpsr_f, r1\n pop {r1-r9}\n ldr r0, [sp], #4\n add pc, lr, #8\n"
+    "9:  bic r1, r1, #1\n mov r0, r0, lsr #16\n add r11, r11, #2\n add r3, r3, #2\n b 5b\n"
+    "7:  cmp r5, #227\n cmplo r2, #1232\n bhs 10f\n add r5, r5, #1\n b 4b\n"     // T217: the next line; two or more, or a new frame: xl_io4_c
+    "10: tst r1, #1\n beq 8f\n b 11f\n"
+    ".global rs_stw2\nrs_stw2:\n2:  RSCHK\n ble 11f\n mov r3, r3, ror #2\n cmp r3, #0x12\n orrls r1, r1, #1\n bls 3b\n"
+    // T124: DMA registers. r3 = the offset in the channel, r4 = the io address
+    ".macro RSDMA out\n subs r3, r11, #0xb0\n blo \\out\n cmp r3, #0x30\n bhs \\out\n add r4, r12, #0x9a0\n add r4, r4, r11\n"
+    " cmp r3, #24\n subhs r3, r3, #24\n cmp r3, #12\n subhs r3, r3, #12\n .endm\n"
+    "    RSDMA 11f\n tst r3, #3\n bne 11f\n cmp r3, #8\n bhs 21f\n str r0, [r4, #4]\n mov r3, #2\n b 22f\n"
+    "20: cmp r11, #0\n biceq r1, r1, #1\n beq 3b\n"                 // T222: DISPCNT: as the others (Colin McRae, Shrek Swamp Kart: ~100 per frame)
+    "    RSDMA 8f\n tst r3, #1\n bne 8f\n cmp r3, #10\n bhs 23f\n strh r0, [r4, #4]\n mov r3, #1\n"
+    "22: ldr r2, [r12, #0xf4]\n add r2, r2, r3\n str r2, [r12, #0xf4]\n str r12, [r12, #0xf8]\n"
+    "    add r10, r10, #0x10000\n msr cpsr_f, r1\n pop {r1-r9}\n ldr r0, [sp], #4\n add pc, lr, #8\n"
+    "21: mov r2, r0, lsr #16\n orr r9, r1, #1\n b 24f\n"
+    "23: mov r2, r0\n bic r9, r1, #1\n"
+    "24:\n"                                                       // T213: every control value: xl_dma_one looks at it
+    "    mov r2, r0\n push {r12, lr}\n add r1, r11, #0x04000000\n mov r0, r12\n mov r3, r10\n bl xl_dma_one\n pop {r12, lr}\n"
+    "    cmp r0, #0\n beq 25f\n add r10, r10, r0, lsl #16\n msr cpsr_f, r9\n pop {r1-r9}\n ldr r0, [sp], #4\n add pc, lr, #8\n"
+    "25: mov r1, r9\n tst r9, #1\n beq 8f\n"
+    "11: ldr r4, =rs_full + 4\n b 12f\n"
+    "8:  ldr r4, =rs_full\n"
+    "12: ldr r4, [r4]\n str r4, 13f\n add r11, r11, #0x04000000\n msr cpsr_f, r1\n pop {r1-r9}\n mrs r0, cpsr\n str r0, [sp, #-4]!\n ldr pc, 13f\n"
+    "13: .word 0, 0\n .ltorg\nrs_end:\n"      // T211: + 1 word: the code behind it stays
+    // loads of DMA control words (the read after each start): LDR at CNT_L, LDRH at CNT_L / CNT_H. As .Lread in xl_io.s.
+    ".global rs_ldh, rs_ldw\n"
+    "rs_ldw:\n str r0, [sp, #-4]!\n mov r0, #2\n b 30f\n"
+    "rs_ldh:\n str r0, [sp, #-4]!\n mov r0, #1\n"
+    "30: push {r1-r9}\n mrs r1, cpsr\n ldr r2, [r12, #0x9c]\n sub r11, r11, #0x04000000\n subs r2, r2, r10\n ble 38f\n"
+    "    RSDMA 38f\n cmp r3, #8\n blo 38f\n cmp r0, #2\n beq 31f\n"
+    "    tst r3, #1\n bne 38f\n cmp r3, #8\n moveq r5, #0\n ldrneh r5, [r4, #4]\n b 32f\n"
+    "31: cmp r3, #8\n bne 38f\n ldrh r5, [r4, #6]\n"
+    "32: cmp r11, #0xd4\n biclo r5, r5, #0x800\n bic r5, r5, #31\n cmp r0, #2\n moveq r5, r5, lsl #16\n"
+    "    ldr r11, =xl_sink\n str r5, [r11]\n"
+    "    ldr r2, [r12, #0xfc]\n ldr r3, [r12, #0x108]\n add r2, r2, r0\n orr r3, r3, #4\n str r2, [r12, #0xfc]\n str r3, [r12, #0x108]\n str lr, [r12, #0xec]\n"
+    "    add r10, r10, #0x20000\n msr cpsr_f, r1\n pop {r1-r9}\n ldr r0, [sp], #4\n add pc, lr, #4\n"
+    "38: add r11, r11, #0x04000000\n cmp r0, #2\n ldreq r4, =rs_full + 12\n ldrne r4, =rs_full + 8\n ldr r4, [r4]\n str r4, 39f\n"
+    "    msr cpsr_f, r1\n pop {r1-r9}\n mrs r0, cpsr\n str r0, [sp, #-4]!\n ldr pc, 39f\n"
+    "39: .word 0\n .ltorg\n"
+    // T183: rs_stw for a value from g->r (two instructions at the site: return to lr + 12): DMA registers only (Super Monkey Ball Jr: 254 starts per frame)
+    ".global rs_stwu\nrs_stwu:\n str r0, [sp, #-4]!\n ldr r0, [lr, #4]\n and r0, r0, #0xff\n ldr r0, [r12, r0]\n"
+    "    RSCHK\n ble 41f\n RSDMA 41f\n tst r3, #3\n bne 41f\n cmp r3, #8\n bhs 42f\n str r0, [r4, #4]\n"
+    "    ldr r2, [r12, #0xf4]\n add r2, r2, #2\n str r2, [r12, #0xf4]\n str r12, [r12, #0xf8]\n add r10, r10, #0x10000\n"
+    "40: msr cpsr_f, r1\n pop {r1-r9}\n ldr r0, [sp], #4\n add pc, lr, #12\n"
+    "42:\n"                                                       // T222: every control value (as T213): xl_dma_one looks at it
+    "    mov r9, r1\n mov r2, r0\n push {r12, lr}\n add r1, r11, #0x04000000\n mov r0, r12\n mov r3, r10\n bl xl_dma_one\n pop {r12, lr}\n"
+    "    mov r1, r9\n cmp r0, #0\n addne r10, r10, r0, lsl #16\n bne 40b\n"
+    "41: b 11b\n .space 4\n"                                      // T222: the size as before
+    "rs_end2:\n .popsection\n");
+// T224: LDRH of a timer counter (Super Monkey Ball Jr: 300-380 per frame, ~200 cycles each by stub -> kio -> odsi_xl_dma -> xl_vbyte -> xl_tmr_c) or of DISPCNT
+// (Shrek Swamp Kart: 83 per frame by xl_io_do). Same value and effects as xl_tmr_c / xl_io_do; an overflow in the cycles not yet ticked: the full stub.
+_Static_assert(offsetof(gba_t, tm_counter) == 0x1630 && offsetof(gba_t, tm_last) == 0x1640 && offsetof(gba_t, tm_delay) == 0x1660 && offsetof(gba_t, tm_owed) == 0x17A4, "rs_ldt offsets");
+extern const u32 rs_ldt[1];
+__asm__(".pushsection .nwram.text.rs_ldt, \"ax\", %progbits\n .arm\n .balign 32\n .global rs_ldt\n"
+    "rs_ldt:\n str r0, [sp, #-4]!\n push {r1-r9}\n mrs r1, cpsr\n ldr r2, [r12, #0x9c]\n sub r11, r11, #0x04000000\n subs r2, r2, r10\n ble 8f\n"
+    "    add r9, r12, #0xa00\n cmp r11, #0\n ldreqh r5, [r9, #-0x5c]\n beq 6f\n"                       // DISPCNT
+    "    sub r3, r11, #0x100\n mov r4, r3, ror #2\n cmp r4, #3\n bhi 8f\n"                               // r4 = the timer
+    "    add r9, r9, #0xa0\n add r9, r9, r3\n add r6, r12, #0x1600\n add r8, r6, r4, lsl #2\n ldrh r7, [r9, #6]\n ldr r5, [r8, #0x30]\n tst r7, #0x80\n beq 5f\n"
+    "    ldr r2, [r6, #0xa4]\n ldr r3, [r6, #0xb0]\n add r2, r2, r3\n ldr r3, [r12, #0xb4]\n add r2, r2, r3\n ldr r3, [r6, #0x1a4]\n add r2, r2, r3\n"
+    "    add r2, r2, r10, asr #16\n mov r3, r10, lsl #16\n add r2, r2, r3, lsr #16\n"                     // r2 = the cycles the timers have not got yet
+    "    cmp r4, #0\n beq 1f\n tst r7, #4\n bne 2f\n"
+    "1:  ldr r3, [r8, #0x60]\n subs r2, r2, r3\n movlo r2, #0\n add r8, r6, r4, lsl #3\n ldr r3, [r8, #0x40]\n add r2, r2, r3\n"
+    "    ands r7, r7, #3\n movne r7, r7, lsl #1\n addne r7, r7, #4\n add r5, r5, r2, lsr r7\n cmp r5, #0x10000\n bhs 8f\n b 5f\n"
+    // cascade: its count, when the timer below cannot overflow in these cycles
+    "2:  ldrh r7, [r9, #2]\n tst r7, #0x80\n beq 5f\n cmp r4, #1\n beq 3f\n tst r7, #4\n bne 8f\n"
+    "3:  ldr r3, [r8, #0x2c]\n add r8, r6, r4, lsl #3\n ldr r4, [r8, #0x38]\n add r2, r2, r4\n ands r7, r7, #3\n movne r7, r7, lsl #1\n addne r7, r7, #4\n"
+    "    add r3, r3, r2, lsr r7\n cmp r3, #0x10000\n bhs 8f\n"
+    "5:  ldr r2, [r12, #0xf4]\n add r2, r2, #1\n str r2, [r12, #0xf4]\n"                                  // epoch (io_read16): timers only
+    "6:  ldr r11, =xl_sink\n str r5, [r11]\n ldr r2, [r12, #0xfc]\n ldr r3, [r12, #0x108]\n add r2, r2, #1\n orr r3, r3, #4\n str r2, [r12, #0xfc]\n str r3, [r12, #0x108]\n str lr, [r12, #0xec]\n"
+    "    add r10, r10, #0x20000\n msr cpsr_f, r1\n pop {r1-r9}\n ldr r0, [sp], #4\n add pc, lr, #4\n"
+    "8:  ldr r4, =rs_full + 8\n ldr r4, [r4]\n str r4, 9f\n add r11, r11, #0x04000000\n msr cpsr_f, r1\n pop {r1-r9}\n mrs r0, cpsr\n str r0, [sp, #-4]!\n ldr pc, 9f\n"
+    "9:  .word 0\n .ltorg\n .popsection\n");
+// T224: STRH / STRB to DISPSTAT and the timer registers: from the site to the routines of xl_io_do without its way there (stub -> kio -> odsi_xl_dma ->
+// xl_vbyte -> odsi_xl_io -> gba_xl_io: ~400 of 750-1,100 cycles; Corvette 555 per frame, Stuntman 160, Need for Speed 82).
+// os: offset | size << 24. The time (tn16, moves of the event), 0: the full stub.
+__attribute__((section(".nwram.text.rs_ldt"), used, noinline, target("arm"), optimize("O2"))) u32 xl_stx(gba_t *g, u32 os, u32 val, u32 r10, const u32 *site)
+{
+    u32 off = os & 0xFFFFFF, size = os >> 24, sv[10];
+    sv[9] = r10;
+    if (gba_xlnoio) return 0;
+    if (off < 8) {
+        if (gba_xlnoiox || !xl_io_ctl(g, off, size, val, XL_CNT(r10) + g->tick_pending + g->ins_pending + g->xl_used, XL_CNT(r10))) return 0;
+    } else if (size == 2 && (off == 0x10A || off == 0x10E || off == 0x106)) {
+        if (!(u32)xl_timer_ctl(g, off, (u16)val, sv, site)) return 0;
+    } else if (xl_io_last(g, os, val, sv, site) != 2) return 0;
+    u32 d = g->tn16[4] + xl_shift;                               // as xl_shift_fix
+    xl_shift = 0;
+    void (*ev)(gba_t *) = xl_evl_set;                            // (no linker veneer in .nwram: it would move the code behind it)
+    __asm__("" : "+r"(ev));
+    ev(g);
+    return d;
+}
+extern const u32 rs_stx[1];
+__asm__(".pushsection .nwram.text.rs_ldt, \"ax\", %progbits\n .arm\n .balign 32\n .global rs_stx\n"
+    "rs_stx:\n str r0, [sp, #-4]!\n push {r1-r9}\n mrs r9, cpsr\n ldr r2, [r12, #0x9c]\n ldr r5, [lr, #4]\n subs r2, r2, r10\n ble 8f\n"
+    "    mov r4, r5, lsr #12\n and r4, r4, #15\n subs r4, r4, #1\n movmi r4, #9\n ldr r2, [sp, r4, lsl #2]\n"           // the value (r0-r9: on the stack)
+    "    sub r1, r11, #0x04000000\n tst r5, #0x04000000\n orrne r1, r1, #0x01000000\n orreq r1, r1, #0x02000000\n"
+    "    push {r12, lr}\n str lr, [sp, #-4]!\n mov r0, r12\n mov r3, r10\n bl xl_stx\n add sp, sp, #4\n pop {r12, lr}\n"
+    "    cmp r0, #0\n beq 8f\n add r10, r10, r0, lsl #16\n msr cpsr_f, r9\n pop {r1-r9}\n ldr r0, [sp], #4\n add pc, lr, #8\n"
+    "8:  ldr r4, =rs_full\n tst r5, #0x04000000\n ldreq r4, [r4]\n ldrne r4, [r4, #16]\n str r4, 9f\n msr cpsr_f, r9\n pop {r1-r9}\n mrs r0, cpsr\n str r0, [sp, #-4]!\n ldr pc, 9f\n"
+    "9:  .word 0\n .ltorg\n .popsection\n");
+extern const u32 rs_stwu[1];
+extern const u32 rs_ldh[1], rs_ldw[1], rs_end2[1];
+__attribute__((used, noinline, section(".late9"))) void rs_patch(u32 *miss, u32 a)
+{
+    extern u32 *gba_lnlog, gba_lnlog_n, gba_lnlog_max;
+    u32 bl = miss[-1], op = miss[1], f = op & 0xFFFF0FFF, rt = (op >> 12) & 15;
+    bool un = (op & 0xFFFFFF00) == 0xE59CE000 && miss[2] == 0xE58BE000;       // T183
+    if ((bl >> 24) != 0xEB || (rt > 9 && !un)) return;
+    u32 cur = (u32)(uintptr_t)(miss + 1) + (u32)((s32)(bl << 8) >> 6);
+    extern const u32 rs_dmw[30];
+    if (cur - (u32)(uintptr_t)rs_dmw < 120 || cur == (u32)(uintptr_t)rs_ldt || cur == (u32)(uintptr_t)rs_stx) return;
+    if (cur - (u32)(uintptr_t)rs_sth < (u32)((const u8 *)rs_end2 - (const u8 *)rs_sth)) return;   // done before
+    if (io_st0 && cur < 0x02000000 && ((cur - (u32)(uintptr_t)io_st0) & 0x7FFF) < 136) return;   // an IRQ register site: no switching
+    if (xg->tn16[4] != 1 || xg->tn32[4] != 1 || &gba_lnlog_n != &gba_lnlog_max + 1 || (u32 *)&gba_lnlog != &gba_lnlog_max + 2) return;
+    u32 dw = (a - (u32)(uintptr_t)&xg->io[0xB0]) >> 2;        // T212: DMA source / destination (a: host address, from .Lstore only)
+    const u32 *t = f == 0xE1CB00B0 ? rs_sth : f == 0xE58B0000 ? (dw < 12 && !(a & 3) && (0x6DBu >> dw & 1) ? rs_dmw : rs_stw) : NULL, *ld = f == 0xE1DB00B0 ? rs_ldh : f == 0xE59B0000 ? rs_ldw : NULL;
+    if (un) ld = rs_stwu;
+    else if (f == 0xE1DB00B0 && !xg->pf_live && (a == 0x04000000 || a - 0x04000100u < 16)) ld = rs_ldt;      // T224 (from xl_vb_more: a = the GBA address)
+    else if ((f == 0xE1CB00B0 || f == 0xE5CB0000) && (a - 0x04000004 < 2 || a - 0x04000100u < 16)) { t = NULL; if ((a < 0x04000100u || a >= 0x04000104u) && !xg->pf_live) ld = rs_stx; }
+    if (!t && !ld) return;
+    s32 d = (s32)((t ? t + 3 * rt : ld) - (miss + 1));
+    if (d < -0x800000 || d >= 0x800000) return;
+    rs_full[0] = (u32 *)stub_st[0][1] + 3; rs_full[1] = (u32 *)stub_st[0][3] + 3;
+    rs_full[2] = (u32 *)stub_ld[0][1] + 3; rs_full[3] = (u32 *)stub_ld[0][3] + 3; rs_full[4] = (u32 *)stub_st[0][0] + 3;
+    miss[-1] = 0xEB000000 | ((u32)d & 0xFFFFFF);
+    DC_FlushRange(miss - 1, 4);
+    IC_InvalidateRange(miss - 1, 4);
+    (void)a;
+}
+#endif
 static void emit_irqregs(u32 kbirq, u32 kgen)
 {
     const u32 n = sizeof irqregs_code / 4 - 1;           // the last word: generic (not copied)
+#ifndef ODSI_DEV
+    cb[kbirq] = b_word(0x0, kbirq, cn);                  // beq: io_trap, then irqregs (in NWRAM)
+    E(0xE51FF004); io_word = cb + cn; E((u32)(uintptr_t)io_trap); io_idle = 0;
+    io_emit();
+    io_irq = iot_area;
+    u32 *cbk = cb, cnk = cn, clk = climit; const u32 *gen = cb + kgen;
+    cb = iot_area; cn = 0; climit = IOT_WORDS; kgen = n;
+#else
     cb[kbirq] = b_word(0x0, kbirq, cn);                  // beq irqregs
+#endif
     u32 at = cn;
     for (u32 k = 0; k < n; k++) {
         u32 w = irqregs_code[k];
@@ -1973,8 +2720,12 @@ static void emit_irqregs(u32 kbirq, u32 kgen)
         // (sum the two halves of r10) and jump to the pending-cycle loads.
         // Leave the rest in place so every PC-relative offset stays valid.
         if (!(gba_astra2_off & 1)) {
-            if (k >= 13 && k <= 15) w = irqregs_code[k + 7];
-            if (k == 16) w = b_word(0xE, at + k, at + 37);
+            if (!gba_native_if_old) {
+                if (k >= 10 && k <= 36) w = lazy_if_code[k - 10];
+            } else {
+                if (k >= 13 && k <= 15) w = irqregs_code[k + 7];
+                if (k == 16) w = b_word(0xE, at + k, at + 37);
+            }
         }
         if ((w & 0x0F000000u) == 0x0A000000u && ((k + 2 + (u32)((s32)(w << 8) >> 8)) == n))
             w = b_word(w >> 28, at + k, kgen);          // b<cond> generic
@@ -1986,6 +2737,11 @@ static void emit_irqregs(u32 kbirq, u32 kgen)
         else if (w == (0xE58CE000u | OFF_BUSSITE) && gba_xlnobuspc) w = 0xE1A00000u;   // nop
         E(w);
     }
+#ifndef ODSI_DEV
+    E(0xE51FF004); E((u32)(uintptr_t)gen);               // index n: to the generic path
+    DC_FlushRange(iot_area, cn * 4); IC_InvalidateRange(iot_area, cn * 4);
+    cb = cbk; cn = cnk; climit = clk;
+#endif
 }
 // Game Pak WS1 and the lower half of WS2. Only a byte load past the
 // ROM end has no memory or device side effects here. Keep 0x0D (EEPROM)
@@ -2008,7 +2764,7 @@ static void emit_cart_byte(u32 generic)
     E(0xE28C1A01);                          // add r1, r12, #4096
     E(0xE1A0280A);                          // mov r2, r10, lsl #16
     E(0xE1A02822);                          // mov r2, r2, lsr #16
-    E(0xE082282A);                          // add r2, r2, r10, lsr #16
+    E(0xE082284A);                          // add r2, r2, r10, lsr #16
     E(0xE5910000 | (OFF_TICKP - 4096)); E(0xE0822000);
     E(0xE5910000 | (OFF_INSP - 4096)); E(0xE0822000);
     ldr_g(0, OFF_XLUSED); E(0xE0822000);
@@ -2065,7 +2821,16 @@ static void emit_vrhelp(bool load)
             E(0xE28CBA01);              // add r11, r12, #4096
             E(0xE59BB000 | (OFF_VRAMP - 4096));   // ldr r11, [r11, #vram - 4096]
             E(0xE08BB000);              // add r11, r11, r0
-            if (!load) {
+            if (!load && rm_ok && short_ram()) {               // T111: byte marks
+                E(0xE52D2004);          // str r2, [sp, #-4]!
+                E(0xE59F2010);          // ldr r2, [pc, #16]       (gba_vmark, below)
+                E(0xE7C2C520);          // strb r12, [r2, r0, lsr #10]
+                E(0xE2411001);          // sub r1, r1, #1          (last byte)
+                E(0xE7C2C521);          // strb r12, [r2, r1, lsr #10]
+                E(0xE49D2004);          // ldr r2, [sp], #4
+                E(0xEA000000);          // b (over the literal)
+                E((u32)(uintptr_t)gba_vmark);
+            } else if (!load) {
                 E(0xE92D000C);          // stmfd sp!, {r2, r3}
                 E(0xE2411001);          // sub r1, r1, #1          (last byte)
                 for (int m = 0; m < 2; m++) {
@@ -2140,7 +2905,7 @@ static inline bool is_ldr_pc(const rec_t *r)
 static rec_t rec[AMAX] GBA_NWB;          // v150g: NWRAM
 static u8 hmap[16] GBA_DTCMB;                     // GBA reg -> host reg or NOMAP
 
-static bool mapped(u32 r) { return r != 15 && hmap[r] != NOMAP; }
+static inline __attribute__((always_inline)) bool mapped(u32 r) { return hmap[r] != NOMAP; }   // (hmap[15] is always NOMAP)
 
 static int scratch_need(const u32 *src, int n)
 {
@@ -2180,6 +2945,8 @@ static int classify(u32 op, bool map)
     u32 cond = op >> 28;
     if (cond == 0xF) return K_NO;
     u32 rn = (op >> 16) & 15, rd = (op >> 12) & 15, rs = (op >> 8) & 15, rm = op & 15;
+    if (op & 0x0C000000) goto not00;                          // T186: the usual kinds first
+    if (rd != 15 && is_dp(op)) goto dp;
     // MRS rd, CPSR / SPSR (unconditional): the IRQ handler (Lazarus 03001944,
     // 03001a38, 03001a64) was interpreted from each MRS on. MSR changes the
     // mode (banked registers): it stays an exit (K_NO below).
@@ -2204,6 +2971,7 @@ static int classify(u32 op, bool map)
         if (!gba_xlnodpipc) return ((cond == 0xE || !gba_xlnocabx) && !gba_xlnoastate) ? K_ABX : K_NO;
     }
     if (is_dp(op)) {
+    dp:;
         u32 opc = (op >> 21) & 15;
         bool test = opc >= 8 && opc <= 11, I = op & (1 << 25), regsh = !I && (op & 0x10);
         if (rd == 15) return K_NO;                   // writes pc (or TSTP and similar)
@@ -2235,6 +3003,7 @@ static int classify(u32 op, bool map)
         if (map && (!mapped(hi) || !mapped(lo))) return K_NO;
         return K_MULL;
     }
+not00:;
     if ((op & 0x0E000090) == 0x00000090 && (op & 0x60)) {   // halfword / signed
         u32 sh = (op >> 5) & 3;
         bool P = op & (1 << 24), I = op & (1 << 22), W = op & (1 << 21), L = op & (1 << 20);
@@ -2274,7 +3043,10 @@ static int classify(u32 op, bool map)
         bool pcl = (list & 0x8000) && (op & (1 << 20)) && (cond == 0xE || !gba_xlnocabx) && !gba_xlnoldmpc && !gba_xlnoastate;
         // v107: STM with pc (APCS prologue stmfd sp!, {fp, ip, lr, pc}): stores pc + 12 (ARM7TDMI).
         bool pcs = (list & 0x8000) && !(op & (1 << 20)) && !gba_xlnostmpc;
-        if ((cond != 0xE && (cond == 0xF || gba_xlnocondm)) || S || !list || ((list & 0x8000) && !pcl && !pcs) || rn == 15 || (W && (list & (1u << rn)))) return K_NO;
+        if ((cond != 0xE && (cond == 0xF || gba_xlnocondm)) || S || !list || ((list & 0x8000) && !pcl && !pcs) || rn == 15) return K_NO;
+        // T145: writeback with the base in the list. LDM: the loaded value stays (no writeback). STM: the old base is
+        // stored when it is the first register (else the new one: refused). V-Rally 3: ldmia r2!, {r2, r3, r4}.
+        if (W && (list & (1u << rn)) && !(op & (1 << 20)) && (list & ((1u << rn) - 1))) return K_NO;
         return K_AMULTI;
     }
     return K_NO;
@@ -2388,6 +3160,51 @@ static bool rom_word(const gba_t *g, u32 a, u32 *out)
 #define XL_NOCHASE 0
 #endif
 static int src_pre;                     // valid units before src[0] (Thumb: halfwords, ARM: words; loop checks)
+// T66: the Thumb idle counter form (spin_idlecnt): ldr; adds #1; str; ldr; cmp; b<cond>
+// back. Interpreted, so the spin skip sees its branch (shape only: interpreting is always
+// exact; spin_idlecnt checks the addresses at run time).
+__attribute__((noinline, long_call, section(".late9"), target("thumb"), optimize("Os"))) static bool tloop_idle(const u16 *src, int h, int i)
+{
+    if (gba_xlnoidle || i - h != 5) return false;
+    u32 o0 = src[h], rd = o0 & 7;
+    return (o0 & 0xF800) == 0x6800 && src[h + 1] == (0x3001 | rd << 8) && src[h + 2] == (o0 & ~0x0800u) &&
+           (src[h + 3] & 0xF807) == (0x6800 | rd);
+}
+// T93: a backward branch to code that leaves at once (straight code, then B out of from..to
+// or BX) is a loop exit placed before the loop, not a polling loop (Monster House 0803aa76:
+// the exit test of a search loop, one native exit and one interpreted branch per element).
+__attribute__((noinline, long_call, section(".late9"), target("thumb"), optimize("Os"))) static bool tloop_leaves(const u16 *src, int from, int to)
+{
+    for (int i = from; i < to; i++) {
+        u32 op = src[i];
+        if ((op >> 11) == 0x1C) { int d = i + 2 + ((s32)(op << 21) >> 21); return d < from || d > to; }
+        if ((op >> 8) == 0x47 || (op >> 8) == 0xBD) return true;
+        if ((op >> 12) == 0xD || (op >> 11) >= 0x1C) return false;
+    }
+    return false;
+}
+static int rom_thumb(const gba_t *g, u32 pc, u16 *out, int max);
+static bool tloop_has_counter(const u16 *src, int from, int to);
+// T159: 'b head' at pc, 34-64 bytes after the head (constants lie between), reached only by a conditional branch of straight code
+// at the head without a store or a counter: a polling loop in two parts (Sports Illustrated Baseball): the spin skip must see it
+__attribute__((noinline, long_call, section(".late9"), target("thumb"), optimize("Os"))) static bool tloop_split(gba_t *g, u32 head, u32 pc)
+{
+    u16 c[10];
+    for (int i = 0; i < 10; i++) {
+        if (rom_thumb(g, head + 2 * (u32)i, &c[i], 1) != 1) return false;
+        u32 op = c[i];
+        if ((op >> 12) == 0xD && (op & 0x0F00) < 0x0E00 && head + 2 * (u32)i + 4 + (u32)((s32)(int8_t)(op & 0xFF) << 1) == pc) return i > 1 && !tloop_has_counter(c, 0, i);
+        if (op >= 0xD000 || (op >> 8) == 0x47 || (op >> 8) == 0xBD) return false;
+    }
+    return false;
+}
+// T221: b<cond> forward to such a 'b head': the block ends behind it. With the code after the loop in the same block, a store there marked
+// each pass as a pass with a write, and the spin skip did not take it (Sports Illustrated Football: 2,100 real passes per frame).
+__attribute__((noinline, long_call, section(".late9"), target("thumb"), optimize("Os"))) static bool tloop_exit(gba_t *g, u32 to)
+{
+    u16 b;
+    return rom_thumb(g, to, &b, 1) == 1 && (b >> 11) == 0x1C && (b & 0x400) && tloop_split(g, to + 4 + (u32)((s32)((u32)b << 21) >> 20), to);
+}
 static bool tloop_has_counter(const u16 *src, int from, int to)
 {
     if (XL_LOOPALL) return true;
@@ -2403,7 +3220,7 @@ static bool tloop_has_counter(const u16 *src, int from, int to)
         // A call or a push is not a polling loop either (spin_check wants
         // no writes; a callee can do anything). Lazarus' task loop
         // 0821d92a-0821d93c (bl, then a state compare): 41 k exits.
-        if (top >= 0xF0 || top == 0xB4 || top == 0xB5 || top == 0x47) return true;
+        if (top >= 0xF0 || top == 0xB4 || top == 0xB5 || top == 0x47 || top == 0xDF) return true;   // T128: a SWI too (Colin: Halt, then a flag)
     }
     if (gba_xlnoselfc) return false;
     // v50/v52: a register that updates itself (rd = rd op x: shifts, add/sub
@@ -2584,7 +3401,12 @@ static int thumb_rec(const u16 *src, int i, int nsrc, u32 base, bool rom, rec_t 
         u32 t = pc + 4 + (u32)((s32)(int8_t)(op & 0xFF) << 1);
         if (t < pc && pc - t <= 32) {                         // polling loop: spin skip
             int from = (int)((s32)(t - base) / 2);                // < 0: loop head before the block (exit)
-            if (from < -src_pre || !tloop_has_counter(src, from, i)) return K_NO;
+            if (from < -src_pre || (!tloop_has_counter(src, from, i) && !tloop_leaves(src, from, i)) || tloop_idle(src, from, i)) {
+                // T167: the loop head lies inside the block: not taken = native, taken = to the interpreter at this branch (a miss exit; aux 1
+                // marks it). Rayman Raving Rabbids: a VCOUNT wait that ends at its first pass, 900 times per frame.
+                if (from <= 0) return K_NO;
+                t = 1;
+            }
         }
         a = (c << 28) | 0x0A000000; k = K_B; r->aux = t;
         break;
@@ -2624,8 +3446,7 @@ static int thumb_rec(const u16 *src, int i, int nsrc, u32 base, bool rom, rec_t 
 }
 
 // --------------------------------------------------------- emission -----
-static u32 pn, px;                      // pending counts (since the last flush)
-static struct { u32 at, pc, n, x; } miss[3 * AMAX];   // memory misses (sequential exits)
+static struct { u32 at, pc, n, x, fm; } miss[3 * AMAX];   // memory misses (sequential exits)
 // M3: taken-branch exits with the event due (branch-edge checks, linked-entry
 // checks): exit to the target, no xl_seq.
 static struct { u32 at, pc; } tex[3 * AMAX];
@@ -2634,6 +3455,7 @@ static int ntex;
 // (bl range stub; byte count; miss word with the site's counts; b back).
 static struct { u32 at, cont, pc, n, x, bytes; const u32 *stub; } pool[AMAX];
 static int npool;
+static u32 T_S0, T_S1;                  // T106: the block's GBA code range (start & ~3, end)
 static bool T_ROMBLK;                   // the block's code is in the Game Pak (no own-range store check needed)
 static int nmiss;
 static struct { u32 at, cond, idx; } fwd[AMAX];
@@ -2671,8 +3493,23 @@ static u32 nslots GBA_DTCMB;            // v150g: DTCM
 static u32 rd_n, rd_made;               // v150c: tier-move redirects (see rd_make)
 
 
+// T99: r10 counts cycles only (high half): one add per flush for the opcodes and the extra cycles. The guest instruction
+// count is not kept (every consumer needs n + x; xlate_enter reports the cycles as "instructions", never less than the real
+// number). The DEV verifier replays n instructions: there the low half still counts them.
+#ifdef ODSI_DEV
+#define ONE_CNT (!gba_xlverify)
+#else
+#define ONE_CNT 1
+#endif
+static void cnt_join(u32 *n, u32 *x)    // n + x in the x word (<= 255; the rest stays in the n word: same sum)
+{
+    if (!ONE_CNT) return;
+    u32 s = *n + *x;
+    *n = s > 255 ? s - 255 : 0; *x = s - *n;
+}
 static void flush(void)
 {
+    if (ONE_CNT) { px += pn; pn = 0; }
     // Release segments have a 128-cycle limit. A larger DEV segment
     // must not spill an immediate into the rotate field.
     while (px > 255) { E(0xE28AA8FF); px -= 255; }
@@ -2698,7 +3535,7 @@ static void exit_to(u32 cond, u32 pc)   // counts must be flushed
 static void add_miss(u32 pc)            // the next word: branch to the miss exit
 {
     if (nmiss >= 3 * AMAX) { ovf = true; ovf_cap = true; return; }
-    miss[nmiss].at = cn; miss[nmiss].pc = pc; miss[nmiss].n = pn; miss[nmiss].x = px; nmiss++;
+    miss[nmiss].at = cn; miss[nmiss].pc = pc; miss[nmiss].n = pn; miss[nmiss].x = px; miss[nmiss].fm = 0; nmiss++;
     E(0);
 }
 static void add_tex(u32 pc)             // M3: the next word: branch to a taken-branch exit to pc (counts flushed)
@@ -2718,12 +3555,18 @@ static const u32 due_code[5] = {
     0xE04EF10B             // sub pc, lr, r11, lsl #2
 };
 static bool short_due(void) { return tier_base && !gba_xloldchk && !(astra_layout & 4); }
-static u32 thumb_seq(void) { return short_due() ? 2 : 6; }
+static u32 thumb_seq(void) { return short_due() ? XL_BIAS ? 3 : 2 : 6; }
 
 // M3: the event is due after this taken branch (used > lim): leave to target.
 // r10 must hold all counts (flush() first). Flags kept.
 static void due_check(u32 target)
 {
+    if (XL_BIAS && short_due()) {           // T139: the sign of the counter: no load, no call
+        E(0xE1E0BFCA);                      // mvn r11, r10, asr #31   (-1: due)
+        E(0xE08FF10B);                      // add pc, pc, r11, lsl #2 (0: skip the next word, -1: run it)
+        add_tex(target);
+        return;
+    }
     if (short_due()) {
         E(bl_abs(due_stub));
         add_tex(target);
@@ -2829,9 +3672,11 @@ static void tseg(u32 add)
 }
 
 // Pipeline refill of a taken branch to a known target (+ credit = 0).
+static bool ws12_dep;                            // T175: a block has a branch into 0x0A-0x0D (its cost depends on WAITCNT bits 5-10)
 static void trefill_k(u32 cond, u32 t, bool keep_credit)
 {
     u32 rr = (t >> 24) & 15;
+    if (rr - 10 < 4) ws12_dep = true;
     u32 ref = T_THUMB ? tg->tns16[rr] : (u32)tg->tn32[rr] + tg->ts32[rr];
     add_extra(cond, ref);
     if (!keep_credit) return;
@@ -2854,12 +3699,30 @@ static bool xl_link_on = true;          // emit link slots and linked entries (T
 static bool A_LINK;
 static u32 *atx_exit GBA_DTCMB;                   // shared ARM exit: str r10 -> jit_dyn_n; r0 = r11; return
 static u32 *atx_leave;
-static bool late_arm_slot(void)
+// T103: one register contract for all ARM RAM blocks (AX), as Thumb blocks have: in a linked entry and at every link
+// exit the guest r0-r9 are in host r0-r9, the flags in the host CPSR, r10 = counts, r12 = g, r10-r14 in g->r.
+// Before, every block had its own map, and each link stored and loaded all registers and flags (1942: 19 k entries
+// per frame, a quarter of its time). A block that uses r10-r14 often swaps them into hosts it does not need (ax_sw)
+// at its start and back at its exits. Shared code in ITCM: emit_ax.
+#define AX_MINUSE 3
+#define AX_SEQ (-5)                      // the entry of a sequential link, relative to lent (no due check)
+static bool AX;
+static u8 ax_sw[5][2];
+static u32 ax_nsw;
+static u32 ax_dmiss;
+static u32 *ax_plain, *ax_leave, *ax_dyn, *ax_go, *ax_entry, *ax_reval;
+static u32 ax_desc;                      // T105: index of the block's ax_reval words (0: none)
+static void ax_unswap(void)
 {
-    // The short ARM guard uses r3 instead of lr until all checks pass.
-    return !(gba_astra4_off & 1) && !(gba_astra2_off & (8 | 256));
+    for (u32 i = 0; i < ax_nsw; i++) str_g(0xE, ax_sw[i][1], ax_sw[i][0] * 4u);
+    for (u32 i = 0; i < ax_nsw; i++) ldr_g(ax_sw[i][1], ax_sw[i][1] * 4u);
 }
-static u32 epi_link_at;                 // the block's link epilogue (word index)
+static void ax_swapin(void)
+{
+    for (u32 i = 0; i < ax_nsw; i++) str_g(0xE, ax_sw[i][1], ax_sw[i][1] * 4u);
+    for (u32 i = 0; i < ax_nsw; i++) ldr_g(ax_sw[i][1], ax_sw[i][0] * 4u);
+}
+static void ax_b(u32 cond, const u32 *to) { to = reach(to); E((cond << 28) | 0x0A000000 | (((s32)(to - (cb + cn + 2))) & 0x00FFFFFF)); }
 // v68: dynamic ARM exits (BX, MOV pc) store the registers and flags (the
 // block's epi_dyn) and go to atx_dyn (shared): pipeline refill at the target,
 // to Thumb: CPSR T, brk, the next pc tagged with bit 0 (xlate_enter).
@@ -2874,17 +3737,12 @@ static u32 *ttx_arm;
 static u32 *ttx_link_w;                 // v146b: tx_exit's word that holds ttx_link (the Thumb -> ARM link stub)
 static void exit_link(u32 t)
 {
-    if (A_LINK) {
-        if (late_arm_slot()) {
-            E(b_word(14, cn, epi_link_at) | 0x01000000);   // bl, lr = slot
-            E((u32)(uintptr_t)atx_exit);
-            E(t);
-            return;
-        }
-        ldr_const(0xE, SA, t);                   // r11 = target
-        E(0xE28FE000);                           // add lr, pc, #0   (lr = the slot word below)
-        E(b_word(0xE, cn, epi_link_at));         // b epi_link
+    if (A_LINK) {                                // T103: registers and flags stay live
+        ax_unswap();
+        E(0xE28FE000);                           // add lr, pc, #0      (lr = the slot word)
+        E(0xE51FF004);                           // ldr pc, [pc, #-4]
         E((u32)(uintptr_t)atx_exit);             // slot: atx_exit until linked
+        E(t);
         return;
     }
     if (!T_LINK) { exit_to(0xE, t); return; }
@@ -2919,7 +3777,7 @@ static void dtab_clear(void) { for (u32 i = 0; i < DT_N; i++) { dtab[2 * i] = 1;
 // Sharing dtab with the Thumb dynamic exits crashed (lazarus frame 16, IRQ stack); see TEST_LOG v148u.
 static u32 dtab_x[2 * 256] __attribute__((aligned(32)));
 static void dtab_x_clear(void) { for (u32 i = 0; i < 256; i++) { dtab_x[2 * i] = 1; dtab_x[2 * i + 1] = 0; } }
-static inline void dtab_x_put(u32 pc, const u32 *lent) { u32 *e = &dtab_x[(pc >> 1) & 0x1FE]; e[0] = pc; e[1] = (u32)(uintptr_t)lent; }
+static inline void dtab_x_put(u32 pc, const u32 *lent) { u32 *e = &dtab_x[2 * (((pc >> 2) ^ (pc >> 10)) & 255)]; e[0] = pc; e[1] = (u32)(uintptr_t)lent; }   // T91: hashed as dtab_a
 // v151k: 1024 entries, index ((pc ^ pc >> 11) >> 1) & 1023 (was 256, (pc >> 2) & 255: DEV a9lib: 98 % of
 // the dispatcher's dynamic relinks found another pc there, Spiderman 3 34 k / 300 frames).
 u32 gba_xldtold;                        // A/B XLDTOLD: the old index (256 entries used; emitted code and dtab_put)
@@ -2933,9 +3791,23 @@ static inline void dtab_put(u32 pc, const u32 *lent) { u32 *e = &dtab[dtab_ix(pc
 // an ARM dynamic exit (xl_slot = 2); evictions and arena_reset clear it.
 // v151l (rejected): 1024 entries with a hashed index, with or without the v151k tier rule: a9lib +0.44 /
 // +0.50 % est (1942 -0.7 %; the bigger table costs more fills than the 53 k refills per 300 frames save).
-static u32 dtab_a[2 * 256] GBA_NWB __attribute__((aligned(32)));   // v150g: NWRAM
-static inline u32 dtab_a_ix(u32 pc) { return 2 * ((pc >> 2) & 255); }
-static inline void dtab_a_put(u32 pc, const u32 *lent) { u32 *e = &dtab_a[dtab_a_ix(pc)]; e[0] = pc; e[1] = (u32)(uintptr_t)lent; }
+// T192: the last 2 KB of ITCM (it had 5.2 KB free above the stubs): read at every dynamic ARM jump (Madden 2002: 5,700 per frame), it was in
+// NWRAM (cached; most reads missed the 4 KB D-cache).
+#define DTAB_A_AT 0x01007800u
+#define dtab_a ((u32 *)DTAB_A_AT)
+static inline u32 dtab_a_ix(u32 pc) { return 2 * (((pc >> 2) ^ (pc >> 10)) & 255); }   // T91: hashed (1942: 0x03000910 / 0x03001510 shared an entry)
+// T191: two ways: an entry that has to go moves to the other slot of its pair (the same cache line); ax_dyn and atx_dyn look there after a miss.
+// Madden 2002: its hot functions share slots in pairs (0x03005448 / 0x03004854, 0x03000120 / 0x03002504, ..): 1,000 misses per frame, 1,200 cycles each.
+static void dtab_a_put(u32 pc, const u32 *lent)
+{
+    u32 i = dtab_a_ix(pc), *e = &dtab_a[i], *o = &dtab_a[i ^ 2];
+    if (e[0] != pc) {
+        if (e[0] != 1) { o[0] = e[0]; o[1] = e[1]; }
+        else if (o[0] == pc) { o[0] = 1; o[1] = 0; }
+    }
+    e[0] = pc; e[1] = (u32)(uintptr_t)lent;
+}
+static inline bool dtab_a_has(u32 pc) { u32 i = dtab_a_ix(pc); return dtab_a[i] == pc || dtab_a[i ^ 2] == pc; }
 static void dtab_a_clear(void) { for (u32 i = 0; i < 256; i++) { dtab_a[2 * i] = 1; dtab_a[2 * i + 1] = 0; } }
 // Shared Thumb return. LR points to the site's dynamic marker, cached
 // guest PC and link. Both exits preserve the guest flags and the stack.
@@ -3296,12 +4168,38 @@ static void addr_note(addr_facts *f, const rec_t *r)
     } else f->valid = 0;
 }
 
+// T144: quiet stores. A store of translated code to a constant IWRAM address (STR rX, [pc, #n]: V-Rally 3, Star Wars and
+// Stuntman keep the variables of their ARM routines between the code) marked its page as written: each block of the page
+// was compared with its source again (V-Rally 3: 331 per frame, 15 % of its time). When the word is not in the source of
+// any translated block, no mark is needed: qs_code = words in a block's source (or the mixer loop) at any
+// time of this run, qs_quiet = words with such a store since the last arena reset. A block that covers a quiet word: the
+// translation fails, which resets the arena (all quiet stores go); the word is code from then on.
+static struct { u32 code[256], quiet[256], bad, pad[511]; } qs __attribute__((section(".late9.d")));   // 4 KB: the data behind it keeps its cache sets
+#define QS_FN __attribute__((noinline, long_call, section(".late9"), target("thumb"), optimize("Os")))
+QS_FN static bool qs_store(u32 a)                                // may the store at a go without a mark?
+{
+    u32 w = (a & 0x7FFF) >> 2, b = 1u << (w & 31);
+    if (gba_xlnoqs || (a >> 24) != 3 || w >= 0x7E00 / 4 || (qs.code[w >> 5] & b)) return false;
+    qs.quiet[w >> 5] |= b;
+    return true;
+}
+QS_FN static bool qs_range(u32 a, u32 n)                         // n bytes at a are code now; true: a quiet store writes there
+{
+    bool bad = false;
+    if ((a >> 24) != 3) return false;
+    for (u32 o = a & ~3u; o < a + n; o += 4) {
+        u32 w = (o & 0x7FFF) >> 2, b = 1u << (w & 31);
+        if (qs.quiet[w >> 5] & b) { bad = true; qs.bad++; }
+        qs.code[w >> 5] |= b;
+    }
+    return bad;
+}
 static bool direct_ram(const addr_facts *f, const rec_t *r, u32 kind, u32 host, u32 mask)
 {
     u32 op = r->op, rn = (op >> 16) & 15, rd = (op >> 12) & 15;
     bool half = r->kind == K_HALF, load = op & (1u << 20);
     if (T_PF || !rm_ok || XV_JR || (op >> 28) != 14 || !(op & (1u << 24)) ||
-        (op & (1u << 21)) || (!load && !T_ROMBLK) || !mapped(rd)) return false;
+        (op & (1u << 21)) || !mapped(rd)) return false;
     if (rn != 15 && !(f->valid & (1u << rn))) return false;
     u32 a = rn == 15 ? r->pcv : f->v[rn];
     u32 off;
@@ -3312,8 +4210,12 @@ static bool direct_ram(const addr_facts *f, const rec_t *r, u32 kind, u32 host, 
     a = (op & (1u << 23)) ? a + off : a - off;
     u32 region = a >> 24;
     if ((region != 2 && region != 3) || (a & mask)) return false;
+    if (!load && !T_ROMBLK && region == T_S0 >> 24) {        // T106: a store from RAM code: not into the block itself
+        u32 m = region == 3 ? 0x7FFFu : 0x3FFFFu, o = a & m, o0 = T_S0 & m;
+        if (o + 4 > o0 && o < o0 + (T_S1 - T_S0)) return false;
+    }
     u8 *ptr = region == 3 ? tg->iwram + (a & 0x7FFF) : tg->ewram + (a & 0x3FFFF);
-    if (!load) {
+    if (!load && !qs_store(a)) {
         ldr_const(14, SB, (u32)(uintptr_t)gba_rdp(rpage(a)));
         E(0xE5CEC000);                    // strb r12, [lr] (rm_ok guarantees zero)
     }
@@ -3321,6 +4223,442 @@ static bool direct_ram(const addr_facts *f, const rec_t *r, u32 kind, u32 host, 
     E(host | (hmap[rd] << 12));
     px += (region == 3 ? 1u : kind <= 1 ? 6u : 3u) + load;
     return true;
+}
+
+// ------------------------------------------------------------ T96: fast accesses ---
+// A GBA IWRAM / EWRAM / Game Pak ROM access without a stub: the host address is the GBA address (+ one constant: EWRAM,
+// ROM; T98: the IWRAM copy is at the GBA address), and the access is an LDRT / STRT (user permission). fm_begin gives
+// user permission only to these windows, so each other address (I/O, VRAM, mirrors, another region) aborts before it
+// does anything. T98: the counts stay pending (the cost is known). fm_fault then points the site (one word) to a
+// thunk with the stub call, exact counts and the way back. Site forms (a = r11 or the base register, [d] = region
+// constant into r11):
+//   ldr / ldrb     [d] | ldrt rd, [a] (or with the instruction's own post-increment)
+//   ldrsb          [d] | ldrbt rd | lsl rd, #24 | asr rd, #24
+//   ldrh / ldrsh   [d] | eor r11, a, a, lsl #31 (odd: abort) | ldrbt lr | ldrh rd
+//   str / strb     [d] | strt rd | ldr lr, =mark base | strb r12, [lr, a, lsr #8]
+//   strh           [d] | eor | strbt rd | strh rd | mark
+//   ranges         [d] | first and last word with user permission | (stores: marks) | the transfer
+// The miss exit has the word FM_MAP | region << 22 | guest rd (range: words - 1) << 18 | words from the site to the
+// way back << 15 | range << 14 | distance to the site, before it.
+#define FM_MAP 0xF7000000u
+static bool fm_on;                      // the MPU map is set and its self-test passed
+static u16 fm_hist[8192] __attribute__((section(".late9.d")));   // T129: tag << 3 | state; an entry is valid only for its own pc (Doom: 27 % of the slots shared)
+//   // by GBA pc: 0 none, 1 IWRAM, 2 EWRAM, 3 ROM, 4 use the stub
+extern u8 *gba_rom_win; static u32 fm_rom;     // T97: bytes of the Game Pak ROM in the user-readable windows (0: none)
+#define FM_TN 1024
+#define FM_TW 20
+static u32 fm_th[FM_TN][FM_TW] __attribute__((section(".late9.d"), aligned(32)));   // T98: [0] site, [1] its access word, [2] its branch, [3..] code
+static u32 fm_ti;
+static inline u32 fm_ix(u32 pc) { return ((pc >> 1) ^ (pc >> 14)) & 8191; }
+static inline u32 fm_tag(u32 pc) { return (pc >> 13) & 0x1FFF; }   // bits 13-25: with the index one pc of 02/03/08/09
+static inline u32 fm_get(u32 pc) { u32 h = fm_hist[fm_ix(pc)]; return h >> 3 == fm_tag(pc) ? h & 7 : 0; }
+#define FM_FN __attribute__((noinline, section(".late9"), target("thumb"), optimize("Os")))
+FM_FN static u32 fm_delta(u32 reg)      // host - GBA address
+{
+    return reg == 2 ? (u32)(uintptr_t)gba_rom_win - 0x08000000u : reg ? (u32)(uintptr_t)tg->ewram - 0x02000000u : 0;
+}
+FM_FN static u32 fm_addw(u32 reg, u32 rn, bool undo)   // add / sub r11, rn, #constant (EWRAM: multiple of 256 KB, ROM: of 1 MB)
+{
+    u32 d = fm_delta(reg);
+    return (rn << 16) | (reg == 2 ? (undo ? 0xE280B600 : 0xE240B600) | ((0u - d) >> 20) : (undo ? 0xE240B700 : 0xE280B700) | (d >> 18));
+}
+FM_FN static u32 fm_cost(u32 reg, u32 am, bool load)
+{
+    if (reg == 2) return (am == 3 ? tg->tn32[8] : tg->tn16[8]) + 1u;
+    return (reg ? (am == 3 ? 6u : 3u) : 1u) + load;
+}
+FM_FN static u32 fm_costr(u32 reg, u32 n, bool load)   // a range of n words
+{
+    return (reg == 2 ? tg->tn32[8] + (n - 1) * tg->ts32[8] : reg ? 6 * n : n) + load;
+}
+static u32 *vst[4];                     // T123: halfword / word stores to VRAM [amask] (NULL: none)
+static u32 *os_iw;                      // T122: see emit_os (NULL: none)
+FM_FN static bool fm_osok(void) { return os_iw && T_S0 - 0x03000000u < 0x8000 && T_S1 - T_S0 <= 508; }
+// T149: the regions of a block's accesses, by a dry run of its records from the registers at its entry (it runs next): straight on,
+// loads from the memory of now, conditional results unknown. Only a guess: a wrong one aborts once and gets its thunk.
+static u8 ev_gr[AMAX]; static u32 ev_start, ev_sh;
+static s8 rec_at[2 * AMAX + 2];
+static bool code_word(const gba_t *g, u32 a, u32 *v);
+FM_FN static u32 ev_rg(u32 pc, u32 rn)                       // region of the access at pc (unknown: the base at the entry)
+{
+    u32 k = (pc - ev_start) >> ev_sh;
+    int i = k < 2 * AMAX + 2 ? rec_at[k] : -1;
+    return i >= 0 && ev_gr[i] != 0xFF ? ev_gr[i] : tg->r[rn] >> 24;
+}
+FM_FN static void ev_run(gba_t *g, u32 nr)
+{
+    u32 r[16], kn = 0x7FFF, w;
+    for (u32 i = 0; i < 15; i++) r[i] = g->r[i];
+    for (u32 i = 0; i < nr; i++) {
+        const rec_t *q = &rec[i];
+        u32 op = q->op, rd = (op >> 12) & 15, rn = (op >> 16) & 15, rm = op & 15, v = 0, a = 0;
+        bool al = (op >> 28) == 14, ok = false;
+        r[15] = q->pcv; kn |= 0x8000;
+        ev_gr[i] = 0xFF;
+        switch (q->kind) {
+        case K_CONST: r[q->rd] = q->aux; kn |= 1u << q->rd; continue;
+        case K_BL: r[14] = q->aux; kn |= 1u << 14; continue;
+        case K_MRS: break;
+        case K_MULL: kn &= ~(1u << rn); break;
+        case K_MUL: {
+            u32 rs = (op >> 8) & 15, ac = op & (1u << 21);
+            ok = (kn >> rm & 1) && (kn >> rs & 1) && (!ac || (kn >> rd & 1));
+            v = r[rm] * r[rs] + (ac ? r[rd] : 0); rd = rn;
+            break;
+        }
+        case K_DP: {
+            u32 oc = (op >> 21) & 15, b;
+            if ((oc & 12) == 8) continue;
+            if (op & (1u << 25)) { u32 k = (op >> 7) & 30; b = op & 255; if (k) b = b >> k | b << (32 - k); ok = true; }
+            else {
+                u32 rs = (op >> 8) & 15, k = (op >> 7) & 31, ty = (op >> 5) & 3;
+                ok = kn >> rm & 1; b = r[rm];
+                if (op & 16) { ok = ok && (kn >> rs & 1); k = r[rs] & 255; if (!k) ty = 0; }
+                else if (!k && ty) { if (ty == 3) ok = false; k = 32; }
+                if (ty == 0) b = k < 32 ? b << k : 0;
+                else if (ty == 1) b = k < 32 ? b >> k : 0;
+                else if (ty == 2) b = (u32)((s32)b >> (k < 32 ? k : 31));
+                else { k &= 31; if (k) b = b >> k | b << (32 - k); }
+            }
+            if (oc != 13 && oc != 15) ok = ok && (kn >> rn & 1);
+            a = r[rn];
+            switch (oc) {
+            case 0: v = a & b; break; case 1: v = a ^ b; break; case 2: v = a - b; break; case 3: v = b - a; break; case 4: v = a + b; break;
+            case 12: v = a | b; break; case 13: v = b; break; case 14: v = a & ~b; break; case 15: v = ~b; break;
+            default: ok = false;
+            }
+            break;
+        }
+        case K_LDST: case K_HALF: {
+            bool half = q->kind == K_HALF, P = op & (1u << 24), reg = half ? !(op & (1u << 22)) : (op & (1u << 25)) != 0;
+            u32 o = half ? ((op >> 4) & 0xF0) | rm : op & 0xFFF;
+            ok = kn >> rn & 1;
+            if (reg) {
+                o = r[rm]; ok = ok && (kn >> rm & 1);
+                if (!half) { u32 k = (op >> 7) & 31, ty = (op >> 5) & 3; if (!ty) o <<= k; else if (ty == 1) o = k ? o >> k : 0; else if (ty == 2) o = (u32)((s32)o >> (k ? k : 31)); else if (k) o = o >> k | o << (32 - k); else ok = false; }
+            }
+            u32 e = op & (1u << 23) ? r[rn] + o : r[rn] - o;
+            a = P ? e : r[rn];
+            if (ok || (!P && (kn >> rn & 1))) ev_gr[i] = (u8)((a >> 24) < 0xFE ? a >> 24 : 0xFE);
+            if (!P || (op & (1u << 21))) { r[rn] = e; if (!ok || !al) kn &= ~(1u << rn); }
+            if (!(op & (1u << 20))) continue;                // a store
+            if (ev_gr[i] == 0xFF || !al || !code_word(g, a & ~3u, &w)) { ok = false; break; }
+            ok = true;
+            v = w >> (8 * (a & 3));
+            if (half) { u32 k = (op >> 5) & 3; v = k == 1 ? v & 0xFFFF : k == 2 ? (u32)(s32)(s8)v : (u32)(s32)(s16)v; }
+            else if (op & (1u << 22)) v &= 0xFF;
+            else if (a & 3) v |= w << (32 - 8 * (a & 3));
+            break;
+        }
+        case K_PUSH: case K_POP: case K_LDM: case K_STM: case K_AMULTI: {
+            bool arm = q->kind == K_AMULTI, ld = arm ? (op & (1u << 20)) != 0 : q->kind == K_POP || q->kind == K_LDM, wb = true, c = true;
+            u32 li = arm ? op & 0xFFFF : op & 0xFF, n = (u32)__builtin_popcount(li) + (arm ? 0 : (op >> 24) & 1), b = r[rn], e = b + 4 * n;
+            a = b;
+            if (arm) { bool P = op & (1u << 24); c = al; wb = op & (1u << 21); if (op & (1u << 23)) a = P ? b + 4 : b; else { e = b - 4 * n; a = P ? e : e + 4; } }
+            else if (q->kind == K_PUSH) a = e = b - 4 * n;
+            ok = kn >> rn & 1;
+            if (ok) ev_gr[i] = (u8)((a >> 24) < 0xFE ? a >> 24 : 0xFE);
+            if (wb) { r[rn] = e; if (!c) kn &= ~(1u << rn); }
+            if (ld) for (u32 k = 0; k < 15; k++) {
+                if (!(li >> k & 1)) continue;
+                if (ok && c && code_word(g, a & ~3u, &w)) { r[k] = w; kn |= 1u << k; } else kn &= ~(1u << k);
+                a += 4;
+            }
+            continue;
+        }
+        default: continue;
+        }
+        if (ok && al) { r[rd] = v; kn |= 1u << rd; } else kn &= ~(1u << rd);
+    }
+}
+FM_FN static int fm_pick(u32 pc, u32 rn, bool store)   // the region to translate for (-1: the stub)
+{
+    if (!fm_on || !rm_ok || T_PF || XV_JR || rn == 15) return -1;
+    u32 h = fm_get(pc), gr = ev_rg(pc, rn);
+    if (h == 4 || (store && h == 3)) return -1;
+    if (store && !T_ROMBLK) { int q = h ? (int)h - 1 : gr == 3 || gr == 2 ? 3 - (int)gr : -1; return q >= 0 && (T_S0 >> 24) == 3u - (u32)q && !(!q && fm_osok()) ? -1 : q; }
+    if (h) return (int)h - 1;
+    if (gr == 3 || gr == 2) return 3 - (int)gr;
+    if (gr == 8 && fm_rom && !store) return 2;
+    return gr >= 4 && gr <= 14 ? -1 : 0;
+}
+FM_FN static bool fm_note(u32 at, u32 pc, u32 reg, u32 grd, u32 res, u32 range)
+{
+    if (nmiss >= 3 * AMAX) { ovf = true; ovf_cap = true; return false; }
+    miss[nmiss].at = at; miss[nmiss].pc = pc; miss[nmiss].n = pn; miss[nmiss].x = px;
+    miss[nmiss].fm = FM_MAP | reg << 22 | grd << 18 | res << 15 | range << 14; nmiss++;
+    return true;
+}
+FM_FN static void fm_mark(u32 reg, u32 ar) { ldr_const(0xE, SB, mark_base(reg)); E(0xE7CEC420 | ar); }   // strb r12, [lr, a, lsr #8]
+// T106: a store from RAM code must not change the running block (the stubs test it: ~35 cycles per store). Only a store
+// guessed for the block's own region can (the other form aborts there): r11 = address | 1 << 29 when it lies in
+// [the block, the block + 2^k), so it aborts and the site gets the stub (fm_fault takes the bit out). No flags, lr free.
+// bytes: the size of the store. Returns the address register.
+FM_FN static u32 fm_own(u32 reg, u32 ar, u32 bytes)
+{
+    if (T_ROMBLK || (T_S0 >> 24) != 3 - reg) return ar;
+    u32 lo = (reg ? 0x02000000u | (T_S0 & 0x3FFFFu) : 0x03000000u | (T_S0 & 0x7FFFu)) - (bytes - 4), sz = T_S1 - T_S0 + bytes - 4, k = 3;
+    while ((1u << k) < sz) k++;
+    ldr_const(0xE, SB, lo);
+    E(0xE040E00E | ar << 16);                                // sub lr, a, lr
+    E(0xE1A0E02E | k << 7);                                  // mov lr, lr, lsr #k     (0: the block)
+    E(0xE24EE001);                                           // sub lr, lr, #1
+    E(0xE20EE202);                                           // and lr, lr, #0x20000000
+    E(0xE180B00E | ar << 16);                                // orr r11, a, lr
+    return SA;
+}
+static u32 get_reg(u32 r, u32 scratch);
+// One load or store. false: nothing emitted (the stub form).
+__attribute__((long_call)) FM_FN static bool fm_mem(const rec_t *rc, int kind, bool half)
+{
+    static const u32 host_op[8] = { 0xE4B00000, 0xE4A00000, 0xE4F00000, 0xE4E00000, 0xE1DB00B0, 0xE1CB00B0, 0xE4F00000, 0xE1DB00F0 };
+    u32 op = rc->op, cond = op >> 28, pc = rc->pc, rn = (op >> 16) & 15, rd = (op >> 12) & 15, rm = op & 15, skip = 0;
+    bool store = kind == 1 || kind == 3 || kind == 5, P = op & (1 << 24), U = op & (1 << 23), wb = !P || (op & (1 << 21));
+    int reg = fm_pick(pc, rn, store);
+    if (reg < 0 || (store && rd == 15)) return false;
+    bool regoff = half ? !(op & (1 << 22)) : (op & (1 << 25)) != 0;
+    u32 imm = half ? (((op >> 4) & 0xF0) | (op & 0xF)) : (op & 0xFFF), shb = half ? 0 : (op & 0xFF0);
+    u32 am = kind <= 1 ? 3 : (kind == 4 || kind == 5 || kind == 7) ? 1 : 0, t = mapped(rd) ? hmap[rd] : SB;
+    if (cond != 0xE || pn + px > 150) flush();
+    if (cond != 0xE) { skip = cn; E(0); }
+    u32 hb = get_reg(rn, SA), hm = 0, ar = hb, post = 0;
+    if (regoff) hm = get_reg(rm, SB);
+    if (P && (regoff || imm)) {
+        if (regoff) addsub_reg(SA, hb, hm, shb, U); else addsub_imm(SA, hb, imm, U);
+        ar = SA;
+    }
+    bool os = store && !reg && !T_ROMBLK && fm_osok();
+    if (os) {                                                // T122: the own-block test and the page mark in ITCM
+        if (ar != SA) E(0xE1A0B000 | ar);
+        ar = SA;
+        E(bl_abs(os_iw));
+    } else if (store) ar = fm_own((u32)reg, ar, 4);
+    if (reg) { E(fm_addw((u32)reg, ar, false)); ar = SA; }
+    if (store && !mapped(rd)) ldr_g(SB, rd * 4);
+    u32 res = 1, at;
+    if (am == 1) {
+        E(0xE020BF80 | (ar << 16) | ar);                     // eor r11, a, a, lsl #31
+        ar = SA; at = cn;
+        E(store ? 0xE4EB0000 | (t << 12) : 0xE4FBE000);      // strbt rd / ldrbt lr, [r11], #0
+        E(host_op[kind] | (t << 12));
+        res = 2;
+    } else {
+        if (!P && !regoff && imm && !store && !reg && mapped(rn) && mapped(rd) && rd != rn) { post = imm | (U ? 0 : 1u << 23); wb = false; }
+        else if (ar == t) { E(0xE1A0B000 | ar); ar = SA; }
+        at = cn;
+        E((host_op[kind] | (ar << 16) | (t << 12)) ^ post);
+        if (kind == 6) { E(0xE1A00C00 | (t << 12) | t); E(0xE1A00C40 | (t << 12) | t); }
+    }
+    if (store && !os) { fm_mark((u32)reg, ar); res += 2; }
+    if (!fm_note(at, pc, (u32)reg, rd, res, 0)) return true;
+    if (!store && !mapped(rd)) str_g(0xE, SB, rd * 4);
+    px += fm_cost((u32)reg, am, !store);
+    if (cond != 0xE) flush();
+    if (wb) {
+        u32 h2 = get_reg(rn, SA);
+        if (regoff) { hm = get_reg(rm, SB); addsub_reg(h2, h2, hm, shb, U); } else addsub_imm(h2, h2, imm, U);
+        if (!mapped(rn)) str_g(0xE, SA, rn * 4);
+    }
+    if (cond != 0xE) cb[skip] = b_word(inv(cond), skip, cn);
+    return true;
+}
+// A range (LDM / STM / PUSH / POP): r11 = lowest GBA address. mask: the host registers (0: not all mapped).
+// 0: nothing emitted, 1: r11 = host address, checked and marked, 2: also transferred. cond: the counts are added here.
+__attribute__((long_call)) FM_FN static int fm_range(u32 pc, u32 rn, u32 n, bool load, u32 mask, bool cond)
+{
+    int reg = fm_pick(pc, rn, !load);
+    if (reg < 0 || pn + px > 150) return 0;
+    if (!load && !reg && !T_ROMBLK && (T_S0 >> 24) == 3) return 0;   // T122: ranges into the own region: the stub
+    u32 c = fm_costr((u32)reg, n, load), k = 4 * n - 4, at, res;
+    if (c > 100 || (reg == 2 && (tg->tn32[8] != tg->tn32[9] || tg->ts32[8] != tg->ts32[9]))) return 0;
+    if (!load) fm_own((u32)reg, SA, 4 * n);
+    if (reg) E(fm_addw((u32)reg, SA, false));
+    bool all = mask && !load;
+    if (!mask || (load && n == 1)) E(0xE02BBF0B);            // eor r11, r11, r11, lsl #30 (not aligned: abort; LDR would rotate)
+    at = cn;
+    if (all) {
+        u32 lo = (u32)__builtin_ctz(mask), hi = 31 - (u32)__builtin_clz(mask);
+        E(0xE4AB0000 | (lo << 12) | k);                      // strt first, [r11], #k
+        res = 3;
+        if (k) { E(0xE4AB0000 | (hi << 12)); res = 6; }      // strt last, [r11], #0
+        fm_mark((u32)reg, SA);
+        if (k) { E(0xE24BB000 | k); E(0xE7CEC42B); }
+        mask &= ~(1u << lo | 1u << hi);
+        if (mask) { E(0xE98B0000 | mask); res = 7; }         // stmib r11, {the others}
+    } else {
+        E(0xE4FBE000 | k);                                   // ldrbt lr, [r11], #k
+        res = 1;
+        if (k) { E(0xE47BE000 | k); res = 2; }               // ldrbt lr, [r11], #-k
+        if (!load) {
+            fm_mark((u32)reg, SA);
+            res += 2;
+            if (k) { E(0xE28BB000 | (k + 3)); E(0xE7CEC42B); E(0xE24BB000 | (k + 3)); res += 3; }
+        }
+    }
+    if (!fm_note(at, pc, (u32)reg, n - 1, all && res == 7 ? 6 : res, 1)) return 2;
+    if (cond) E(0xE28AA800 | c); else px += c;
+    return all ? 2 : 1;
+}
+
+extern u32 fm_probe_at[]; extern void fm_probe(const void *a);
+static u32 fm_trap, fm_nfault;
+// From fm_dabt (fm.s; abort mode, IRQ off). f = r0-r12, lr_abt. Returns the address to continue at (0: a real crash).
+__attribute__((used, noinline, section(".late9"), target("thumb"), optimize("Os"))) u32 fm_fault(u32 *f)
+{
+    u32 *s = (u32 *)(uintptr_t)(f[13] - 8);
+    if (s == fm_probe_at) { fm_trap = 1; return (u32)(uintptr_t)(s + 1); }
+    bool tier = (tier_base && (u32)(s - tier_base) < tier_words) || IN_POOL(s);
+    if (!fm_on || (!tier && (u32)(s - arena) >= A_ARENA_WORDS)) return 0;
+    u32 w = *s, v = s[-1], k = v & 0xFFF;
+    if (k && (((v & 0xFFFFF000) == 0xE4FBE000 && w == (0xE47BE000 | k)) || ((v & 0xFFFF0000) == 0xE4AB0000 && (w & 0xFFFF0FFF) == 0xE4AB0000)))
+        { f[11] -= k; s--; w = v; }                          // the last word of a range
+    u32 *q = s + 1, *lim = s + 8192;
+    while (q < lim && ((*q ^ (u32)(q - s)) & 0xFF003FFF) != FM_MAP) q++;
+    if (q == lim) return 0;
+    u32 m = *q++, reg = (m >> 22) & 3, grd = (m >> 18) & 15, res = (m >> 15) & 7, rd = (w >> 12) & 15, rb = (w >> 16) & 15, a = f[rb];
+    bool range = m & (1u << 14), store = range ? res >= 3 : !(w & (1u << 20)), byte = w & (1u << 22), half = !range && byte && s[-1] == 0xE02BBF8B;
+    if (!range && !half && byte && (s[-1] & 0xFFF0FFF0) == 0xE020BF80) half = true;   // eor r11, a, a, lsl #31
+    bool eor30 = range && s[-1] == 0xE02BBF0B;
+    fm_nfault++;
+    // the thunk (ring: the oldest one's site gets its access back; it aborts again when it must)
+    u32 *th = fm_th[fm_ti++ & (FM_TN - 1)], *t = th + 3;
+    if (th[0]) {
+        u32 *o = (u32 *)(uintptr_t)th[0];
+        if (xg) gba_bus_fix(xg);
+        if (*o == th[2]) { *o = th[1]; DC_FlushRange(o, 4); IC_InvalidateRange(o, 4); }
+    }
+    if (rb != 11) *t++ = 0xE1A0B000 | rb;
+    if (half) { *t++ = 0xE02BBF8B; a ^= a << 31; }
+    if (eor30) { *t++ = 0xE02BBF0B; a ^= a << 30; }
+    if (reg) { *t++ = fm_addw(reg, 11, true); a -= fm_delta(reg); }
+    bool own = store && (a & 0xFC000000u) == 0x20000000u;    // T106: fm_own's bit
+    if (own || (store && !range && !reg && rb == 11)) { *t++ = 0xE3CBB202; a &= ~0x20000000u; }   // bic r11, r11, #0x20000000 (T122: os_iw can set it later)
+    u32 n = 0, x = 0, am = range || !(byte || half) ? 3 : half;
+    if ((*q & 0xFFFFFF00) == 0xE28AA000) { n = *q & 255; *t++ = *q++; }
+    if ((*q & 0xFFFFFF00) == 0xE28AA800) { x = *q & 255; *t++ = *q++; }
+    u32 gr = a >> 24;
+    const u32 *stub;
+    if (range) stub = store ? rstub[0] : rstub_ld[0];
+    else {
+        stub = store ? stub_st[0][am] : stub_ld[0][am];
+        if (!store && (gr == 8 || gr == 9) && stub_ldf[2][am]) stub = stub_ldf[2][am];
+        if (store && !am && gr == 6 && rd <= 9 && stub_vbf[rd]) stub = stub_vbf[rd];
+        if (store && am && gr == 6 && vst[am]) stub = vst[am];
+    }
+    u32 *cb0 = cb, cn0 = cn; bool ovf0 = ovf;                // the translator is never active here, but keep its state
+    cb = t; cn = 0; ovf = false;
+    *t++ = bl_abs(stub);
+    bool bad = ovf;
+    cb = cb0; cn = cn0; ovf = ovf0;
+    if (bad) return 0;
+    if (range) *t++ = 4 * (grd + 1);                         // data word for the range stub
+    *t = 0xEA000000 | ((u32)(q - (t + 2)) & 0x00FFFFFF);     // b miss exit (the counts are added)
+    u32 pc = xl_site_pc(t++), ix = fm_ix(pc), old = fm_get(pc);
+    if (!range) {
+        if (store && rd == 14) *t++ = 0xE59CE000 | (4 * grd);   // ldr lr, [r12, #rd] (the stub used lr)
+        if (half) *t++ = s[1];
+        else *t++ = (byte ? !store && s[1] == (0xE1A00C00 | (rd << 12) | rd) ? 0xE1DB00D0 : store ? 0xE5CB0000 : 0xE5DB0000 : store ? 0xE58B0000 : 0xE59B0000) | (rd << 12);
+        u32 im = w & 0xFFF, up = w & (1u << 23) ? 0xE2800000 : 0xE2400000;
+        if (im & 0xFF) *t++ = up | (rb << 16) | (rb << 12) | (im & 0xFF);
+        if (im & 0xF00) *t++ = up | (rb << 16) | (rb << 12) | 0xC00 | (im >> 8);
+    }
+    if (range && !(w & (1u << 20))) {                        // the STRT form: the first and the last word (the block does the others)
+        *t++ = 0xE58B0000 | (rd << 12);
+        if (grd) *t++ = 0xE58B0000 | (s[1] & 0xF000) | (4 * grd);
+    }
+    x += range ? fm_costr(reg, grd + 1, !store) : fm_cost(reg, am, !store);
+    if (n) *t++ = 0xE24AA000 | n;                            // the block adds these later
+    *t++ = 0xE24AA800 | x;
+    *t = 0xEA000000 | ((u32)(s + res - (t + 2)) & 0x00FFFFFF); t++;
+    u32 now = (a >> 15) == (0x03000000u >> 15) ? 1 : (a >> 18) == (0x02000000u >> 18) ? 2 : a - 0x08000000u < fm_rom ? 3 : 4;
+    if (old || own || (a & am & 1) || (range && (a & 3)) || (store && now == 3)) now = 4;
+    fm_hist[ix] = (u16)(fm_tag(pc) << 3 | now);
+    th[0] = (u32)(uintptr_t)s; th[1] = w;
+    *s = th[2] = 0xEA000000 | ((u32)(th + 3 - (s + 2)) & 0x00FFFFFF);
+    DC_FlushRange(th, 4 * FM_TW);
+    IC_InvalidateRange(th, 4 * FM_TW);
+    DC_FlushRange(s, 4);
+    IC_InvalidateRange(s, 4);
+    return (u32)(uintptr_t)s;
+}
+
+static u32 fm_sv[13]; static bool fm_set;
+#define MRC(r, m, o) ({ u32 v_; asm volatile("mrc p15,0,%0," #r "," #m "," #o : "=r"(v_)); v_; })
+#define MCR(r, m, o, v) asm volatile("mcr p15,0,%0," #r "," #m "," #o :: "r"(v) : "memory")
+__attribute__((noinline, section(".late9"), target("arm"), optimize("Os"))) void fm_end(void)
+{
+    fm_on = false;
+    if (!fm_set) return;
+    fm_set = false;
+    int old = enterCriticalSection();
+    DC_FlushAll();
+    MCR(c1, c0, 0, fm_sv[12]);                               // BIOS vectors
+    MCR(c6, c3, 0, fm_sv[3]); MCR(c6, c6, 0, fm_sv[6]); MCR(c6, c2, 0, fm_sv[2]); MCR(c6, c4, 0, fm_sv[4]); MCR(c6, c5, 0, fm_sv[5]); MCR(c6, c0, 0, fm_sv[0]);
+    MCR(c5, c0, 2, fm_sv[8]); MCR(c5, c0, 3, fm_sv[9]);
+    MCR(c2, c0, 0, fm_sv[10]); MCR(c2, c0, 1, fm_sv[10]); MCR(c3, c0, 0, fm_sv[11]);
+    IC_InvalidateAll();
+    DC_InvalidateAll();
+    leaveCriticalSection(old);
+}
+// The MPU map of a GBA run. SDK map (DSi): 0 I/O 64 MB, 1 BIOS, 2 null page, 3 NWRAM 8 MB, 4 ITCM, 5 main RAM mirror
+// (0x0C000000, not cached), 6 main RAM, 7 DTCM; all with user access. Here: 0 = 0x00000000-0x0FFFFFFF (ITCM, I/O and
+// the mirror; not cached), 2 main RAM + NWRAM (32 MB, write-back), 3 GBA IWRAM, 4 and 5 the Game Pak ROM (T97; at most
+// 4 MB + 4 MB; user read only), 6 GBA EWRAM. User access only in 3-6. Each step keeps all addresses in use covered. Another start map, or a failed self-test: no fast accesses.
+__attribute__((noinline, section(".late9"), target("arm"), optimize("Os"))) void fm_begin(gba_t *g)
+{
+    fm_on = false; fm_nfault = 0; fm_ti = 0;
+    memset(fm_th, 0, sizeof fm_th);
+    memset(fm_hist, 0, sizeof fm_hist);
+    u32 iw = (u32)(uintptr_t)g->iwram, ew = (u32)(uintptr_t)g->ewram, bad = 0;
+#ifdef ODSI_DEV
+    return;
+#endif
+    fm_sv[0] = MRC(c6, c0, 0); fm_sv[1] = MRC(c6, c1, 0); fm_sv[2] = MRC(c6, c2, 0); fm_sv[3] = MRC(c6, c3, 0);
+    fm_sv[4] = MRC(c6, c4, 0); fm_sv[5] = MRC(c6, c5, 0); fm_sv[6] = MRC(c6, c6, 0); fm_sv[7] = MRC(c6, c7, 0);
+    fm_sv[8] = MRC(c5, c0, 2); fm_sv[9] = MRC(c5, c0, 3); fm_sv[10] = MRC(c2, c0, 0); fm_sv[11] = MRC(c3, c0, 0); fm_sv[12] = MRC(c1, c0, 0);
+    if (iw != 0x03000000 || (ew & 0x3FFFF) || (ew >> 24) != 2 || !short_ram()) bad = 1;
+    if (fm_sv[0] != 0x04000033 || fm_sv[1] != 0xFFFF001F || fm_sv[2] != 0x17 || fm_sv[3] != 0x0300002F || (fm_sv[5] >> 24) != 0x0C ||
+        fm_sv[6] != 0x0200002F || fm_sv[7] != 0x02FF401B || fm_sv[8] != 0x33333063 || fm_sv[9] != 0x03333063 || fm_sv[10] != 0x4A ||
+        MRC(c2, c0, 1) != 0x4A || fm_sv[11] != 0x40) bad |= 2;
+    u32 rom = (u32)(uintptr_t)gba_rom_win, r4 = 0, r5 = 0;
+    fm_rom = 0;
+    // No user window may be in reach of a wrong-region access: IWRAM form + EWRAM address = 0x02E00000 (+ mirrors:
+    // from below 0x02000000), EWRAM form (EWRAM copy at or above 0x02C00000) the same.
+    if (rom && !(rom & 0x3FFFFF) && rom + g->rom_size <= 0x02C00000 && ew >= 0x02C00000 && ew < 0x02E00000 && g->rom_size >= 0x10000) {
+        u32 k = 31 - (u32)__builtin_clz(g->rom_size);
+        if (k > 22) k = 22;
+        r4 = rom | (k - 1) << 1 | 1; fm_rom = 1u << k;
+        u32 rest = g->rom_size - fm_rom;
+        if (rest >= 0x10000) {
+            u32 j = 31 - (u32)__builtin_clz(rest);
+            if (j > k) j = k;
+            r5 = (rom + fm_rom) | (j - 1) << 1 | 1; fm_rom += 1u << j;
+        }
+    }
+    if (!bad) {
+        fm_set = true;
+        int old = enterCriticalSection();
+        DC_FlushAll();
+        MCR(c5, c0, 3, 0x03333363); MCR(c5, c0, 2, 0x13223151);
+        MCR(c2, c0, 0, 0x7E); MCR(c2, c0, 1, 0x7E); MCR(c3, c0, 0, 0x74);
+        MCR(c6, c0, 0, 0x00000037); MCR(c6, c2, 0, 0x02000031);
+        MCR(c6, c6, 0, ew | 0x23); MCR(c6, c3, 0, iw | 0x1D); MCR(c6, c4, 0, r4); MCR(c6, c5, 0, r5);
+        IC_InvalidateAll();
+        DC_InvalidateAll();
+        MCR(c1, c0, 0, fm_sv[12] & ~0x2000u);                // the vectors in ITCM
+        leaveCriticalSection(old);
+        // Self-test: access in both RAMs, an abort for all other kinds of address.
+        const u32 at[14] = { iw, iw + 0x7FFC, ew, ew + 0x3FFFC, iw + 0x8000, ew + 0x40000, ew - 4, (u32)(uintptr_t)g, 0x01000000, 0x04000000,
+                             rom + fm_rom, rom, rom + fm_rom - 4, 0x02E00000 };
+        for (u32 i = 0; i < (fm_rom ? 14 : 10); i++) {
+            fm_trap = 0;
+            fm_probe((const void *)(uintptr_t)at[i]);
+            if (fm_trap != ((i >= 4 && i < 11) || i == 13)) bad |= 0x100u << i;
+        }
+        if (bad) fm_end(); else fm_on = true;
+    }
+    TRAPLOG("GBA_FM", "on=%u rom=%lx bad=%lx iw=%08lx ew=%08lx r2=%08lx r5=%08lx c5=%08lx c2=%08lx", (unsigned)fm_on, (unsigned long)fm_rom, (unsigned long)bad, (unsigned long)iw,
+            (unsigned long)ew, (unsigned long)fm_sv[2], (unsigned long)fm_sv[5], (unsigned long)fm_sv[8], (unsigned long)fm_sv[10]);
 }
 
 // kind: 0 ldr, 1 str, 2 ldrb, 3 strb, 4 ldrh, 5 strh, 6 ldrsb, 7 ldrsh
@@ -3332,6 +4670,7 @@ static void emit_mem(const rec_t *rc, bool half, const addr_facts *facts)
     u32 op = rc->op, cond = op >> 28, pc = rc->pc;
     int kind = mem_kind(op, half);
     if (facts && direct_ram(facts, rc, kind, host_op[kind], amask[kind])) return;
+    if (fm_mem(rc, kind, half)) return;                          // T96 / T98: IWRAM / EWRAM / ROM without a stub
     u32 rn = (op >> 16) & 15, rd = (op >> 12) & 15, rm = op & 15;
     bool P = op & (1 << 24), U = op & (1 << 23), W = op & (1 << 21);
     bool wb = W || !P;
@@ -3353,7 +4692,7 @@ static void emit_mem(const rec_t *rc, bool half, const addr_facts *facts)
     bool store = kind == 1 || kind == 3 || kind == 5;
     const u32 *stub = store ? stub_st[T_PF][amask[kind]] : stub_ld[T_PF][amask[kind]];
     if (rn != 15) {                                              // guess the region from the base at block entry
-        u32 v = tg->r[rn], gr = v >> 24, am = amask[kind];
+        u32 gr = ev_rg(pc, rn), am = amask[kind];
         int reg = gr == 3 ? 0 : gr == 2 ? 1 : (gr == 8 || gr == 9) ? 2 : -1;
         const u32 *f = NULL;
         if (!store && !T_PF && reg >= 0) f = stub_ldf[reg][am];
@@ -3361,12 +4700,13 @@ static void emit_mem(const rec_t *rc, bool half, const addr_facts *facts)
         else if (store && !XV_JR && T_PF && reg >= 0 && reg < 2) f = stub_stp[reg][am];
         else if (store && !XV_JR && !T_PF && T_ROMBLK && reg >= 0 && reg < 2) f = stub_stf[reg][am];
         else if (store && !XV_JR && !T_PF && reg == 0) f = stub_st0[am];
+        else if (store && !XV_JR && !T_PF && gr == 6 && kind == 3 && mapped(rd) && hmap[rd] <= 9) f = stub_vbf[hmap[rd]];   // T89
+        else if (store && !T_PF && gr == 6 && am && vst[am]) f = vst[am];   // T123
         if (f) stub = f;
     }
     // The I/O paths use r10 directly. No unflushed counts at this site.
     if (pn || px) { ovf = true; return; }
-    E(bl_abs(stub));
-    add_miss(pc);
+    E(bl_abs(stub)); add_miss(pc);
     if (!store) {
         if (mapped(rd)) E(host_op[kind] | (hmap[rd] << 12));
         else { E(host_op[kind] | (SB << 12)); str_g(0xE, SB, rd * 4); }
@@ -3384,6 +4724,13 @@ static void emit_mem(const rec_t *rc, bool half, const addr_facts *facts)
     if (cond != 0xE) cb[skip] = b_word(inv(cond), skip, cn);
 }
 
+static void gw_ldmark(u32 cond, u32 rd, u32 p)     // T103: rd = the mark byte of page p
+{
+    s32 d = (s32)((u32)(uintptr_t)tg - (u32)(uintptr_t)gba_rdp(p));
+    if (d > 0 && d < 4096) { E((cond << 28) | 0x055C0000 | (rd << 12) | (u32)d); return; }   // ldrb rd, [r12, #-d]
+    ldr_const(cond, rd, (u32)(uintptr_t)gba_rdp(p));
+    E((cond << 28) | 0x05D00000 | (rd << 16) | (rd << 12));
+}
 static void emit_const(u32 rd, u32 v)
 {
     if (mapped(rd)) ldr_const(0xE, hmap[rd], v);
@@ -3433,7 +4780,12 @@ static bool emit_multi(const rec_t *rc)
     else if (hb != SA) E(0xE1A0B000 | hb);                       // mov r11, Rb
     bool load = kind == K_POP || kind == K_LDM;
     const u32 *rs = load ? rstub_ld[T_PF] : rstub[T_PF];
-    if (rb == 13 && T_ROMBLK && !T_PF && rm_ok && !XV_JR && !gba_xlnoinpp && npool < AMAX && bytes >= 4 && bytes <= 256) {
+    u32 fmm = 0; int fr;
+    for (u32 i = 0; i < 8; i++) if (list & (1u << i)) { if (!mapped(i)) { fmm = 0; break; } fmm |= 1u << hmap[i]; if (!(list >> (i + 1))) break; }
+    if (R) fmm = (!list || fmm) && (kind == K_POP || mapped(14)) ? fmm | 1u << (kind == K_POP ? SB : hmap[14]) : 0;
+    if ((fr = fm_range(rc->pc, rb, n, load, fmm, false)) != 0) {
+        if (fr == 2) goto done;
+    } else if (rb == 13 && T_ROMBLK && !T_PF && rm_ok && !XV_JR && !gba_xlnoinpp && npool < AMAX && bytes >= 4 && bytes <= 256) {
         // M2c: the range stub's IWRAM hit inline (ROM block: no own-range
         // store check): whole range in canonical IWRAM and aligned (flag-free),
         // host address, cost (words, + 1 for loads), for stores the page
@@ -3457,13 +4809,13 @@ static bool emit_multi(const rec_t *rc)
         E(0xE08EB8AB);                                           // add r11, lr, r11, lsr #17
         E(0xE28AA800 | (bytes / 4 + (load ? 1 : 0)));            // add r10, r10, #D << 16 (IWRAM: 1 per word)
         if (!load && short_ram()) {
-            ldr_const(0xE, 14, mark_base());
+            ldr_const(0xE, 14, mark_base(0));
             E(0xE7CEC42B);                                    // strb r12, [lr, r11, lsr #8]
             E(0xE28BB000 | (bytes - 1));
             E(0xE7CEC42B);
             E(0xE24BB000 | (bytes - 1));
         } else if (!load) {
-            u32 lit = mark_base();
+            u32 lit = mark_base(0);
             ldr_const(0xE, 14, lit);
             E(0xE08EE42B);                                       // add lr, lr, r11, lsr #8
             E(0xE7CCC00E);                                       // strb r12, [r12, lr]     (first byte's page)
@@ -3502,6 +4854,7 @@ static bool emit_multi(const rec_t *rc)
         if (kind == K_PUSH && R) { u32 h = get_reg(14, SB); E(0xE58B0000 | (h << 12) | (4 * k)); }
         if (kind == K_POP && R) E(0xE59B0000 | (SB << 12) | (4 * k));                    // lr = new pc
     }
+done:;
     // base writeback
     bool wb = !(kind == K_LDM && (list & (1u << rb)));
     if (wb) {
@@ -3535,19 +4888,26 @@ static void emit_arm_multi(const rec_t *rc)
     u32 op = rc->op, rn = (op >> 16) & 15, list = op & 0xFFFF, cond = op >> 28, skip = 0;
     bool P = op & (1 << 24), U = op & (1 << 23), W = op & (1 << 21), L = op & (1 << 20);
     u32 n = (u32)__builtin_popcount(list), bytes = 4 * n;
+    if (L && (list & (1u << rn))) W = false;                     // T145: the loaded value stays
+    if (pn + px > 150) flush();
     if (cond != 0xE) { skip = cn; E(0); }                        // not taken: only the fetch (data cost is in the stub)
     u32 hb = get_reg(rn, SA);
     if (U) addsub_imm(SA, hb, P ? 4 : 0, true);                  // r11 = lowest address
     else addsub_imm(SA, hb, P ? bytes : bytes - 4, false);
-    E(bl_abs(L ? rstub_ld[T_PF] : rstub[T_PF]));
-    E(bytes);                                                    // data word for the stub
-    add_miss(rc->pc);
-    u32 k = 0;
+    u32 fmm = 0, k = 0; int fr;
+    for (u32 i = 0; i < 16; i++) if (list & (1u << i)) { if (!mapped(i) || (fmm >> hmap[i])) { fmm = 0; break; } fmm |= 1u << hmap[i]; }   // T103: hosts in order
+    if ((fr = fm_range(rc->pc, rn, n, L, fmm, cond != 0xE)) != 0) {
+        if (fr == 2) goto done;
+    } else {
+        E(bl_abs(L ? rstub_ld[T_PF] : rstub[T_PF]));
+        E(bytes);                                                // data word for the stub
+        add_miss(rc->pc);
+    }
     if (!(gba_astra2_off & 2) && n > 1) {
         // Only the mapped prefix. A spill or PC still uses its original
         // scalar transfer at the same offset. No host base writeback.
         u32 mask = 0, rest = list;
-        while (rest && mapped((u32)__builtin_ctz(rest))) {
+        while (rest && mapped((u32)__builtin_ctz(rest)) && !(mask >> hmap[__builtin_ctz(rest)])) {
             mask |= 1u << hmap[__builtin_ctz(rest)];
             rest &= rest - 1;
         }
@@ -3571,6 +4931,7 @@ static void emit_arm_multi(const rec_t *rc)
         }
         k++;
     }
+done:
     if (W) {
         if (mapped(rn)) {
             u32 h = hmap[rn];
@@ -3603,9 +4964,23 @@ static const void *src_ptr(const gba_t *g, u32 pc, u32 *maxb)
 }
 
 // Thumb source from ROM pages (stops at a page that is not loaded).
+// T170: the span in one loaded page: one copy (was a page lookup per halfword: ~5,600 cycles per block)
+static const u8 *rom_span(const gba_t *g, u32 pc, u32 bytes)
+{
+    u32 o = pc & 0x01FFFFFF;
+    if (o + bytes > g->rom_size) return NULL;
+    if (g->rom) return g->rom + o;
+    return (o & 0xFFFF) + bytes <= 0x10000 && g->rom_pages[o >> 16] ? g->rom_pages[o >> 16] + (o & 0xFFFF) : NULL;
+}
 static int rom_thumb(const gba_t *g, u32 pc, u16 *out, int max)
 {
     int n = 0;
+    const u8 *q = rom_span(g, pc, 2 * (u32)max);
+    if (q) {
+        const u16 *s = (const u16 *)q;
+        if (max == 1) *out = *s; else memcpy(out, s, 2 * (u32)max);
+        return max;
+    }
     for (; n < max; n++) {
         u32 o = (pc + 2 * (u32)n) & 0x01FFFFFF;
         if (o + 2 > g->rom_size) break;
@@ -3616,12 +4991,15 @@ static int rom_thumb(const gba_t *g, u32 pc, u16 *out, int max)
     return n;
 }
 
-static u32 asrc_buf[8 + AMAX + 2];     // v110: 8 words before the start (ARM polling-loop check)
-#define asrc (asrc_buf + 8)
+#define APRE 16                         // T164: was 8: Motoracer sets the base register 9 words before the middle of its wait loop
+static u32 asrc_buf[APRE + AMAX + 2];  // v110: words before the start (ARM polling-loop check)
+#define asrc (asrc_buf + APRE)
 // ARM source from ROM pages (stops at a page that is not loaded).
 static int rom_arm(const gba_t *g, u32 pc, u32 *out, int max)
 {
     int n = 0;
+    const u8 *q = rom_span(g, pc, 4 * (u32)max);
+    if (q) { memcpy(out, q, 4 * (u32)max); return max; }
     for (; n < max; n++) {
         u32 o = (pc + 4 * (u32)n) & 0x01FFFFFF;
         if (o + 4 > g->rom_size) break;
@@ -3683,6 +5061,7 @@ __attribute__((optimize("Os"))) GBA_M4AFAST static int m4a_head(const gba_t *g, 
     int at = gba_m4a_at(g, a) ? 1 : gba_m4a_at(g, a - 8) ? 2 : 0;
     if (at && rm_ok) {
         m4a_o = at == 1 ? a : a - 8;
+        if (qs_range(m4a_o, 108)) { m4a_o = 0; return 0; }       // T144: a quiet store writes into the loop: not known as the mixer
         m4a_gen0 = rpage_gen(rpage(m4a_o));
         m4a_gen1 = rpage_gen(rpage(m4a_o + 107));
     } else if (!at && o) m4a_o = 0;
@@ -3697,19 +5076,24 @@ __attribute__((optimize("Os"))) GBA_M4AFAST static int m4a_head(const gba_t *g, 
 static bool aloop_has_work(const u32 *src, int from, int to)
 {
     if (XL_LOOPALL) return true;
+    bool rc = false, odd = false;                                             // T165: compare with a register; a form that w2_learn (gba_cpu.c) does not know
+    u32 fresh = 0;                                                            // T164: registers loaded earlier in this pass: ldrh r1, [VCOUNT]; and r1, r1, #255 is no counter (Motoracer)
     for (int i = from; i < to; i++) {
         u32 op = src[i], rd = (op >> 12) & 15, rn = (op >> 16) & 15;
         if ((op >> 28) == 0xF) return true;
+        if ((op >> 28) != 14 || (!(op & (7 << 25)) && (op & 0xFF0) && (op & 0x0F7000F0) != 0x015000B0) || (op & 0x0E000000) == 0x06000000) odd = true;
         if ((op & 0x0F000000) == 0x0F000000 || (op & 0x0E000000) == 0x0A000000) return true;   // SWI, B/BL
         if ((op & 0x0FFFFFF0) == 0x012FFF10 || (op & 0x0FB0F000) == 0x0120F000 || (op & 0x0FB0F000) == 0x0320F000) return true;   // BX, MSR
         if ((op & 0x0E000000) == 0x08000000) return true;                  // LDM / STM
         if ((op & 0x0FC000F0) == 0x00000090 || (op & 0x0F8000F0) == 0x00800090 || (op & 0x0FB00FF0) == 0x01000090) return true;   // MUL, MULL, SWP
         if ((op & 0x0E000090) == 0x00000090 && (op & 0x60)) {                // halfword / signed
             if (!(op & (1 << 20)) || (op & (1 << 21)) || !(op & (1 << 24))) return true;   // store, writeback
+            if ((op >> 28) == 14) fresh |= 1u << rd;
             continue;
         }
         if ((op & 0x0C000000) == 0x04000000) {                               // LDR / STR
             if (!(op & (1 << 20)) || (op & (1 << 21)) || !(op & (1 << 24))) return true;
+            if ((op >> 28) == 14) fresh |= 1u << rd;
             continue;
         }
         if ((op & 0x0C000000) == 0x00000000) {                               // data processing
@@ -3719,9 +5103,11 @@ static bool aloop_has_work(const u32 *src, int from, int to)
                 // 02000cb0: cmp r8 (VCOUNT), r7 (line - 1), entered once per line,
                 // ~29 passes): a short wait, cheaper native than an interpreter entry
                 // per line. An immediate (cmp r1, #159: the frame wait) stays here.
-                if (!(op & (1 << 25)) && !gba_xlnoaregc) return true;
+                // T165: only when w2_go cannot skip it (Colin has a movle in the loop): it keeps its loop when only that register changed.
+                if (!(op & (1 << 25)) && !gba_xlnoaregc) rc = true;
                 continue;
             }
+            if (fresh >> rd & 1) continue;
             if (opc == 13 || opc == 15) {                                     // MOV MVN: rd = f(rm)
                 if (!(op & (1 << 25)) && (op & 15) == rd && (op & 0xFF0)) return true;   // shifts itself
                 continue;
@@ -3732,7 +5118,7 @@ static bool aloop_has_work(const u32 *src, int from, int to)
         }
         return true;                                                          // anything else: work
     }
-    return false;
+    return rc && odd;
 }
 
 // v115: the word at a code address (ROM or RAM), for literal pools; false if unknown.
@@ -3816,9 +5202,38 @@ static bool aloop_reads_io(const gba_t *g, const u32 *src, u32 start, int pre, i
                   ((op & 0x0E000090) == 0x00000090 && (op & 0x60) && (op & (1 << 20)));
         if (!ld || rn == 15) continue;
         u32 v;
-        if (!areg_value(g, src, start, -pre, h, rn, &v) || (v >> 24) == 4 || (v >> 24) >= 8 || (v >> 24) < 2) return true;
+        bool kn = areg_value(g, src, start, -pre, h, rn, &v);
+        if (!kn && j > h) kn = areg_value(g, src, start, h, j, rn, &v);   // T205: set in the loop itself (mov r0, #0x04000000; ldrh r0, [r0, #4]; tst; beq: V-Rally 3, 330 round trips per frame)
+        if (!kn) {                                           // T165: set far before the loop: its value now, when the loop does not write it (this only decides
+            kn = true; v = g->r[rn];                         // native or interpreter). Mission Impossible, Crash Nitro Kart, Beyblade: r7 = I/O
+            for (int q = h; q < i; q++) {
+                u32 o = src[q];
+                bool cmp = (o & 0x0C000000) == 0 && ((o >> 21) & 15) >= 8 && ((o >> 21) & 15) <= 11 && !((o & 0x90) == 0x90 && !(o & (1 << 25)));
+                if (!cmp && ((o >> 12) & 15) == rn) kn = false;
+            }
+        }
+        // T148: the wait code (gba_cpu.c w2_go) skips VCOUNT and DISPSTAT polls to the line that ends them; not a HBlank flag poll
+        if (kn && (op & 0x0FF00000) == 0x05D00000 && v + (op & 0xFFF) == 0x04000006) continue;       // T165: ldrb VCOUNT
+        if (kn && (op & 0x0F7000F0) == 0x015000B0 && (op & (1u << 23))) {
+            u32 a = v + (((op >> 4) & 0xF0) | (op & 15)), nx = src[j + 1];
+            if (a == 0x04000006 || (a == 0x04000004 && (nx & 0x0E000F02) == 0x02000000)) continue;
+        }
+        if (!kn || (v >> 24) == 4 || (v >> 24) >= 8 || (v >> 24) < 2) return true;
     }
     return false;
+}
+
+// T62: the polling loop src[h..i] is the ARM VBlank wait form
+// (ldrh rd, [rb, #4]; ands rx, rd, #1 or tst rd, #1; beq/bne back): the interpreter skips it exactly to the flag flip
+// (spin_vblank_arm); native code pays one I/O helper call per pass
+// (Spyro Fusion 02000514: xlate_enter + get_block + jit_resume 31 % of a9sim time).
+__attribute__((noinline, long_call, section(".late9"), target("thumb"), optimize("Os"))) static bool aloop_vbl(const u32 *src, int h, int i)   // main RAM: scan keeps its size
+{
+    // the shape only: interpreting it is always exact; spin_vblank_arm checks the registers at run time
+    if (gba_xlnovbla || i - h != 2) return false;
+    u32 op = src[h], ts = src[h + 1], br = src[i];
+    return (op & 0xFFF00FFF) == 0xE1D000B4 && ((ts & 0xFFF00FFF) == 0xE2100001 || (ts & 0xFFF0FFFF) == 0xE3100001) &&
+           (br == 0x0AFFFFFC || br == 0x1AFFFFFC);
 }
 
 GBA_NWS(scan) static int scan(const gba_t *g, u32 start, bool thumb, bool rom, const void *src, u32 nunits, bool map)
@@ -3830,29 +5245,38 @@ GBA_NWS(scan) static int scan(const gba_t *g, u32 start, bool thumb, bool rom, c
         rec_t *r = &rec[nr];
         int k;
         if (!thumb && !rom && i && m4a_head(g, start + 4 * i)) break;   // the native mixer loop starts here
-        if (thumb) k = thumb_rec((const u16 *)src, (int)i, (int)nunits, start, rom, r, map);
+        if (thumb) {
+            k = thumb_rec((const u16 *)src, (int)i, (int)nunits, start, rom, r, map);
+            if (k == K_B && rom && r->op == 0xEA000000 && r->pc - r->aux - 8 <= 56 && tloop_split(g, r->aux, r->pc)) k = K_NO;     // T159; T221: from 8 bytes on (was 34: the constants between looked like stores: Sports Illustrated Football)
+        }
         else k = arm_rec(((const u32 *)src)[i], start + 4 * i, r, map);
         // (the loop head may lie before the block: src_pre words there)
         if (k == K_B && !thumb && !gba_xlnoapoll && r->aux < r->pc && r->pc - r->aux <= 32
             && (s32)(r->aux - start) / 4 >= -src_pre
-            && !aloop_has_work((const u32 *)src, (int)((s32)(r->aux - start) / 4), (int)i)
-            && (gba_xlapollio || !aloop_reads_io(g, (const u32 *)src, start, src_pre, (int)((s32)(r->aux - start) / 4), (int)i))) {   // v110: polling loop; v115: of RAM only
+            && ((!aloop_has_work((const u32 *)src, (int)((s32)(r->aux - start) / 4), (int)i)
+                 && (gba_xlapollio || !aloop_reads_io(g, (const u32 *)src, start, src_pre, (int)((s32)(r->aux - start) / 4), (int)i)))
+                || aloop_vbl((const u32 *)src, (int)((s32)(r->aux - start) / 4), (int)i))) {   // v110: polling loop; v115: of RAM only; T62: ARM VBlank wait
 #ifdef ODSI_DEV
             static int shownp; if (map && shownp++ < 20) TRAPLOG("XL_APOLL", "start=%08lx b=%08lx head=%08lx nr=%d", (unsigned long)start, (unsigned long)r->pc, (unsigned long)r->aux, nr);
 #endif
             if (r->aux <= start) return 0;   // the block starts in the loop: all of it interpreted (no native entry per pass)
-            break;
+            if ((r->op >> 28) == 0xE) break;
+            r->aux = 1;                      // T167
         }
         if (k == K_NO) break;
         nr++;
         i += r->n;
-        bool term = (k == K_B && (r->op >> 28) == 0xE) || k == K_BL || k == K_BX || (k == K_ABX && (r->op >> 28) == 0xE) || k == K_AMSR ||
+        if (k == K_B && thumb && rom && r->aux - r->pc - 4 <= 60 && tloop_exit(g, r->aux)) break;     // T221
+        bool term = false;
+        if (k != K_DP)                                       // T186: the usual kind first
+        term = (k == K_B && (r->op >> 28) == 0xE) || k == K_BL || k == K_BX || (k == K_ABX && (r->op >> 28) == 0xE) || k == K_AMSR ||
                     (!thumb && is_ldr_pc(r) && (r->op >> 28) == 0xE) ||
                     (k == K_POP && ((r->op >> 24) & 1));
         // Past a block end only to reach code an EARLIER branch jumps to: an
         // unconditional branch's own target does not count (the words after
         // it may be data: Unbound's mixer has a counter there that changes
         // every frame, so its block kept changing and went to the interpreter).
+        if (term && rom && k == K_BL) break;                 // T186: the return address starts its own block (the code was made twice)
         if (term && (maxfwd <= r->pc || gba_xlnofwdstop)) {
             if (k == K_B && r->aux > r->pc && r->aux > maxfwd && gba_xlnofwdstop) maxfwd = r->aux;
             if (maxfwd <= r->pc) break;
@@ -3875,6 +5299,26 @@ GBA_NWS(scan) static int scan(const gba_t *g, u32 start, bool thumb, bool rom, c
             }
             if (st) break;
         }
+    }
+    return nr;
+}
+
+// T216: a block ends where another one starts, and links to it. Before, each entry into a long run of code (a jump into an unrolled loop, the
+// code after a branch) made its own translation of all that follows: Doom 2's code in IWRAM was there 3.9 times, Colin McRae's 20 times, and
+// 15-33 % of the time of the slow games went into I-cache fills. Not inside a loop (a jump more in each pass), not for a short piece.
+// Measured over 12 slow scenes: Thumb pieces of 4-8 the same, 12-24 worse; ARM pieces below 16: Driver 2 loses 10 % (its long unrolled code has
+// an entry every few instructions, each piece costs an exit and an entry).
+#define CUT_MIN 8                       // shortest piece in front of the cut (Thumb), shortest rest
+#define CUT_MINA 32                     // the same, ARM (mean of 4 runs: Driver 2: 24: +2.7 %, 32: -1.0 % against no cut; NFS, Doom 2 keep their gain)
+static u32 xl_has(u32 key);
+__attribute__((noinline, long_call, section(".late9"), target("thumb"), optimize("Os"))) static int xl_cut(u32 start, u32 th, int nr)
+{
+    for (int i = th ? CUT_MIN : CUT_MINA; i + CUT_MIN <= nr; i++) {
+        u32 a = rec[i].pc;
+        if (!xl_has(a | th)) continue;
+        int j = i;
+        while (j < nr && !(rec[j].kind == K_B && rec[j].aux >= start && rec[j].aux < a)) j++;
+        if (j == nr) return i;
     }
     return nr;
 }
@@ -3909,11 +5353,11 @@ static u32 rec_w(const rec_t *rc)
     return w;
 }
 
-GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32 key, ablock_t *b, bool to_itcm)
+GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(gba_t *g, u32 key, ablock_t *b, u32 to_itcm)
 {
     bool thumb = key & 1;
     u32 start = key & ~1u;
-    u32 unit = thumb ? 2 : 4;
+    u32 unit = thumb ? 2 : 4, ush = thumb ? 1 : 2;           // T170: shifts (each / unit was a call of the library division)
     if ((thumb && XM(2)) || (!thumb && XM(1))) { b->bad = 2; return true; }
     bool rom = (start >> 24) >= 8;
     const void *src;
@@ -3927,7 +5371,9 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
             nunits = (u32)rom_arm(g, start, asrc, AMAX + 1);
             if (!nunits) return true;                        // page not loaded: try later
             src = asrc; src_pre = 0;
-            while (src_pre < 8 && ((start - 4 * (u32)(src_pre + 1)) >> 24) == (start >> 24) &&
+            if ((start & 0xFFFF) >= 4 * APRE && rom_span(g, start - 4 * APRE, 4 * APRE)) { rom_arm(g, start - 4 * APRE, asrc - APRE, APRE); src_pre = APRE; }   // T170
+            else
+            while (src_pre < APRE && ((start - 4 * (u32)(src_pre + 1)) >> 24) == (start >> 24) &&
                    rom_arm(g, start - 4 * (u32)(src_pre + 1), &asrc[-(src_pre + 1)], 1) == 1) src_pre++;
             goto src_done;
         }
@@ -3935,6 +5381,8 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         if (!nunits) return true;                            // page not loaded: try later
         src = tsrc;
         src_pre = 0;                                         // code before the start: loop checks of exits
+        if ((start & 0xFFFF) >= 2 * XL_PRE && rom_span(g, start - 2 * XL_PRE, 2 * XL_PRE)) { rom_thumb(g, start - 2 * XL_PRE, &tsrc[-XL_PRE], XL_PRE); src_pre = XL_PRE; }   // T170
+        else
         while (src_pre < XL_PRE && ((start - 2 * (u32)(src_pre + 1)) >> 24) == (start >> 24) &&
                rom_thumb(g, start - 2 * (u32)(src_pre + 1), &tsrc[-(src_pre + 1)], 1) == 1) src_pre++;
     } else {
@@ -3948,8 +5396,8 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         // beq 28 bytes back to a loop with a store, 63 k exits per bench.
         u32 off = (start >> 24) == 3 ? (start & 0x7FFF) : (start & 0x3FFFF);
         if (thumb) src_pre = (int)(off / 2 < XL_PRE ? off / 2 : XL_PRE);
-        else src_pre = (int)(off / 4 < 8 ? off / 4 : 8);
-        nunits = maxb / unit;
+        else src_pre = (int)(off / 4 < APRE ? off / 4 : APRE);
+        nunits = maxb >> ush;
         if (nunits > AMAX + 1) nunits = AMAX + 1;
         // T14: an `add pc, pc, Rm` target (gba.h xl_apc) ends at the next 256-byte
         // boundary: the entries of a code table then continue into shared keys.
@@ -3957,6 +5405,7 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
             u32 d = (0x100 - (start & 0xFF)) / 4;
             if (nunits > d) nunits = d;
         }
+        for (u32 a = (start & ~3u) + 4; a < start + nunits * unit; a += 4) if (xl_vw[xl_vwix(a)] == a) { nunits = (a - start) >> ush; break; }
     }
     src_done:
     xl_vm[0] = xl_vm[1] = 0; xl_vstart = start;
@@ -3974,8 +5423,13 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         for (int i = 0; i < 8; i++) hmap[i] = (u8)i;
         hmap[13] = 8; hmap[14] = 9;
         nr = scan(g, start, thumb, rom, src, nunits, true);
+        if (!xl_careful) nr = xl_cut(start, 1, nr);
     } else {
         nr = scan(g, start, thumb, rom, src, nunits, false);
+        if (!xl_careful) {
+            int c = xl_cut(start, 0, nr);
+            if (c < nr) { nr = c; nunits = (rec[c].pc - start) >> 2; }
+        }
 #ifdef ODSI_DEV
         if (!nr) { static int shown; if (shown++ < 40) TRAPLOG("XL_BAD5", "key=%08lx op=%08lx nunits=%lu frame=%lu", (unsigned long)start, (unsigned long)((const u32 *)src)[0], (unsigned long)nunits, (unsigned long)g->frames); }
 #endif
@@ -3995,21 +5449,58 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
             count_uses(&rec[i], u1);
             for (int r = 0; r < 16; r++) use[r] += u1[r] * wt[i];
         }
+        AX = (!rom || start >> 24 >= 8) && rm_ok && !xl_careful && !gba_xlnoalink && ax_plain   // T185: Game Pak code too
+#ifdef ODSI_DEV
+             && !gba_xlverify
+#endif
+             ;
+        int nr0 = nr;
+        u32 mull = 0;                                         // registers a long multiply needs mapped
+        for (int i = 0; i < nr; i++) if (rec[i].kind == K_MULL) mull |= 1u << ((rec[i].op >> 16) & 15) | 1u << ((rec[i].op >> 12) & 15);
+        bool few = AX;                                        // T103: r10-r14 used once or twice stay in memory
+    remap:
         memset(hmap, NOMAP, sizeof(hmap));
         for (u32 h = 0; h < 10; h++) {
             int best = -1;
             for (int r = 0; r < 15; r++)
-                if (use[r] && hmap[r] == NOMAP && (best < 0 || use[r] > use[best])) best = r;
+                if (use[r] && hmap[r] == NOMAP && !(few && r >= 10 && use[r] < AX_MINUSE && !(mull >> r & 1)) && (best < 0 || use[r] > use[best])) best = r;
             if (best < 0) break;
             hmap[best] = (u8)h;
         }
         // Keep the selected set but make transfer order match the guest.
-        if (!(gba_astra2_off & 2)) {
+        ax_nsw = 0;
+        if (AX) {                                             // T103: guest r0-r9 = host r0-r9; r10-r14 borrow hosts whose guest is not mapped
+            u32 hi = 0, fr = 0;
+            for (int r = 10; r < 15; r++) hi += mapped(r);
+            for (int r = 0; r < 10; r++) if (mapped(r)) hmap[r] = (u8)r; else fr |= 1u << r;
+            while ((u32)__builtin_popcount(fr) > hi) fr &= fr - 1;     // the highest free ones, in order
+            for (u32 r = 10; r < 15; r++) {
+                if (!mapped(r)) continue;
+                u32 h = (u32)__builtin_ctz(fr);
+                fr &= fr - 1;
+                hmap[r] = (u8)h; ax_sw[ax_nsw][0] = (u8)r; ax_sw[ax_nsw++][1] = (u8)h;
+            }
+        } else if (!(gba_astra2_off & 2)) {
             u8 h = 0;
             for (int r = 0; r < 15; r++) if (mapped(r)) hmap[r] = h++;
         }
         u32 last = rec[nr - 1].pc + unit * rec[nr - 1].n;
-        nr = scan(g, start, thumb, rom, src, (last - start) / unit, true);
+        nr = scan(g, start, thumb, rom, src, (last - start) >> ush, true);
+        if (nr < nr0 && few) {                                // a register left in memory cut the block: all mapped
+            few = false;
+            nr = scan(g, start, thumb, rom, src, nunits, false);
+            if (nr) goto remap;
+        }
+        if (nr < nr0 && mull && !(mull >> 31)) {              // T205: cut at a long multiply whose result registers lost against more used ones: the block
+            u32 mop = ((const u32 *)src)[nr ? ((rec[nr - 1].pc - start) >> 2) + rec[nr - 1].n : 0];       // that starts there was bad for good (Army Men - Turf Wars: 3,800
+            if ((mop & 0x0F8000F0) == 0x00800090) {           // interpreted instructions per frame): these registers first
+                if (__builtin_popcount(mull) > 10) mull = 1u << ((mop >> 16) & 15) | 1u << ((mop >> 12) & 15);
+                for (int r = 0; r < 15; r++) if (mull >> r & 1) use[r] += 0x100000;
+                mull |= 1u << 31;
+                nr = scan(g, start, thumb, rom, src, nunits, false);
+                if (nr) goto remap;
+            }
+        }
     }
 #ifdef ODSI_DEV
     if (!nr && thumb) { static int shown6; if (shown6++ < 60) TRAPLOG("XL_BAD6", "key=%08lx op=%04x op2=%04x frame=%lu", (unsigned long)(start | 1), ((const u16 *)src)[0], ((const u16 *)src)[1], (unsigned long)g->frames); }
@@ -4021,6 +5512,7 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         bool cart = creg >= 8 && creg <= 13;
         if (cart && creg > 9) { b->bad = 7; return true; }        // Game Pak code outside WS0: interpreter
         T_ROMBLK = cart;
+        T_S0 = start & ~3u; T_S1 = end;
         T_THUMB = thumb;
         // FAST MODEL (gba_timing.h): no credit code, no N after data.
         // Fetch cost per instruction: Game Pak + prefetch 1 (Thumb) / 2 (ARM),
@@ -4058,6 +5550,13 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         const rec_t *lr_ = &rec[nr - 1];
         bool chains = lr_->kind == K_BX || lr_->kind == K_BL || (lr_->kind == K_POP && ((lr_->op >> 24) & 1)) ||
                       (lr_->kind == K_B && (lr_->op >> 28) == 0xE);
+        // T132: short blocks too (Colin: a flag test after a Halt), but not the code in front of a refused polling branch:
+        // the interpreter must see the whole loop for its wait skip (Yu-Gi-Oh! Dungeondice: 161 to 120 fps in T127).
+        if (!loop && !chains && nr < 8) {
+            u32 k = (end - start) / 2, o = k < nunits ? ((const u16 *)src)[k] : 0;
+            s32 d = (o >> 12) == 0xD && ((o >> 8) & 15) < 14 ? (s32)(int8_t)o * 2 + 4 : (o >> 11) == 0x1C ? ((s32)(o << 21) >> 20) + 4 : 0;
+            if (d < 0 && d >= -32) { b->bad = 8; return true; }
+        }
         if (!loop && (!XL_THUMB_STRAIGHT || (nr < XL_THUMB_MIN && !(chains && (rom || gba_xlramchain))))) { b->bad = 8; return true; }
     }
 #ifdef ODSI_DEV
@@ -4067,15 +5566,18 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
 #endif
     memset(target, 0, sizeof(target));
     memset(rec_at, -1, sizeof(rec_at));
-    for (int i = 0; i < nr; i++) rec_at[(rec[i].pc - start) / unit] = (s8)i;
+    for (int i = 0; i < nr; i++) rec_at[(rec[i].pc - start) >> ush] = (s8)i;
     for (int i = 0; i < nr; i++)
-        if (rec[i].kind == K_B && rec[i].aux >= start && rec[i].aux < end && rec_at[(rec[i].aux - start) / unit] >= 0)
-            target[rec_at[(rec[i].aux - start) / unit]] = 1;
+        if (rec[i].kind == K_B && rec[i].aux >= start && rec[i].aux < end && rec_at[(rec[i].aux - start) >> ush] >= 0)
+            target[rec_at[(rec[i].aux - start) >> ush]] = 1;
 
+    ev_start = start; ev_sh = thumb ? 1 : 2;
+    ev_run(g, (u32)nr);                                       // T149
     // 8 words of slack: after an overflow, fix-ups still patch cb[cn] (one
     // word past the last one written). At the end of ITCM that is no memory
     // (data abort, found with melonDS + GDB).
-    if (to_itcm) { cb = tier_base + tier_used; climit = tier_used + 8 < tier_evpos ? tier_evpos - tier_used - 8 : 0; }   // the NWRAM tier
+    if (to_itcm == 3) { cb = pool_base + pool_used; climit = pool_n - pool_used > 8 ? pool_n - pool_used - 8 : 0; }   // T146
+    else if (to_itcm) { cb = tier_base + tier_used; climit = tier_used + 8 < tier_evpos ? tier_evpos - tier_used - 8 : 0; }   // the NWRAM tier
     else { cb = arena + aused; climit = evict_pos - aused - 8; }   // 8 words slack: live code behind evict_pos
     cn = 0; nlit = 0; ovf = false; ovf_cap = false; nmiss = 0; nfwd = 0; pn = px = 0; ntex = 0; npool = 0;
     // Budget segments: a check point at the block start, at labels that need
@@ -4093,7 +5595,7 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
     for (int i = 0; i < nr; i++) { back_t[i] = 0; src_min[i] = AMAX; }
     for (int j = 0; j < nr; j++) {
         if (rec[j].kind != K_B || rec[j].aux < start || rec[j].aux >= end) continue;
-        int t = rec_at[(rec[j].aux - start) / unit];
+        int t = rec_at[(rec[j].aux - start) >> ush];
         if (t < 0) continue;
         if (j >= t) back_t[t] = 1;
         else if (j < src_min[t]) src_min[t] = (s16)j;
@@ -4117,18 +5619,17 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
             (q->kind == K_AMULTI && !(q->op & (1 << 20)))) has_store = true;
     }
     u32 seg_b0 = seg_b[0], body_at = 0;
-    int gw_lit[3] = { -1, -1, -1 };
-    bool direct_gen = !(gba_astra2_off & 8);
+    int gw_lit[3] = { 0, 0, 0 };
     T_LINK = false;
     b->lent = NULL;
     u32 ap0 = 0, anp = 0, abody = 0;                         // ARM link: first page, pages, body start
     A_LINK = false;
-    if (!thumb && !rom && rm_ok && !xl_careful && !gba_xlnoalink && atx_exit
+    if (!thumb && (!rom || start >> 24 >= 8) && rm_ok && !xl_careful && !gba_xlnoalink && atx_exit
 #ifdef ODSI_DEV
         && !gba_xlverify
 #endif
-       ) {
-        ap0 = rpage(start); anp = rpage(end - 1) - ap0 + 1;
+        && AX) {
+        if (!rom) { ap0 = rpage(start); anp = rpage(end - 1) - ap0 + 1; }     // T185: Game Pak: no pages to test
         A_LINK = anp <= 3;
     }
     // v124: Thumb RAM blocks link too (were: every exit back to xlate_enter;
@@ -4141,7 +5642,63 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
 #endif
         ;
     if (tram) { ap0 = rpage(start); anp = rpage(end - 1) - ap0 + 1; tram = anp <= 3; }
-    if (thumb) {
+    if (thumb) AX = false;
+    int ax_stub = -1;
+    ax_desc = 0;
+    if (AX) {
+        epi_abs = NULL;
+        E(0); ax_stub = 1; ax_b(0xE, ax_entry);                // C entry: add r1, pc, #body ; b ax_entry (patched below)
+        if (ax_nsw) { epi_at = cn; ax_unswap(); ax_b(0xE, ax_plain); }
+        else epi_abs = ax_plain;
+        if (A_LINK) {
+            u32 leave = cn, rr = (start >> 24) & 15;
+            if (rom) {                                         // T185: only the due check can fail
+                ldr_const(0xE, SA, start);
+                E(0xE88C03FF);                                 // stmia r12, {r0-r9}
+                ax_b(0xE, ax_leave);
+            } else {
+            E(0xE1A0B00F);                                     // mov r11, pc         (T105: = the four words: ax_reval)
+            ax_b(0xE, ax_reval);
+            ax_desc = cn;
+            E(start); E((u32)(uintptr_t)src & ~3u); E(0); E(0);   // the GBA pc, its source, (source copy offset | words << 16), gw_code's word
+            }
+            // sequential entry (lent + AX_SEQ): no due check
+            str_g(0xE, SB, OFF_XLSLOT);
+            E(0xE10FE000);                                     // mrs lr, cpsr
+            E(0xE15C000C);                                     // cmp r12, r12        (as "not due")
+            E(b_word(0xE, cn, cn + (XL_BIAS ? 5 : 7)));        // b the page tests
+            E(0xE28AA800 | ((u32)tg->tn32[rr] + tg->ts32[rr]));   // dynamic entry (lent - 1): add r10, r10, #refill << 16
+            if (ax_desc && cn - ax_desc != AX_LENT / 4) ovf = true;       // (fixed layout: ax_reval)
+            b->lent = cb + cn;                                 // lr = slot word or tag, kept for a relink when a test fails
+            str_g(0xE, SB, OFF_XLSLOT);
+            E(0xE10FE000);                                     // mrs lr, cpsr         (ax_reval continues after this word)
+            if (XL_BIAS) E(0xE1F0B00A);                        // mvns r11, r10          (mi: due)
+            else {
+            ldr_g(SA, OFF_DL);
+            E(0xE04BB00A);                                     // sub r11, r11, r10
+            E(0xE05BB80A);                                     // subs r11, r11, r10, lsl #16  (mi: due)
+            }
+            for (u32 k = 0; k < anp; k++) {
+                u32 cc = k ? 0x0 : 0x5;
+                gw_ldmark(cc, SA, ap0 + k);
+                gw_lit[k] = (int)(cn - (u32)(b->lent - cb));
+                E((cc << 28) | 0x035B0000 | (u8)rpage_gen(ap0 + k));   // cmp r11, #generation
+            }
+            E(b_word(rom ? 0x4 : 0x1, cn, leave));             // bne leave   (Game Pak: bmi)
+            E(0xE5CCC000 | OFF_XLSEQ);                         // strb r12, [r12, #xl_seq]   (r12's low byte is 0)
+            E(0xE128F00E);                                     // msr cpsr_f, lr       (T122: lr is free after it: no interlocks below)
+            if (has_store) {                                   // own range (store helpers, DMA starts), spin-skip guard
+                if (!rom) {
+                ldr_const(0xE, SA, start & ~3u); ldr_const(0xE, SB, end);
+                str_g(0xE, SA, OFF_XLLO); str_g(0xE, SB, OFF_XLHI);
+                }
+                str_g(0xE, 12, OFF_MW);                        // T115: "written": only a change counts (r12: never 0)
+            }
+        }
+        cb[0] = 0xE28F1000 | ((cn - 2) * 4);                   // add r1, pc, #body
+        if ((cn - 2) * 4 > 255) cb[0] = 0xE28F1F00 | (cn - 2);
+        ax_swapin();
+    } else if (thumb) {
         epi_abs = tx_plain;                                   // body only (shared entry/exit)
         if ((rom || tram) && xl_link_on) {
             // Linked entry: budget for the first segment, else leave before the block.
@@ -4165,33 +5722,11 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
             }
             if (!rom) {                                      // v124: source pages unchanged (as the ARM linked entry)
                 for (u32 k = 0; k < anp; k++) {
-                    ldr_const(0xE, SB, (u32)(uintptr_t)gba_rdp(ap0 + k));
-                    E(0xE5DEE000);                           // ldrb lr, [lr]           (0: written since)
-                    if (direct_gen) {
-                        E(0xE20EE001);                       // and lr, lr, #1 (clean = 1)
-                        E(0xE08FF10E);
-                        E(0xE1A00000);
-                    } else {
-                        E(0xE16FEF1E);                       // clz lr, lr
-                        E(0xE1A0E2AE);
-                        E(0xE08FF10E);
-                        E(0xE1A00000);
-                        E(0xEA000000);
-                    }
-                    add_tex(start);
-                    ldr_const(0xE, SB, (u32)(uintptr_t)&rpgen[ap0 + k]);
-                    E(0xE59EE000);
-                    if (direct_gen) {
-                        gw_lit[k] = (int)cn;
-                        E(0xE59FB000);                       // ldr r11, [pc, #gw[k]]
-                    } else {
-                        gw_lit[k] = nlit;
-                        ldr_const(0xE, SA, 0);
-                        E(0xE59BB000);
-                    }
-                    E(0xE04EE00B);                           // sub lr, lr, r11
+                    gw_ldmark(0xE, SB, ap0 + k);
+                    gw_lit[k] = (int)(cn - (u32)(b->lent - cb));
+                    E(0xE22EE000 | (u8)rpage_gen(ap0 + k));  // eor lr, lr, #generation
                     E(0xE16FEF1E);                           // clz lr, lr
-                    E(0xE1A0E2AE);                           // lsr lr, lr, #5          (1: same generation)
+                    E(0xE1A0E2AE);                           // lsr lr, lr, #5          (1: not written since)
                     E(0xE08FF10E);                           // add pc, pc, lr, lsl #2
                     E(0xE1A00000);                           // nop
                     add_tex(start);                          // b <leave> (0: changed)
@@ -4209,9 +5744,7 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
                 E(0xE5CCE000 | OFF_XLSEQ);
             }
             if (has_store) {                                 // spin-skip guard (xlate_enter does it for unlinked runs)
-                ldr_g(SB, OFF_MW);
-                E(0xE28EE001);                               // add lr, lr, #1
-                str_g(0xE, SB, OFF_MW);
+                str_g(0xE, 12, OFF_MW);                      // T115: "written": only a change counts (r12 = g: never 0)
             }
             body_at = cn;
             T_LINK = true;
@@ -4223,7 +5756,7 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         ldr_g(SB, OFF_NZCV);
         E(0xE128F00E);                  // msr cpsr_f, lr
         emit_state_regs(true, false);
-        E(0xE3A0A000);                  // mov r10, #0
+        if (XL_BIAS) ldr_g(RC, OFF_DN); else E(0xE3A0A000);   // mov r10, #0 (T139: -(limit + 1) << 16)
         u32 bbody = cn; E(0);
         epi_at = cn;                    // epilogue: r11 = next pc
         emit_state_regs(false, false);
@@ -4232,17 +5765,6 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         str_g(0xE, 0, OFF_NZCV);
         E(0xE1A0000B);                  // mov r0, r11
         E(0xE8BD8FF0);                  // pop {r4-r11, pc}
-        if (A_LINK) {                   // link epilogue: lr = slot word, r11 = target
-            epi_link_at = cn;
-            emit_state_regs(false, true);
-            E(0xE10F0000);              // mrs r0, cpsr
-            str_g(0xE, 0, OFF_NZCV);
-            if (!late_arm_slot()) {
-                E(0xE38E0001);          // orr r0, lr, #1
-                str_g(0xE, 0, OFF_XLSLOT);
-            }
-            E(0xE59EF000);              // ldr pc, [lr]         (through the slot)
-        }
         bool dyn = false;
         for (int i = 0; i < nr; i++)
             if (rec[i].kind == K_ABX || (!thumb && is_ldr_pc(&rec[i]))) dyn = true;   // v95: LDR pc
@@ -4356,6 +5878,14 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
             if (h != SA) E(0xE1A0B000 | h);                 // mov r11, h
             if ((op & 0x0FFFFFF0) == 0x01A0F000) E(0xE3CBB003);   // MOV pc: bic r11, r11, #3 (ARM)
             }
+            if (AX) {                                       // T103: ax_dyn: pc + 4 test, refill, state
+                ldr_const(0xE, 14, pc + 4);
+                ax_unswap();
+                ax_b(0xE, ax_dyn);
+                if (cond != 0xE) cb[cskip] = b_word(inv(cond), cskip, cn);
+                else fall = false;
+                continue;
+            }
             // ARM target = the next instruction (jump tables, index 0): the
             // interpreter sees sequential flow (npc == pc + 4 in ARM state):
             // no refill. Flag-free compare of (r11 with bit 1 cleared) and pc + 4.
@@ -4385,7 +5915,8 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
                 u32 h = get_reg(op & 15, SA);
                 if (h != SA) E(0xE1A0B000 | h);             // mov r11, h
             }
-            emit_state_regs(false, false);
+            if (AX) { ax_unswap(); E(0xE88C03FF); E(0xE3A00000); str_g(0xE, 0, OFF_XLSLOT); }   // stmia r12, {r0-r9}; no link tag
+            else emit_state_regs(false, false);
             E(0xE10F0000);                                  // mrs r0, cpsr
             str_g(0xE, 0, OFF_NZCV);
             E(0xE1A0400C);                                  // mov r4, r12
@@ -4393,7 +5924,7 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
             E(0xE1A0100B);                                  // mov r1, r11
             ldr_const(0xE, 2, op);
             bool go = A_LINK && !gba_xlmsrold;              // v151p
-            ldr_const(0xE, 3, go ? (u32)(uintptr_t)xl_msr_go : (u32)(uintptr_t)gba_msr_cpsr);
+            ldr_const(0xE, 3, (u32)(uintptr_t)xl_msr_go);   // 0 link, 1 tagged, 2 tagged + refill (T changed)
             E(0xE12FFF33);                                  // blx r3
             E(0xE1A0C004);                                  // mov r12, r4
             if (go) {                                       // 0: registers and flags back from g, link to pc + 4
@@ -4401,13 +5932,27 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
                 u32 bne = cn; E(0);
                 ldr_g(SB, OFF_NZCV);
                 E(0xE128F00E);                              // msr cpsr_f, lr
-                emit_state_regs(true, false);
+                E(0xE89C03FF);                              // ldmia r12, {r0-r9}
                 set_seq();
-                exit_link(pc + 4);
+                { u32 k = ax_nsw; ax_nsw = 0; exit_link(pc + 4); ax_nsw = k; }   // (already swapped back)
                 cb[bne] = b_word(0x1, bne, cn);             // bne: the tagged exit below
             }
             ldr_const(0xE, SA, (pc + 4) | 1);               // next pc, tagged: CPSR changed
-            set_seq();                                      // M3: MSR is no branch: no event point
+            // MSR is no branch: no event point, no refill. Except when T changed:
+            // the interpreter's ARM loop sees npc = pc + 4 in Thumb state as a
+            // taken branch (gba_cpu.c taken_): a Thumb refill at pc + 4 and an
+            // event point (CIMA The Enemy, 03000034: 2 cycles, 2026-12-20).
+            {
+                u32 rr = ((pc + 4) >> 24) & 15;
+                E(0xE3500002);                              // cmp r0, #2
+                add_extra(0x0, tg->tns16[rr]);              // addeq: refill N16 + S16 at pc + 4
+                if (T_PF) {
+                    E(0x03A0E000);                          // moveq lr, #0
+                    E(0x05CCE000 | OFF_PFC);                // strbeq lr, [r12, #pf_c] (refill: no credit)
+                }
+                E(0x13A0E001);                              // movne lr, #1
+                E(0x15CCE000 | OFF_XLSEQ);                  // strbne lr, [r12, #xl_seq]  (sequential exit)
+            }
             str_g(0xE, RC, OFF_DN);
             E(0xE1A0000B);                                  // mov r0, r11
             E(0xE8BD8FF0);                                  // pop {r4-r11, pc}
@@ -4455,6 +6000,14 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
                 if (cond != 0xE) { cskip = cn; E(0); }          // v99: not taken: the fetch only (load skipped in emit_mem)
                 ldr_g(SA, 15 * 4);                              // ldr r11, [r12, #r15]
                 E(0xE3CBB003);                                  // bic r11, r11, #3
+                if (AX) {
+                    ldr_const(0xE, 14, pc + 4);
+                    ax_unswap();
+                    ax_b(0xE, ax_dyn);
+                    if (cond != 0xE) cb[cskip] = b_word(inv(cond), cskip, cn);
+                    else fall = false;
+                    continue;
+                }
                 ldr_const(0xE, 14, pc + 4);                     // ldr lr, =pc + 4
                 E(0xE02EE00B);                                  // eor lr, lr, r11
                 E(0xE16FEF1E);                                  // clz lr, lr
@@ -4561,6 +6114,16 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
             break;
         case K_BL: case K_B: {
             u32 t = rc->aux;
+            if (rc->kind == K_B && t == 1) {    // T167: a wait loop's branch: taken = the interpreter runs it (its spin skip)
+                tseg(0);
+                flush();
+                if (nmiss >= 3 * AMAX) { ovf = true; ovf_cap = true; break; }
+                u32 sk = cn; E(0);
+                miss[nmiss].at = cn; miss[nmiss].pc = pc; miss[nmiss].n = 0; miss[nmiss].x = 0; miss[nmiss].fm = 0; nmiss++;
+                E(0);
+                cb[sk] = b_word(inv(cond), sk, cn);
+                break;
+            }
             tpost(rc->n, false);                // own fetch(es); the refill only when taken
             tseg(0);
             flush();
@@ -4584,7 +6147,7 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
                 else fall = false;
                 continue;
             }
-            int ti = (t >= start && t < end && !((t - start) % unit)) ? rec_at[(t - start) / unit] : -1;
+            int ti = (t >= start && t < end && !((t - start) & (unit - 1))) ? rec_at[(t - start) >> ush] : -1;
             if (ti >= 0) {              // M3: internal taken branch: refill, due check (event point), jump
                 if (cond != 0xE) { skip = cn; E(0); }
                 trefill_in(0xE, t);
@@ -4621,7 +6184,7 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         E(bl_abs(pool[i].stub));                                 // hit: returns to lr + 8, miss: to lr + 4
         E(pool[i].bytes);
         if (nmiss >= 3 * AMAX) { ovf = true; ovf_cap = true; break; }
-        miss[nmiss].at = cn; miss[nmiss].pc = pool[i].pc; miss[nmiss].n = pool[i].n; miss[nmiss].x = pool[i].x; nmiss++;
+        miss[nmiss].at = cn; miss[nmiss].pc = pool[i].pc; miss[nmiss].n = pool[i].n; miss[nmiss].x = pool[i].x; miss[nmiss].fm = 0; nmiss++;
         E(0);                                                    // miss: the miss exit (patched below)
         E(b_word(0xE, cn, pool[i].cont));                        // hit: back to the register transfers
     }
@@ -4639,9 +6202,12 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         }
     }
     for (int i = 0; i < nmiss && !ovf; i++) {                    // miss exits (M3: sequential)
-        cb[miss[i].at] = b_word(0xE, miss[i].at, cn);
-        if (miss[i].n) E(0xE28AA000 | miss[i].n);
-        if (miss[i].x) E(0xE28AA800 | miss[i].x);
+        if (miss[i].fm) { if (cn - miss[i].at > 0x3FFF) { ovf = true; ovf_cap = true; } E(miss[i].fm | (cn - miss[i].at)); }   // T96: the miss exit of the fast access at .at
+        else cb[miss[i].at] = b_word(0xE, miss[i].at, cn);
+        u32 mn = miss[i].n, mx = miss[i].x;
+        cnt_join(&mn, &mx);
+        if (mn) E(0xE28AA000 | mn);
+        if (mx) E(0xE28AA800 | mx);
         if (miss_tail) {
             E(bl_abs(miss_tail));
             E(miss[i].pc);
@@ -4657,100 +6223,6 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
     }
     for (int i = 0; i < nfwd; i++)
         cb[fwd[i].at] = b_word(fwd[i].cond, fwd[i].at, (u32)label_at[fwd[i].idx]);
-    if (A_LINK && !ovf) {
-        // Linked entry (at the end: its literals stay near the pool). In: r12 =
-        // g, r10 = counts of the chain, GBA registers and flags in g (the
-        // link epilogue before). Budget for the first segment, then each
-        // source page: not written since its last check and the generation
-        // the block saw; else back to xlate_enter at the block start.
-        b->lent = cb + cn;
-        u32 nleave = 0, leave_b[8];
-        u32 guard = late_arm_slot() ? 3 : SB;
-        ldr_g(guard, OFF_DL);
-        E(0xE08AB80A);                                   // add r11, r10, r10, lsl #16
-        bool lean = !(gba_astra2_off & 256);
-        u32 leave = 0;
-        if (lean) {
-            // Guest flags are in g. Test N, exactly the sign bit of the
-            // original subtraction, and preserve the +6 sequential entry.
-            E(0xE050B00B | (guard << 16));               // subs r11, guard, r11
-            E(0x5A000001);                               // bpl lent+6
-            leave = cn;
-            ldr_const(0xE, SA, start);
-            E(0xEA000000 | (((s32)(reach(atx_leave) - (cb + cn + 2))) & 0x00FFFFFF));
-        } else {
-            E(0xE04EB00B);                                   // sub r11, lr, r11  (M3: due check only)
-            E(0xE1A0BFCB);                                   // mov r11, r11, asr #31   (0: not due, -1: due)
-            E(0xE08FF10B);                                   // add pc, pc, r11, lsl #2
-            leave_b[nleave++] = cn; E(0);                    // b leave
-        }
-        if (direct_gen) {
-            // ARM links have spilled all guest registers and flags.
-            // Source spans never cross from EWRAM to IWRAM.
-            ldr_const(0xE, 0, (u32)(uintptr_t)gba_rdp(ap0));
-            ldr_const(0xE, 1, (u32)(uintptr_t)&rpgen[ap0]);
-            for (u32 k = 0; k < anp; k++) {
-                E(0xE5D02000 | k);                       // ldrb r2, [r0, #k]
-                E(0xE5910000 | (guard << 12) | (4 * k));
-                gw_lit[k] = (int)cn;
-                E(0xE59FB000);                           // ldr r11, [pc, #gw[k]]
-                E(0xE3520001);                           // cmp r2, #1
-                E(0x0150000B | (guard << 16));           // cmpeq guard, r11
-                leave_b[nleave++] = cn | 0x80000000u; E(0);
-            }
-        } else for (u32 k = 0; k < anp; k++) {
-            ldr_const(0xE, SB, (u32)(uintptr_t)gba_rdp(ap0 + k));
-            E(0xE5DEE000);                               // ldrb lr, [lr]
-            E(0xE35E0000);                               // cmp lr, #0       (0: written since)
-            leave_b[nleave++] = cn; E(0);                // beq leave
-            ldr_const(0xE, SB, (u32)(uintptr_t)&rpgen[ap0 + k]);
-            E(0xE59EE000);                               // ldr lr, [lr]
-            gw_lit[k] = nlit;
-            ldr_const(0xE, SA, 0);                       // r11 = &gw[k] (patched below)
-            E(0xE59BB000);                               // ldr r11, [r11]
-            E(0xE15E000B);                               // cmp lr, r11
-            leave_b[nleave++] = cn | 0x80000000u; E(0);  // bne leave
-        }
-        // Only store helpers (including DMA starts) consume these bounds.
-        if (!lean || has_store) {
-            ldr_const(0xE, SA, start & ~3u);                // v123: word-aligned (a word store at start - 2 overlaps)
-            str_g(0xE, SA, OFF_XLLO);
-            ldr_const(0xE, SA, end);
-            str_g(0xE, SA, OFF_XLHI);
-        }
-        E(0xE3A0B000);                                   // mov r11, #0
-        if (!lean) E(0xE5CCB000 | OFF_PFLIVE);           // T_PF is always false throughout a chain
-        str_g(0xE, SA, OFF_XLSLOT);                      // xl_slot = 0
-        E(0xE5CCB000 | OFF_XLSEQ);                       // strb r11, [r12, #xl_seq]   (v124: a sequential link set it)
-        if (has_store) {                                 // spin-skip guard (as the Thumb linked entry)
-            ldr_g(SB, OFF_MW);
-            E(0xE28EE001);                               // add lr, lr, #1
-            str_g(0xE, SB, OFF_MW);
-        }
-        ldr_g(SB, OFF_NZCV);
-        E(0xE128F00E);                                   // msr cpsr_f, lr
-        emit_state_regs(true, false);
-        E(b_word(0xE, cn, abody));                       // b body
-        if (!lean) {
-            leave = cn;
-            ldr_const(0xE, SA, start);
-            E(0xEA000000 | (((s32)(reach(atx_leave) - (cb + cn + 2))) & 0x00FFFFFF));
-        }
-        for (u32 i = 0; i < nleave; i++) {
-            u32 at = leave_b[i] & 0x7FFFFFFF;
-            cb[at] = b_word(!lean && i == 0 ? 0xE : (leave_b[i] >> 31) ? 0x1 : 0x0, at, leave);   // b / bne / beq
-        }
-    }
-    if ((A_LINK || (T_LINK && !rom)) && !ovf) {          // &gw[k]: after the pool and the source copy
-        u32 cw = cn + (u32)nlit, nsw = (end - start + (start & 2) + 3) / 4;
-        for (u32 k = 0; k < anp; k++) {
-            if (direct_gen) {
-                u32 at = (u32)gw_lit[k], off = (cw + nsw + k - at - 2) * 4;
-                if (off > 4095) { ovf = true; ovf_cap = true; break; }
-                cb[at] |= off;
-            } else lit[gw_lit[k]].val = (u32)(uintptr_t)(cb + cw + nsw + k);
-        }
-    }
     for (int i = 0; i < nlit && !ovf; i++) {
         u32 at = lit[i].at, pos = cn;
         E(lit[i].val);
@@ -4765,6 +6237,12 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         u32 p0 = rpage(start), p1 = rpage(end - 1);
         for (u32 k = 0; k < 3; k++) E(p0 + k <= p1 ? rpage_gen(p0 + k) : 0);   // page generations
         if (!thumb) { E(xl_vm[0]); E(xl_vm[1]); }              // v142: the immediates masked in this copy (vimm_cmp)
+        if (ax_desc && !ovf) {                                 // T105
+            cb[ax_desc + 2] = (code_words - ax_desc) * 4 | nsrc << 16;
+            cb[ax_desc + 3] = (u32)gw_lit[0] | (u32)gw_lit[1] << 10 | (u32)gw_lit[2] << 20;
+            if ((code_words - ax_desc) * 4 > 0xFFFF) ovf = true;
+        }
+        E((u32)gw_lit[0] | (u32)gw_lit[1] << 10 | (u32)gw_lit[2] << 20);   // T103: gw_code (the last word)
     }
     if (ovf && ovf_cap && nr > 16) {             // too big for one block: half the records (else: arena reset, then refused)
         int keep = xl_nmax;
@@ -4774,6 +6252,7 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         return r;
     }
     if (ovf || maxc >= CAP) return false;
+    if (!rom && qs_range(start, end - start)) return false;     // T144: a quiet store writes into this block: arena reset
 #ifdef ODSI_DEV
     static int xld_n;
     if (gba_xldump && key == gba_xldump && xld_n++ < 12) {
@@ -4786,21 +6265,25 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         }
     }
 #endif
+    if (!rom && b->lent) for (u32 k = 0; k < anp; k++) gw_note(b->lent + gw_lit[k], ap0 + k);
     b->code = cb + body_at;
     b->src = cb + code_words;
     b->nsrc = (u16)(rom ? 0 : (end - start));                    // bytes to compare
     b->maxc = (u16)maxc;
     b->store = store;
     b->nwords = (u16)cn;
-    b->itcm = to_itcm;
+    b->itcm = (u8)to_itcm;
     b->fixed = thumb;
     b->hits = 0;
     jita_stats.blocks++;
     // A bit is only a hint. Eviction or a hash collision can leave it set.
     u32 resume_bit = xl_bm_ix(key & ~XL_CAREFUL);
     gba_xl_bm[resume_bit >> 3] |= (u8)(1u << (resume_bit & 7));
-    if (to_itcm) {                                           // the NWRAM tier (cached, like the arena)
+    if (to_itcm == 3) pool_used += cn;                       // T146: ITCM: no cache
+    else if (to_itcm) {                                      // the NWRAM tier (cached, like the arena)
+        if ((u32)(b - atab) < (1u << A_HASH_BITS)) tmap[(tier_used >> 6) & 4095] = (u16)(b - atab + 1);
         tier_used += cn;
+        if (tier_hits < tier_late && 8 * tier_used > TIER_EARLY * tier_words) tier_hits = tier_late;
         DC_FlushRange(cb, cn * 4);
         IC_InvalidateRange(cb, code_words * 4);
     } else {
@@ -4819,6 +6302,208 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
     }
     return true;
 }
+
+// T89: VRAM byte-store front-ends (Doom 2: 2.4 M STRB per run to VRAM went generic stub -> kio ->
+// odsi_xl_dma -> xl_vbyte -> xl_vbyte_vram: about 10 % of its time). Chosen in emit_mem for a STRB
+// whose base register held a VRAM address (0x06) at block entry and whose value is in host register
+// h <= 9 (xl_vbyte_vram: rt <= 9). One per h: saves r0 and the CPSR as the full stub, region test
+// (else the full stub after its pushes: full + 3, which redoes the dispatch), r1-r3, the value -> r0,
+// then a shared body: xl_vbyte_vram's checks and effects (cost tn16[6], mem_writes + 2, the byte into
+// both halves below the OBJ limit, vram_dirty); its declines go to odsi_xl_io as xl_vbyte_vram's.
+// The path it skips (generic stub dispatch, kio, odsi_xl_dma, xl_vbyte, the form and rt decode) changes
+// no state (README_T75 s22). Fixed words, PC-relative literals inside: position-independent. Emitted
+// into vbf_area (main RAM), not ITCM: ITCM has 128 bytes free (a first try there moved all stubs out: +13 %).
+static inline bool climit_low(u32 n) { return cn + n > climit; }
+// T123: halfword and word stores to VRAM without the general stub's dispatch: 15 instructions (was ~40 cycles; 5,500 per
+// frame in Need for Speed). One compare tests region, end (0x18000: the mirror goes to the stub) and alignment.
+__attribute__((noinline, section(".late9"), target("arm"))) static void emit_vst(u32 am)
+{
+    vst[am] = NULL;
+#if defined(ARM9) && !defined(ODSI_DEV) && !defined(XLB_HOST)
+    if (!rm_ok || !short_ram() || climit_low(28)) return;
+    u32 k = am == 3 ? 2 : 1;
+    vst[am] = cb + cn;
+    E(0xE52D0008);                      // str r0, [sp, #-8]!
+    E(0xE10F0000);                      // mrs r0, cpsr
+    E(0xE24BB406);                      // sub r11, r11, #0x06000000
+    E(0xE1A0B06B | k << 7);             // mov r11, r11, ror #k
+    E(0xE35B0C00 | (0x18000u >> k) >> 8);   // cmp r11, #0x18000 >> k
+    u32 bs = cn; E(0);                  // bhs slow
+    E(0xE58D1004);                      // str r1, [sp, #4]
+    u32 l0 = cn; E(0);                  // ldr r1, =gba_vmark
+    E(0xE28AA800 | (am == 3 ? tg->tn32[6] : tg->tn16[6]));   // add r10, r10, #cost << 16
+    E(0xE7C1C02B | (10 - k) << 7);      // strb r12, [r1, r11, lsr #(10 - k)]
+    u32 l1 = cn; E(0);                  // ldr r1, =vram
+    E(0xE128F000);                      // msr cpsr_f, r0
+    E(0xE081B00B | k << 7);             // add r11, r1, r11, lsl #k
+    E(0xE8BD0003);                      // pop {r0, r1}
+    E(0xE28EF004);                      // add pc, lr, #4
+    cb[bs] = b_word(0x2, bs, cn);
+    E(0xE1A0B06B | (32 - k) << 7);      // mov r11, r11, ror #(32 - k)
+    E(0xE28BB406);                      // add r11, r11, #0x06000000
+    E(0xE128F000);                      // msr cpsr_f, r0
+    E(0xE49D0008);                      // ldr r0, [sp], #8
+    E(b_word(0xE, cn, (u32)(stub_st[0][am] - cb)));
+    cb[l0] = 0xE59F1000 | (cn - l0 - 2) * 4; E((u32)(uintptr_t)gba_vmark);
+    cb[l1] = 0xE59F1000 | (cn - l1 - 2) * 4; E((u32)(uintptr_t)tg->vram);
+#endif
+}
+// T122: a store of IWRAM code to IWRAM went through stub_st0 (~38 cycles; 4,000-6,000 per frame in Need for Speed, Driver 2,
+// 1942, Doom 2). Now: this leaf (bl), then the user-mode store. In: r11 = the GBA address. It marks the page (before the store,
+// index masked: when the store aborts a spurious mark only costs a revalidation) and sets r11 bit 29 when the address lies in
+// [xl_lo, xl_lo + 512): the running block or near it: the store aborts and fm_fault gives the site the full stub.
+__attribute__((noinline, section(".late9"), target("arm"))) static void emit_os(void)
+{
+    os_iw = NULL;
+#if defined(ARM9) && !defined(ODSI_DEV) && !defined(XLB_HOST)
+    s32 d = (s32)((u32)(uintptr_t)tg - (u32)(uintptr_t)gba_rdirty_iw);
+    if (!rm_ok || d <= 0 || d > 1020 || (d & 3) || climit_low(16)) return;
+    os_iw = cb + cn;
+    E(0xE52D0004);                      // str r0, [sp, #-4]!
+    E(0xE1A0088B);                      // mov r0, r11, lsl #17
+    E(0xE1A00CA0);                      // mov r0, r0, lsr #25
+    E(0xE2400F00 | (u32)d >> 2);        // sub r0, r0, #(g - marks)
+    E(0xE7CCC000);                      // strb r12, [r12, r0]
+    E(0xE59C0000 | OFF_XLLO);           // ldr r0, [r12, #xl_lo]
+    E(0xE04B0000);                      // sub r0, r11, r0
+    E(0xE1A004A0);                      // mov r0, r0, lsr #9
+    E(0xE2400001);                      // sub r0, r0, #1
+    E(0xE2000202);                      // and r0, r0, #0x20000000
+    E(0xE18BB000);                      // orr r11, r11, r0
+    E(0xE49D0004);                      // ldr r0, [sp], #4
+    E(0xE1A0F00E);                      // mov pc, lr
+#endif
+}
+__attribute__((noinline, section(".late9"), target("arm"))) static void emit_vbf(const u32 *full)   // .late9: no other code moves
+{
+    extern void odsi_xl_io(void);
+    extern u32 xl_sink;
+    extern const u32 vbf_body[58];
+    const u32 *body = vbf_body;
+    memset(stub_vbf, 0, sizeof(stub_vbf));
+#ifdef ODSI_DEV
+    if (gba_xlnovbf) return;
+#endif
+#ifdef XLB_HOST
+    return;
+#endif
+    // The arena's allocation has 4 KB of slack (jita_alloc): arena - off .. arena and the rest after its end.
+    // The larger gap holds this code (no block offset changes). Not in jita_alloc: its size moved code.
+    extern u32 gba_heapoff[3];
+    if (!arena) return;
+    u32 off = gba_heapoff[0] & 0xFE0;
+    vbf_area = 4096 - off >= VBF_WORDS * 4 ? arena + A_ARENA_WORDS : (u32 *)((u8 *)arena - off);
+    u32 *cb0 = cb, cn0 = cn, cl0 = climit; bool ov0 = ovf, oc0 = ovf_cap;
+    cb = vbf_area; cn = 0; climit = VBF_WORDS; ovf = false;
+    u32 b0 = cn;
+    for (u32 i = 0; i < 58; i++) E(body[i]);
+    E((u32)(uintptr_t)&xl_sink);
+    E((u32)(uintptr_t)odsi_xl_io);
+    u32 lf = cn;
+    E((u32)(uintptr_t)(full + 3));      // the full stub after its pushes (it redoes the dispatch)
+    for (u32 h = 0; h <= 9 && !ovf; h++) {
+        stub_vbf[h] = cb + cn;
+        E(0xE52D0004);                  // str r0, [sp, #-4]!
+        E(0xE10F0000);                  // mrs r0, cpsr
+        E(0xE52D0004);                  // str r0, [sp, #-4]!   (as the full stub)
+        E(0xE1A00C2B);                  // mov r0, r11, lsr #24
+        E(0xE3500006);                  // cmp r0, #6
+        E(0x151FF000 | ((cn + 2 - lf) * 4));   // ldrne pc, [pc, #-k]  (not VRAM: full + 3)
+        E(0xE92D000E);                  // push {r1-r3}
+        if (h == 0) E(0xE59D0010);      // ldr r0, [sp, #16]     (the saved r0)
+        else if (h <= 3) E(0xE59D0000 | ((h - 1) * 4));   // ldr r0, [sp, #(h - 1) * 4]
+        else E(0xE1A00000 | h);         // mov r0, rh
+        E(b_word(0xE, cn, b0));         // b body
+    }
+    bool bad = ovf;
+    DC_FlushRange(vbf_area, VBF_WORDS * 4);
+    IC_InvalidateRange(vbf_area, VBF_WORDS * 4);
+    cb = cb0; cn = cn0; climit = cl0; ovf = ov0; ovf_cap = oc0;
+    if (bad) memset(stub_vbf, 0, sizeof(stub_vbf));
+#if defined(ARM9) && !defined(ODSI_DEV) && !defined(XLB_HOST)
+    // T119: the same store in ITCM (was ~63 instructions in main RAM: Doom 2 6,500 stores per frame, 620k cycles; NFS 190k).
+    // No event check: a VRAM store does not sync in the interpreter either (as T111's halfword path). BG memory only: below
+    // 0x10000, or below 0x14000 in the bitmap modes; else the full stub. The block's own STRB is not run (it writes one byte).
+    // T211: 21 cycles for a value in r0-r3, 24 for r4-r9 (was 30; Doom 2: 11,900 per frame). No store to mem_writes: the block's entry does it (T115).
+    if (!bad && rm_ok && !climit_low(130)) {
+        u32 at[10], bm[10], lv[5], lm[5];
+        for (u32 h = 0; h <= 4; h++) {              // 0-3: complete; 4: the common part for r4-r9
+            if (h < 4) {
+                stub_vbf[h] = cb + cn;
+                E(0xE92D0003);                      // push {r0, r1}
+                E(0xE20000FF | h << 16);            // and r0, rh, #255
+            } else {
+                for (u32 q = 4; q <= 9; q++) {
+                    stub_vbf[q] = cb + cn;
+                    E(0xE92D0003);
+                    E(0xE20000FF | q << 16);
+                    at[q] = cn; E(0);               // b common
+                }
+                for (u32 q = 4; q <= 9; q++) cb[at[q]] = b_word(0xE, at[q], cn);
+            }
+            E(0xE10F1000);                          // mrs r1, cpsr
+            E(0xE24BB406);                          // sub r11, r11, #0x06000000
+            E(0xE35B0801);                          // cmp r11, #0x10000
+            bm[h] = cn; E(0);                       // bhs more
+            if (h == 4) at[0] = cn;                 // hit:
+            E(0xE128F001);                          // msr cpsr_f, r1
+            E(0xE1800400);                          // orr r0, r0, r0, lsl #8
+            lv[h] = cn; E(0);                       // ldr r1, =vram
+            E(0xE3CBB001);                          // bic r11, r11, #1
+            E(0xE28AA800 | tg->tn16[6]);            // add r10, r10, #cost << 16
+            E(0xE18100BB);                          // strh r0, [r1, r11]
+            lm[h] = cn; E(0);                       // ldr r1, =gba_vmark
+            E(0xE28EE008);                          // add lr, lr, #8
+            E(0xE7C1C52B);                          // strb r12, [r1, r11, lsr #10]
+            E(0xE8BD0003);                          // pop {r0, r1}
+            E(0xE1A0F00E);                          // mov pc, lr
+        }
+        for (u32 h = 0; h <= 4; h++) cb[bm[h]] = b_word(0x2, bm[h], cn);
+        E(0xE35B0905);                              // more: cmp r11, #0x14000
+        u32 bn = cn; E(0);                          // bhs full
+        E(0xE52D0004);                              // str r0, [sp, #-4]!
+        E(0xE28C0C09);                              // add r0, r12, #0x900
+        E(0xE1D00AB4);                              // ldrh r0, [r0, #0xa4]   (DISPCNT)
+        E(0xE2000007);                              // and r0, r0, #7
+        E(0xE3500003);                              // cmp r0, #3
+        E(0xE49D0004);                              // ldr r0, [sp], #4
+        E(b_word(0x2, cn, at[0]));                  // bhs hit
+        cb[bn] = b_word(0x2, bn, cn);               // full: the stack as the full stub after its pushes: flags, r0; r0 = flags
+        E(0xE28BB406);                              // add r11, r11, #0x06000000
+        E(0xE52D1004);                              // str r1, [sp, #-4]!
+        E(0xE59D1008);                              // ldr r1, [sp, #8]
+        E(0xE59D0004);                              // ldr r0, [sp, #4]
+        E(0xE58D0008);                              // str r0, [sp, #8]
+        E(0xE49D0004);                              // ldr r0, [sp], #4
+        E(0xE58D0000);                              // str r0, [sp]
+        E(b_word(0xE, cn, (u32)(full + 3 - cb)));
+        u32 v = cn; E((u32)(uintptr_t)tg->vram); E((u32)(uintptr_t)gba_vmark);
+        for (u32 h = 0; h <= 4; h++) { cb[lv[h]] = 0xE59F1000 | (v - lv[h] - 2) * 4; cb[lm[h]] = 0xE59F1000 | (v + 1 - lm[h] - 2) * 4; }
+    }
+#endif
+}
+// The shared body (assembled from device_logs/t74/vbf_body.s; xl_vbyte_vram's checks and effects, the value in r0,
+// r1-r3 pushed): pf_live | hbl_lazy, p vs next_event, cost tn16[6], mem_writes + 2, the OBJ limit, strh, vram_dirty;
+// hit: r11 = &xl_sink, pops, add pc, lr, #4; decline: pop r1-r3, odsi_xl_io (2 literals after it, set by emit_vbf).
+__asm__(".pushsection .late9, \"ax\", %progbits\n"
+    "    .balign 4\n"
+    "    .global vbf_body, vbf_stubs, vbf_areap\n"
+    "vbf_body:\n"
+    "    .word 0xe5dc2087, 0xe28c3c16, 0xe5d310bb, 0xe1911002, 0x1a000032, 0xe59310a4\n"
+    "    .word 0xe59320b0, 0xe0811002, 0xe59c20b4, 0xe0811002, 0xe1a0280a, 0xe0811822\n"
+    "    .word 0xe081182a, 0xe59320a8, 0xe1510002, 0x2a000027, 0xe5dc204a, 0xe3520000\n"
+    "    .word 0x0a000024, 0xe08aa802, 0xe59c20f8, 0xe2822002, 0xe58c20f8, 0xe1a0178b\n"
+    "    .word 0xe1a017a1, 0xe3510906, 0x22411902, 0xe3c11001, 0xe28c2c09, 0xe1d22ab4\n"
+    "    .word 0xe2022007, 0xe3520003, 0x23a02905, 0x33a02801, 0xe1510002, 0x2a00000d\n"
+    "    .word 0xe20000ff, 0xe1800400, 0xe28c2c11, 0xe59220a4, 0xe18200b1, 0xe1a007a1\n"
+    "    .word 0xe08c2100, 0xe2822c15, 0xe59230c8, 0xe1a00521, 0xe200001f, 0xe3a01001\n"
+    "    .word 0xe1833011, 0xe58230c8, 0xe59fb018, 0xe8bd000e, 0xe49d0004, 0xe128f000\n"
+    "    .word 0xe49d0004, 0xe28ef004, 0xe8bd000e, 0xe59ff000\n"
+    "vbf_stubs:\n"
+    "    .space  40\n"
+    "vbf_areap:\n"
+    "    .space  4\n"
+    "    .popsection\n");
 
 static void emit_stubs_body(void);
 static void emit_stubs(void)
@@ -4853,6 +6538,9 @@ static void emit_stubs_body(void)
     }
     rm_lit(); rstub[0] = cb + cn; emit_rstub(false, 0);
     rstub_ld[0] = cb + cn; emit_rstub(true, 0);
+    emit_os();
+    emit_vst(1); emit_vst(3);
+    emit_vbf(stub_st[0][0]);            // T89 (its own area; before the early returns)
     memset(stub_ldf, 0, sizeof(stub_ldf));
     if (gba_xlnoldf) return;
     for (u32 reg = 0; reg < 3; reg++) {
@@ -4898,6 +6586,31 @@ static u32 emit_link_irq_gate(void)
 // Shared Thumb entry and exit (every Thumb run passes both). In ITCM after
 // the stubs when there is room (no I-cache line fills), else in the arena.
 static bool tx_itcm;
+static u32 tx_pad;
+u32 gba_xlink_inline;
+#ifndef XLB_HOST
+// These stubs only branch to internal labels, return through a register
+// or load the PC from a table. Their PC-relative literals move with them.
+#ifdef ODSI_DEV
+// DEV (T72d): the DEV NWRAM code already ends past 0371e000, so no stub area:
+// every translation keeps the inline code (as gba_xlink_inline = 1). A dummy
+// array keeps the address math of the callers; copy_xlink never uses it.
+static u32 xlink_text[2][1];
+static bool copy_xlink(u32 which, u32 start) { (void)which; (void)start; return false; }
+#else
+static u32 xlink_text[2][80] __attribute__((aligned(32), section(".xlink_text")));
+static bool copy_xlink(u32 which, u32 start)
+{
+    if (gba_xlink_inline || ovf || start >= cn || cn - start > 80) return false;
+    u32 bytes = (cn - start) * 4;
+    memcpy(xlink_text[which], cb + start, bytes);
+    DC_FlushRange(xlink_text[which], bytes);
+    IC_InvalidateRange(xlink_text[which], bytes);
+    return true;
+}
+#endif
+#endif
+u32 gba_tx_room_old;  // 1: original reservation, 2: smaller reservation without arena padding
 static void emit_tx(void)
 {
     // Shared Thumb entry: r0 = g, r1 = block. Loads the fixed mapping.
@@ -4910,7 +6623,7 @@ static void emit_tx(void)
     E(0xE89C00FF);                      // ldmia r12, {r0-r7}
     ldr_g(8, 13 * 4);                   // SP
     ldr_g(9, 14 * 4);                   // LR
-    E(0xE3A0A000);                      // mov r10, #0
+    if (XL_BIAS) ldr_g(RC, OFF_DN); else E(0xE3A0A000);   // mov r10, #0 (T139)
     E(0xE49DF004);                      // ldr pc, [sp], #4  (into the block)
     // Shared Thumb exit: r11 = next pc.
     tx_exit = cb + cn;
@@ -4933,20 +6646,200 @@ static void emit_tx(void)
     if (!gba_xlnoxlink && !gba_xlnoxla && !gba_xlnodyna && !gba_xlnoalink) {
         // v146b: Thumb BX to ARM (ttx_arm tagged r11): to ttx_link (arena).
         E(0xE31B0001);                  // tst r11, #1
-        E(0x159FF000);                  // ldrne pc, [pc, #0]
-        E(0xEA000000);                  // b over the word
+        E(0x159FF004);                  // ldrne pc, [pc, #4] (word after the return)
+    }
+    E(0xE1A0000B);                      // mov r0, r11
+    E(0xE8BD8FF0);                      // pop {r4-r11, pc}
+    if (!gba_xlnoxlink && !gba_xlnoxla && !gba_xlnodyna && !gba_xlnoalink) {
         ttx_link_w = cb + cn;
         E(0);                           // .word ttx_link (arena_reset fills it)
     } else ttx_link_w = NULL;
-    E(0xE1A0000B);                      // mov r0, r11
-    E(0xE8BD8FF0);                      // pop {r4-r11, pc}
 }
 
+static void mirror_check(void)
+{
+#ifndef XLB_HOST
+    // A branch out of this image would also shift its destination by
+    // XL_ITCM_MIRROR. Be conservative even if a literal resembles a
+    // branch. The current helpers have no immediate BLX instructions.
+    mirror_safe = itcm_stub_end != 0;
+    for (u32 i = 0; i < itcm_stub_end; i++) {
+        u32 op = itcm_base[i];
+        if ((op & 0x0E000000u) != 0x0A000000u) continue;
+        u32 dst = i + 2 + (u32)((s32)(op << 8) >> 8);
+        if ((op >> 28) == 15 || dst >= itcm_stub_end) { mirror_safe = false; break; }
+    }
+#endif
+}
+
+// T105: the test of a linked ARM RAM block failed (r11 = its ax_desc words, lr = flags, r0-r9 live). Mostly the page
+// was written but not this block (data beside code: 1942 did ~350 full rounds through get_block per frame for that):
+// compare the source here, clean the marks, put the new generations into the block (as get_block and gw_code) and run it.
+// An event due, changed code or a wrapped generation: ax_leave.
+#define AXR_WORDS 96
+static u32 axr_area[AXR_WORDS] __attribute__((section(".nwend"), aligned(32)));
+__attribute__((noinline, section(".late9"))) static void emit_reval(void)
+{
+    u32 *cb0 = cb, cn0 = cn, cl0 = climit, bad[8], nb = 0;
+    cb = axr_area; cn = 0; climit = AXR_WORDS;
+    ax_reval = cb;
+    E(0xE88C03FF);                                           // stmia r12, {r0-r9}
+    ldr_g(0, OFF_DL);
+    E(0xE040000A);                                           // sub r0, r0, r10
+    E(0xE050080A);                                           // subs r0, r0, r10, lsl #16
+    bad[nb++] = 0x40000000 | cn; E(0);                       // bmi leave           (due)
+    E(0xE89B001E);                                           // ldmia r11, {r1-r4}  pc, source, offset | words << 16, gw word
+    E(0xE1A05803);                                           // mov r5, r3, lsl #16
+    E(0xE08B5825);                                           // add r5, r11, r5, lsr #16   (source copy)
+    E(0xE1B038A3);                                           // movs r3, r3, lsr #17       (pairs; C: one more word)
+    E(0x24926004); E(0x24958004);                            // ldrcs r6, [r2], #4 ; ldrcs r8, [r5], #4
+    E(0x20260008); E(0x33A00000);                            // eorcs r0, r6, r8 ; movcc r0, #0    (even count: nothing)
+    E(0xE3500000);                                           // cmp r0, #0
+    bad[nb++] = 0x10000000 | cn; E(0);                       // bne leave
+    E(0xE3530000);                                           // cmp r3, #0
+    u32 bz = cn; E(0);                                       // beq same
+    u32 loop = cn;
+    E(0xE8B200C0); E(0xE8B50300);                            // ldmia r2!, {r6, r7} ; ldmia r5!, {r8, r9}
+    E(0xE1560008); E(0x01570009);                            // cmp r6, r8 ; cmpeq r7, r9
+    bad[nb++] = 0x10000000 | cn; E(0);                       // bne leave
+    E(0xE2533001);                                           // subs r3, r3, #1
+    E(b_word(0x1, cn, loop));                                // bne loop
+    cb[bz] = b_word(0x0, bz, cn);
+    // r5 = the block's generation words; r1 = pc; pages from the pc's page on, one per non-zero 10-bit field of r4
+    u32 lm = cn; E(0); u32 lg = cn; E(0);                    // ldr r2, =mark base ; ldr r3, =rpgen    (EWRAM form)
+    E(0xE3110401);                                           // tst r1, #0x01000000    (IWRAM: 0x03......)
+    E(0xE1A00701); E(0xE1A00B20);                            // mov r0, r1, lsl #14 ; mov r0, r0, lsr #22   (EWRAM page)
+    u32 lmi = cn; E(0); u32 lgi = cn; E(0);                  // ldrne r2, =iwram marks ; ldrne r3, =rpgen + EWRAM pages
+    E(0x11A00881); E(0x11A00CA0);                            // movne r0, r1, lsl #17 ; movne r0, r0, lsr #25
+    E(0xE0822000); E(0xE0833100);                            // add r2, r2, r0 ; add r3, r3, r0, lsl #2
+    u32 page = cn;
+    E(0xE5D20000);                                           // ldrb r0, [r2]
+    E(0xE5936000);                                           // ldr r6, [r3]
+    E(0xE3500000);                                           // cmp r0, #0
+    u32 bcl = cn; E(0);                                      // bne clean
+    E(0xE2866001);                                           // add r6, r6, #1
+    E(0xE20600FF);                                           // and r0, r6, #255
+    E(0xE35000FF);                                           // cmp r0, #255
+    bad[nb++] = 0x00000000 | cn; E(0);                       // beq leave            (wrap: C; nothing stored yet for this page)
+    E(0xE5836000);                                           // str r6, [r3]
+    E(0xE5C20000);                                           // strb r0, [r2]
+    cb[bcl] = b_word(0x1, bcl, cn);
+    E(0xE4856004);                                           // str r6, [r5], #4     (get_block's copy)
+    E(0xE1A07B04);                                           // mov r7, r4, lsl #22
+    E(0xE08B7A27);                                           // add r7, r11, r7, lsr #20
+    E(0xE5E76000 | AX_LENT);                                 // strb r6, [r7, #lent]!   (the immediate)
+    E(0xEE077F3E);                                           // mcr p15, 0, r7, c7, c14, 1   clean + invalidate the D line
+    E(0xE3A00000);
+    E(0xEE070F9A);                                           // mcr p15, 0, r0, c7, c10, 4   drain
+    E(0xEE077F35);                                           // mcr p15, 0, r7, c7, c5, 1    invalidate the I line
+    E(0xE2822001); E(0xE2833004);                            // next page
+    E(0xE1B04524);                                           // movs r4, r4, lsr #10
+    E(b_word(0x1, cn, page));                                // bne page
+    E(0xE28BB000 | (AX_LENT + 8));                           // add r11, r11, #the entry's tests (lr = flags there)
+    E(0xE89C03FF);                                           // ldmia r12, {r0-r9}
+    E(0xE1A0F00B);                                           // mov pc, r11
+    for (u32 i = 0; i < nb; i++) { u32 a = bad[i] & 0xFFFFFFF; cb[a] = b_word(bad[i] >> 28, a, cn); }
+    E(0xE59BB000);                                           // ldr r11, [r11]       (the pc)
+    E(0xE51FF004); E((u32)(uintptr_t)ax_leave);
+#define AXR_LIT(at, cond, rd, v) cb[at] = (cond) << 28 | 0x059FF000 & 0x0FFF0000 | (rd) << 12 | ((cn - (at) - 2) * 4); E((u32)(uintptr_t)(v))
+    AXR_LIT(lm, 0xEu, 2u, gba_rdirty); AXR_LIT(lg, 0xEu, 3u, rpgen);
+    AXR_LIT(lmi, 0x1u, 2u, gba_rdirty_iw); AXR_LIT(lgi, 0x1u, 3u, rpgen + (GBA_EWRAM_SIZE >> 8));
+    DC_FlushRange(axr_area, sizeof axr_area); IC_InvalidateRange(axr_area, sizeof axr_area);
+    cb = cb0; cn = cn0; climit = cl0;
+}
+// T103: the shared code of ARM RAM blocks (see AX). ITCM with the stubs.
+static void emit_ax(void)
+{
+    ax_plain = cb + cn;                                      // plain exit: r11 = next pc, no link tag
+    E(0xE3A0E000);                                           // mov lr, #0
+    E(b_word(0xE, cn, cn + 2));
+    atx_exit = cb + cn;                                      // unlinked slot: lr = the slot word, then the target
+    E(0xE59EB004);                                           // ldr r11, [lr, #4]
+    str_g(0xE, SB, OFF_XLSLOT);
+    u32 store = cn;
+    E(0xE88C03FF);                                           // stmia r12, {r0-r9}
+    E(0xE10F0000);                                           // mrs r0, cpsr
+    str_g(0xE, 0, OFF_NZCV);
+    str_g(0xE, RC, OFF_DN);
+    ldr_g(0, OFF_XLSLOT);
+    E(0xE3500008);                                           // cmp r0, #8         (0 or a tag 2 / 6: as it is)
+    E(0x23800001);                                           // orrhs r0, r0, #1   (an ARM slot word)
+    str_g(0x2, 0, OFF_XLSLOT);
+    E(0xE1A0000B);                                           // mov r0, r11
+    E(0xE8BD8FF0);                                           // pop {r4-r11, pc}
+    ax_leave = cb + cn;                                      // a linked entry's test failed, r0-r9 are in g: lr = flags, r11 = the block
+    E(0xE128F00E);                                           // msr cpsr_f, lr
+    E(b_word(0xE, cn, store + 1));
+    ax_entry = cb + cn;                                      // from C: r0 = g, r1 = the block's body, lr = return
+    E(0xE92D4FF0);                                           // push {r4-r11, lr}
+    E(0xE1A0C000);                                           // mov r12, r0
+    E(0xE1A0E001);                                           // mov lr, r1
+    ldr_g(0, OFF_NZCV);
+    E(0xE128F000);                                           // msr cpsr_f, r0
+    if (XL_BIAS) ldr_g(RC, OFF_DN); else E(0xE3A0A000);      // mov r10, #0 (T139)
+    E(0xE89C03FF);                                           // ldmia r12, {r0-r9}
+    E(0xE1A0F00E);                                           // mov pc, lr
+    ax_go = cb + cn;                                         // from a state in g (r11 = a linked entry, xl_slot = its tag)
+    ldr_g(SB, OFF_NZCV);
+    E(0xE128F00E);                                           // msr cpsr_f, lr
+    E(0xE89C03FF);                                           // ldmia r12, {r0-r9}
+    ldr_g(SB, OFF_XLSLOT);
+    E(0xE1A0F00B);                                           // mov pc, r11
+    ax_dyn = cb + cn;                                        // dynamic exit: r11 = raw target, lr = the pc after the jump
+    E(0xE88C0007);                                           // stmia r12, {r0-r2}
+    E(0xE10F2000);                                           // mrs r2, cpsr
+    E(0xE02E000B);                                           // eor r0, lr, r11
+    E(0xE3D00002);                                           // bics r0, r0, #2    (ARM BX ignores bit 1)
+    u32 bseq = cn; E(0);                                     // beq sequential
+    u32 lt = cn; E(0);                                       // ldr lr, =dtab_a
+    E(0xE02B142B);                                           // eor r1, r11, r11, lsr #8   (dtab_a_ix)
+    E(0xE2011FFF);                                           // and r1, r1, #0x3FC
+    E(0xE7BE0081);                                           // ldr r0, [lr, r1, lsl #1]!
+    E(0xE5CCC000 | OFF_PFC);                                 // strb r12, [r12, #pf_c]     (0)
+    E(0xE150000B);                                           // cmp r0, r11        (raw: Thumb or unaligned never match)
+    u32 bmiss = cn; E(0);                                    // bne miss
+    E(0xE59EB004);                                           // ldr r11, [lr, #4]
+    E(0xE128F002);                                           // msr cpsr_f, r2
+    E(0xE89C0007);                                           // ldmia r12, {r0-r2}
+    E(0xE3A0E002);                                           // mov lr, #2         (tag: fill dtab_a when the entry's test fails)
+    E(0xE24BF004);                                           // sub pc, r11, #4    (the entry that adds the refill)
+    cb[lt] = 0xE59FE000 | ((cn - lt - 2) * 4);
+    E((u32)(uintptr_t)dtab_a);
+    cb[bseq] = b_word(0x0, bseq, cn);                        // the next instruction: no refill, no event point
+    E(0xE128F002);                                           // msr cpsr_f, r2
+    E(0xE89C0007);                                           // ldmia r12, {r0-r2}
+    E(0xE3CBB003);                                           // bic r11, r11, #3
+    set_seq();
+    E(b_word(0xE, cn, (u32)(ax_plain - cb)));
+    cb[bmiss] = b_word(0x1, bmiss, cn);
+    E(0xE22EE008);                                           // eor lr, lr, #8      T191: the other slot of the pair
+    E(0xE59E0000);                                           // ldr r0, [lr]
+    E(0xE150000B);                                           // cmp r0, r11
+    E(b_word(0x0, cn, bmiss + 1));                           // beq hit
+                                                             // miss: the state into g, then the general exit
+    str_g(0xE, 2, OFF_NZCV);
+    E(0xE28C000C);                                           // add r0, r12, #12
+    E(0xE88003F8);                                           // stmia r0, {r3-r9}
+    ax_dmiss = cn; E(0);                                     // b atx_dyn (patched when it is known)
+}
+
+static void pool_flush(void);
+// T146: the pool = ITCM after the emitted helpers (arena_reset, after them).
+__attribute__((long_call, noinline, section(".late9"), target("thumb"), optimize("Os"))) static void pool_set(void)
+{
+    pool_n = 0; pool_used = 0; pool_miss = 0; pool_lim = 64;
+    u32 at = (itcm_stub_end + 7) & ~7u;
+    if (gba_xlnopool || !tier_base || !mirror_on || !mirror_safe || !itcm_stub_end || at + 256 > itcm_words) return;
+    pool_base = (u32 *)((uintptr_t)(itcm_base + at) + XL_ITCM_MIRROR);
+    pool_n = itcm_words - at;
+}
 __attribute__((long_call, noinline)) static void arena_reset(void)
 {
     if (xg) gba_bus_fix(xg);                                 // v109: before the code of a pending bus_site goes
+    { extern u32 gba_pre_restart; gba_pre_restart = 1; }     // T176: the list again
     astra_layout = gba_astra3_off;
     nslots = 0;                                              // all code goes: no links
+    gw_rn = 0; gw_full = false;
     slot_nocache = false; slot_nfree = 0;
     dtab_clear();
     dtab_a_clear();
@@ -4956,27 +6849,23 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
     memset(xvar, 0, sizeof(xvar));
     if (xg) memset(xg->xl_hot, 0, sizeof(xg->xl_hot));
     memset(gba_xl_bm, 0, sizeof(gba_xl_bm));
-    itcm_used = itcm_stub_end;
+    memset(qs.quiet, 0, sizeof(qs.quiet));                   // T144
+    itcm_stub_end = itcm_stub0;
+    bool hi = itcm_stub0 && tx_itcm && !gba_xlstubmain;     // T95: the fixed helpers after the stubs in ITCM, if they fit
+again:;
     tier_used = TIER_FIRST; tier_evpos = tier_words; tier_nven = 0;   // tier blocks go too (veneer pool and credit helpers stay)
-    cb = arena; cn = 0; nlit = 0; ovf = false; climit = A_ARENA_WORDS;
+    tier_full = 0; tsc_hist = 0; memset(tsc, 0, sizeof(tsc));   // T196
+    pool_n = 0;                                              // T146: set at the end
+    if (hi) { cb = itcm_base; cn = itcm_stub0; climit = itcm_words - 8; }
+    else { cb = arena; cn = 0; climit = A_ARENA_WORDS; }
+    nlit = 0; ovf = false;
     u32 cap = e_cap;
     e_cap = 4096;                                            // stubs (maybe) + shared entry/exit, one emission
     if (!itcm_stub_end) emit_stubs();                        // stubs in the main arena
-    if (!tx_itcm) emit_tx();                                 // else in ITCM after the stubs (stubs_rebuild)
-    atx_exit = cb + cn;
-    if (late_arm_slot()) E(0xE59EB004);                      // ldr r11, [lr, #4] (unlinked only)
-    atx_leave = cb + cn;
-    if (late_arm_slot()) {
-        // A failed guard must still supply the incoming slot, so a new
-        // translation can replace the stale target. Preserve dtab tags.
-        ldr_g(0, OFF_XLSLOT);
-        E(0xE3500000);                                       // cmp r0, #0
-        E(0x038E0001);                                       // orreq r0, lr, #1
-        str_g(0, 0, OFF_XLSLOT);
-    }
-    str_g(0xE, RC, OFF_DN);                                  // str r10, [r12, #jit_dyn_n]
-    E(0xE1A0000B);                                           // mov r0, r11
-    E(0xE8BD8FF0);                                           // pop {r4-r11, pc}
+    if (!tx_itcm) emit_tx();
+    else if (!hi) for (u32 j = 0; j < tx_pad; ++j) E(0xE1A00000);   // keep later arena entries at the same offsets
+    emit_ax();
+    emit_reval();
     ttx_arm = cb + cn;                                       // v69: Thumb BX to ARM (lr = return; r0, r1 kept; flags kept)
     E(0xE92D0003);                                           // stmfd sp!, {r0, r1}
     E(0xE3CBB003);                                           // bic r11, r11, #3
@@ -5000,7 +6889,8 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         // target | 1, CPSR T clear, refill counted): dtab_a hit -> the ARM
         // block's linked entry. xl_slot = 6 either way (xlate_enter fills
         // dtab_a after a miss).
-        *ttx_link_w = (u32)(uintptr_t)(cb + cn);
+        u32 return_start = cn;
+        *ttx_link_w = (u32)(uintptr_t)(cb + return_start);
         u32 gmiss = gba_xlnoxgate ? 0 : emit_link_irq_gate(); // v148u: IRQ pending -> normal tagged exit
         E(0xE3A00001);                                       // mov r0, #1
         E(0xE28C1A01);                                       // add r1, r12, #4096   (v149n: brk is past the 12-bit offset)
@@ -5011,18 +6901,26 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         E(0xE59F0000);                                       // ldr r0, [pc, #0]
         E(0xEA000000);                                       // b over the word
         E((u32)(uintptr_t)dtab_a);                           // .word dtab_a
-        E(0xE2012FFF);                                       // and r2, r1, #0x3FC
-        E(0xE0800082);                                       // add r0, r0, r2, lsl #1
-        E(0xE5902000);                                       // ldr r2, [r0]
+        E(0xE0212421);                                       // eor r2, r1, r1, lsr #8   (T91: dtab_a_ix's hash)
+        E(0xE2022FFF);                                       // and r2, r2, #0x3FC
+        E(0xE7B02082);                                       // ldr r2, [r0, r2, lsl #1]!
         E(0xE1520001);                                       // cmp r2, r1
 #ifdef ODSI_DEV
         E(0xE59F2000); E(0xEA000000); E((u32)(uintptr_t)&xl_hit_a);   // ldr r2, =xl_hit_a (DEV ring; flags kept)
         E(0x05821000);                                       // streq r1, [r2]
 #endif
-        E(0x0590F004);                                       // ldreq pc, [r0, #4]   (hit: linked entry)
+        E(0x0590B004);                                       // ldreq r11, [r0, #4]  (hit: linked entry)
+        E(0x059FF004);                                       // ldreq pc, =ax_go     (T103)
         if (gmiss) cb[gmiss] = b_word(0x1, gmiss, cn);
         E(0xE1A0000B);                                       // mov r0, r11
         E(0xE8BD8FF0);                                       // pop {r4-r11, pc}
+        E((u32)(uintptr_t)ax_go);
+#ifndef XLB_HOST
+        if (copy_xlink(0, return_start)) {
+            *ttx_link_w = (u32)(uintptr_t)xlink_text[0];
+            cn = return_start;
+        }
+#endif
     }
     u32 kgen = 0, kbvc = 0, kbirq = 0;                       // v120: kio generic jump, its VCOUNT branch; v149e: IRQ registers
 #ifndef XLB_HOST
@@ -5085,7 +6983,12 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         // odsi_xl_dma uses the same register and stack contract. Keep
         // the earlier I/O behavior when any relevant DEV switch is set.
         extern void odsi_xl_dma(void);
+        #ifdef ODSI_DEV
         extern u32 gba_evdma_old, gba_evcache_wide;
+#else
+#define gba_evdma_old 0
+#define gba_evcache_wide 0
+#endif
         _Static_assert(OFF_TN16 + 4 == 0x48 && OFF_TN32 + 4 == 0x68 &&
                        OFF_IOMASK == 0x108, "xl_io.s DMA offsets (also see irqregs.s)");
         bool dma = !(gba_astra4_off & 64) && !(gba_astra2_off & 1) &&
@@ -5103,6 +7006,7 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
     }
 #endif
     atx_dyn = cb + cn;                                       // v68: dynamic ARM exit (registers and flags in g)
+    cb[ax_dmiss] = b_word(0xE, ax_dmiss, cn);
     E(0xE31B0001);                                           // tst r11, #1
     u32 bth = cn; E(0);                                      // bne thumb
     E(0xE3CBB003);                                           // bic r11, r11, #3
@@ -5124,15 +7028,20 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         E(0xE59F0000);                                       // ldr r0, [pc, #0]  (the word below; no pool here)
         E(0xEA000000);                                       // b over it
         E((u32)(uintptr_t)dtab_a);                           // .word dtab_a
-        E(0xE20B1FFF);                                       // and r1, r11, #0x3FC   ((pc >> 2) & 255, x4)
-        E(0xE0800081);                                       // add r0, r0, r1, lsl #1 (8-byte entries)
-        E(0xE5901000);                                       // ldr r1, [r0]           (entry pc)
+        E(0xE02B142B);                                       // eor r1, r11, r11, lsr #8   (T91: dtab_a_ix's hash,
+        E(0xE2011FFF);                                       // and r1, r1, #0x3FC          x4; same size)
+        E(0xE7B01081);                                       // ldr r1, [r0, r1, lsl #1]!   (r0 = the 8-byte entry; its pc)
         E(0xE151000B);                                       // cmp r1, r11
-        E(0x0590F004);                                       // ldreq pc, [r0, #4]     (hit: linked entry)
+        E(0x12200008);                                       // eorne r0, r0, #8     T191: the other slot of the pair
+        E(0x15901000);                                       // ldrne r1, [r0]
+        E(0x1151000B);                                       // cmpne r1, r11
+        E(0x0590B004);                                       // ldreq r11, [r0, #4]    (hit: linked entry)
+        E(b_word(0x0, cn, (u32)(ax_go - cb)));               // T103: its registers and flags are live
     }
     str_g(0xE, RC, OFF_DN);
     E(0xE1A0000B);                                           // mov r0, r11
     E(0xE8BD8FF0);                                           // pop {r4-r11, pc}
+    u32 thumb_start = cn;
     cb[bth] = b_word(0x1, bth, cn);                          // thumb:
     E(0xE3CBB001);                                           // bic r11, r11, #1
     E(0xE1A00C2B);                                           // mov r0, r11, lsr #24
@@ -5145,6 +7054,7 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
     E(0xE59C0000 | OFF_CPSR);                                // ldr r0, [r12, #cpsr]
     E(0xE3800020);                                           // orr r0, r0, #0x20   (T)
     E(0xE58C0000 | OFF_CPSR);                                // str r0, [r12, #cpsr]   (brk: xl_cpsr_changed)
+    u32 plain_exit = cn;
     if (!gba_xlnoxlink && !gba_xlnoxlt && !gba_xlnodt) {
         // v146b: dtab hit (Thumb target -> linked entry): load the Thumb
         // mapping (r0-r7, SP r8, LR r9, flags in the host CPSR) as tx_entry
@@ -5156,9 +7066,9 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
         E(0xE59F0000);                                       // ldr r0, [pc, #0]
         E(0xEA000000);                                       // b over the word
         E((u32)(uintptr_t)dtab_x);                           // .word dtab_x (v148u: own table)
-        E(0xE20B1FFF);                                       // and r1, r11, #0x3FC
-        E(0xE0800081);                                       // add r0, r0, r1, lsl #1
-        E(0xE5901000);                                       // ldr r1, [r0]
+        E(0xE02B142B);                                       // eor r1, r11, r11, lsr #8   (T91: hashed as dtab_a)
+        E(0xE2011FFF);                                       // and r1, r1, #0x3FC
+        E(0xE7B01081);                                       // ldr r1, [r0, r1, lsl #1]!
         E(0xE151000B);                                       // cmp r1, r11
         u32 bmiss = cn; E(0);                                // bne miss
         E(0xE590E004);                                       // ldr lr, [r0, #4]   (linked entry)
@@ -5186,6 +7096,18 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
     E(0xE38B0001);                                           // orr r0, r11, #1      (tag: CPSR changed)
     E(0xE8BD8FF0);                                           // pop {r4-r11, pc}
 #ifndef XLB_HOST
+    {
+        // Preserve the original conversion and three-word tagged exit
+        // footprint. The existing conditional branch can reach NWRAM.
+        u32 dest = (u32)(uintptr_t)xlink_text[1];
+        u32 delta = dest - (u32)(uintptr_t)(cb + bth + 2);
+        if (cn > plain_exit + 3 && delta + 0x02000000u < 0x04000000u &&
+            !(delta & 3) && copy_xlink(1, thumb_start)) {
+            cb[bth] = 0x1A000000 | ((delta >> 2) & 0x00FFFFFF);
+            memmove(cb + plain_exit, cb + cn - 3, 12);
+            cn = plain_exit + 3;
+        }
+    }
     {
         // v118: VCOUNT (0x04000006) loads (v120: after the fixed routines, so
         // the kio routine and the code after it keep their v116 places), 8/16-bit: xl_io_do's VCOUNT path
@@ -5227,7 +7149,7 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
             }
             E(0xE1A0280A);                                   // mov r2, r10, lsl #16
             E(0xE1A02822);                                   // mov r2, r2, lsr #16
-            E(0xE082282A);                                   // add r2, r2, r10, lsr #16   (p = the block's counts)
+            E(0xE082284A);                                   // add r2, r2, r10, lsr #16   (p = the block's counts)
             if (gba_astra2_off & 1) {
                 E(0xE5913000);                                   // ldr r3, [r1]
                 E(0xE3C300FF);                                   // bic r0, r3, #0xFF
@@ -5330,7 +7252,16 @@ __attribute__((long_call, noinline)) static void arena_reset(void)
     E(0xEA000000 | (((s32)(reach(tx_plain) - (cb + cn + 2))) & 0x00FFFFFF));
     e_cap = cap;                                             // v121: after all fixed code (v120-v121 put the VCOUNT
                                                              // block and the video helpers past the per-block cap)
-    aused = cn;
+    if (hi) {
+        if (ovf) { hi = false; goto again; }                 // no room: in the arena, as before
+        itcm_stub_end = cn;
+        drain_wb();
+        jita_stub_hi = (u32)(uintptr_t)(cb + cn);
+        mirror_check();
+        aused = 512;
+    } else aused = cn;
+    itcm_used = itcm_stub_end;
+    pool_set();                                              // T146
     ring_lo = aused;
     evict_pos = RING_END;
     rd_n = 0;                                                // v150c: old copies gone with the ring
@@ -5364,7 +7295,7 @@ GBA_NWTAIL __attribute__((noinline)) static void tier_edge(u32 *slot, const u32 
 #define LENT_SEQ 6                      // v124: words of the due check at the start of every linked entry
 GBA_NWS(xl_link) __attribute__((noinline)) static void xl_link(ablock_t *b, u32 pc, u32 t, u32 *link_slot, u32 *link_pcw, bool link_arm, bool seq)
 {
-    const u32 *lent = b->lent + (seq ? (b->fixed ? thumb_seq() : LENT_SEQ) : 0);  // v124: a sequential exit skips the due check
+    const u32 *lent = b->lent + (seq ? (b->fixed ? (s32)thumb_seq() : AX_SEQ) : 0);  // v124: a sequential exit skips the due check
     if (link_arm) {                                         // v61: ARM slot -> ARM block (not the MP2K mixer head)
         if (!t && !b->fixed && pc != m4a_o && pc != m4a_o + 8) {
             bool fresh = *link_slot == (u32)(uintptr_t)atx_exit;
@@ -5382,7 +7313,7 @@ GBA_NWS(xl_link) __attribute__((noinline)) static void xl_link(ablock_t *b, u32 
             if (gba_xldtold || b->itcm || b->smc || !gba_xltier || !tier_base) dtab_put(pc, b->lent);
         }
         bool direct = !(astra_layout & 1) && !gba_astra_off && !link_pcw && tier_base &&
-                      (u32)(link_slot - tier_base) < tier_words &&
+                      ((u32)(link_slot - tier_base) < tier_words || IN_POOL(link_slot)) &&
                       (uintptr_t)lent - (uintptr_t)(link_slot - 1) + 0x02000000u < 0x04000000u;
         if (direct) tier_edge(link_slot, lent);
         slot_note((u32 *)((uintptr_t)link_slot | (direct ? 2u : 0u)), (u32)(uintptr_t)lent, fresh);
@@ -5403,11 +7334,40 @@ GBA_HOTREL static bool xl_cpsr_changed(   /* v151n: release ITCM (was NWRAM) */g
 // (T changed, or an IRQ can be taken now: xl_cpsr_changed), 0: it goes on through a sequential
 // link to pc + 4 (HBlank IRQ handlers switch mode once per IRQ: Justice League 69 k round trips).
 u32 gba_xlmsrold;                       // A/B XLMSROLD: every MSR CPSR leaves tagged (before v151p)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_xlmsrold 0
+#endif
+// T125: CPSR := v with the bank change between user / system, IRQ and supervisor mode in line (gba_set_mode + the T and I bits).
+static inline __attribute__((always_inline)) bool cpsr_sw(gba_t *g, u32 v)
+{
+    u32 a = g->cpsr & 0x1F, m = v & 0x1F;
+    if (!((0x800D0001u >> m) & (0x800D0001u >> a) & 1)) return false;   // modes 0x10, 0x12, 0x13, 0x1F; T214: 0 (user bank)
+    if (a != m) {
+        u32 x = a - 0x12u < 2 ? a - 0x10 : 0, y = m - 0x12u < 2 ? m - 0x10 : 0;
+        if (x != y) {
+            g->bank_r13[x] = g->r[13]; g->bank_r14[x] = g->r[14]; g->bank_spsr[x] = g->spsr;
+            g->r[13] = g->bank_r13[y]; g->r[14] = g->bank_r14[y]; g->spsr = g->bank_spsr[y];
+        }
+    }
+    g->nzcv = v; g->cpsr = v; g->brk = 1;
+    return true;
+}
 GBA_HOTREL static u32 xl_msr_go(gba_t *g, u32 v, u32 op)
 {
+    u32 c = g->cpsr;
+    if ((c & 0x1F) != 0x10) {                                // T125: not from user mode, T as before
+        u32 k = op & 0x10000 ? 0xFF : 0, o = (c & 0x0FFFFFFFu) | (g->nzcv & 0xF0000000u);
+        if (op & 0x20000) k |= 0xFF00;
+        if (op & 0x40000) k |= 0xFF0000;
+        if (op & 0x80000) k |= 0xFF000000;
+        u32 w = (o & ~k) | (v & k);
+        if (!((w ^ c) & 0x20) && cpsr_sw(g, w))
+            return !(w & 0x80) && (IO16(g, 0x208) & 1) && (IO16(g, 0x200) & IO16(g, 0x202) & 0x3FFF);
+    }
     u32 t0 = g->cpsr & 0x20;
     gba_msr_cpsr(g, v, op);
-    return (g->cpsr & 0x20) != t0 || (!(g->cpsr & 0x80) && (IO16(g, 0x208) & 1) && (IO16(g, 0x200) & IO16(g, 0x202) & 0x3FFF));
+    if ((g->cpsr & 0x20) != t0) return 2;               // T changed: the interpreter counts a refill (taken_)
+    return !(g->cpsr & 0x80) && (IO16(g, 0x208) & 1) && (IO16(g, 0x200) & IO16(g, 0x202) & 0x3FFF);
 }
 
 // v151u: the BIOS IRQ return (0x138 ldmfd sp!, {r0-r3, r12, lr}; 0x13C subs pc, lr, #4)
@@ -5417,9 +7377,19 @@ GBA_HOTREL static u32 xl_msr_go(gba_t *g, u32 v, u32 op)
 // the stack is in IWRAM without wrap and it branches; else 0 (as before: gba_run).
 // Returns c (0: not done); *npc: where it goes on.
 u32 gba_xlirqret_old;                   // A/B XLIRQRETOLD: the IRQ return in gba_run (before v151u)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_xlirqret_old 0
+#endif
 u32 gba_xlswiold GBA_DTCMB;             // A/B XLSWIOLD: a waiting SWI in the chain goes to the interpreter (before v153a)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_xlswiold 0
+#endif
 u32 gba_xl_swiwait(gba_t *g, u32 pc, u32 op, u32 *x);   // gba_cpu.c
+extern u32 gba_wait_pc;                 // T93: head of the known wait loop (gba_cpu.c wait_go), 1: none
 u32 gba_t24_off GBA_DTCMB;              // A/B T24: 2 = the waiting SWI after an IRQ return only after get_block (before)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_t24_off 0
+#endif
 // The Thumb opcode at pc (RAM without mirror bits, or ROM, as src_ptr / rom_thumb); 0: not readable here.
 static inline __attribute__((always_inline)) u32 xl_op16(const gba_t *g, u32 pc)
 {
@@ -5447,7 +7417,7 @@ GBA_HOTREL static u32 xl_irq_ret(gba_t *g, s32 rem, u32 *npc)
     const u32 *w = (const u32 *)(const void *)&g->iwram[start & 0x7FFC];
     g->r[0] = w[0]; g->r[1] = w[1]; g->r[2] = w[2]; g->r[3] = w[3]; g->r[12] = w[4]; g->r[14] = w[5];
     g->r[15] = ret;
-    g->nzcv = sp; gba_set_mode(g, sp & 0x1F); g->cpsr = sp;   // sets brk (as bios_irq_fast)
+    if (!cpsr_sw(g, sp)) { g->nzcv = sp; gba_set_mode(g, sp & 0x1F); g->cpsr = sp; }   // sets brk (as bios_irq_fast)
     g->bios_last = 0xE55EC002;
     *npc = pc;
     return c;
@@ -5550,9 +7520,22 @@ static inline __attribute__((always_inline)) ablock_t *afind(u32 key)
     return b[0].key == key ? &b[0] : b[1].key == key ? &b[1] : NULL;
 }
 
+// T196: a block that lost its table entry (a third key in its 2-way set) keeps its code, and the links to it stay good until its memory
+// goes. When it crosses an edge of an evicted chunk nothing knows its size: links to its entry on the other side stayed (Colin McRae,
+// a9sim with a small tier). So a chunk also undoes the links into and out of one block length on both sides; they are made again when used.
+static u32 ev_margin __attribute__((section(".late9.d")));
+// T208: the next slot from i whose place or target may lie in [lo, lo + n bytes) (a free index with an old target too: the caller tests).
+__attribute__((noinline, section(".late9"), target("arm"), optimize("O2"))) static u32 slots_next(u32 i, u32 end, u32 lo, u32 n)
+{
+    u32 *const *l = slot_list; const u32 *t = slot_tgt;
+    for (; i < end; i++) if ((u32)(uintptr_t)l[i] - lo < n || t[i] - lo < n) break;
+    return i;
+}
 static void slots_evict(const u32 *lo, const u32 *hi)
 {
     if (xg) gba_bus_fix(xg);                                 // v109: before the code of a pending bus_site goes
+    gw_drop(lo, hi);
+    lo -= ev_margin; hi += ev_margin;                        // T196
     for (u32 i = 0; i < DT_N; i++) {                                // shared dynamic-exit table: entries into the range go
         const u32 *t = (const u32 *)(uintptr_t)dtab[2 * i + 1];
         if (t >= lo && t < hi) { dtab[2 * i] = 1; dtab[2 * i + 1] = 0; }
@@ -5566,6 +7549,7 @@ static void slots_evict(const u32 *lo, const u32 *hi)
     }
     const bool all = slot_nocache || gba_xlnoslotc;
     for (u32 i = 0; i < nslots; i++) {
+        if (!all && (i = slots_next(i, nslots, (u32)(uintptr_t)lo, (u32)(uintptr_t)hi - (u32)(uintptr_t)lo)) >= nslots) break;   // T208
         u32 *e = slot_list[i];
         if (!e) continue;                                           // a free index
         bool arm = (uintptr_t)e & 1;                                // v61: an ARM slot (unlinked: atx_exit)
@@ -5582,6 +7566,13 @@ static void slots_evict(const u32 *lo, const u32 *hi)
                 drop = true;                                        // (else an old entry: the slot's newer one stays)
             } else if (all) slot_tgt[i] = c;
         }
+        else {
+            // T195: the code that goes can still run: a block that the sampler marked for a move (samp_promote, pool_sample) is made
+            // again at its next entry, but when the game changed its code before that, the old copy is kept as a variant (xv_find) and
+            // comes back. Its links were no longer in this list, and jumped into evicted code (Colin McRae, a9sim).
+            u32 un = (u32)(uintptr_t)(arm ? atx_exit : tx_exit);
+            if (*sl != un) { if ((uintptr_t)e & 2) tier_edge(sl, NULL); *sl = un; }
+        }
         if (drop) { slot_list[i] = NULL; slot_free[slot_nfree++] = (u16)i; }
     }
 }
@@ -5596,18 +7587,19 @@ static void slots_evict(const u32 *lo, const u32 *hi)
 #define RD_N 1024                       // 20 KB main RAM; 256 was full in 23 of 59 ROMs (a9lib v150c)
 static struct { u32 *at; u32 w[4]; } rd_list[RD_N];
 _Static_assert(LENT_SEQ == 6, "redirect: ldr pc, [pc, #-24] reads lent[2] from lent[6]");
+#define RD2 (short_due() ? thumb_seq() : 2)    // T139: the word of the sequential entry
 static bool rd_make(u32 *o, const u32 *n)
 {
     if (rd_n >= RD_N) return false;
     uintptr_t d = (uintptr_t)n - (uintptr_t)(o + 2);
     if (short_due() && d + 0x02000000u >= 0x04000000u) return false;
     rd_list[rd_n].at = o;
-    rd_list[rd_n].w[0] = o[0]; rd_list[rd_n].w[1] = o[1]; rd_list[rd_n].w[2] = o[2]; rd_list[rd_n].w[3] = o[LENT_SEQ];
+    rd_list[rd_n].w[0] = o[0]; rd_list[rd_n].w[1] = o[1]; rd_list[rd_n].w[2] = o[RD2]; rd_list[rd_n].w[3] = o[LENT_SEQ];
     rd_n++; rd_made++;
     if (short_due()) {
         // Both entries have the same relative displacement. Keep the
         // destination in word 1 for rd_untarget, never touch a body word.
-        o[0] = o[2] = 0xEA000000 | ((d >> 2) & 0xFFFFFF);
+        o[0] = o[RD2] = 0xEA000000 | ((d >> 2) & 0xFFFFFF);
         o[1] = (u32)(uintptr_t)n;
     } else {
         o[0] = 0xE51FF004; o[1] = (u32)(uintptr_t)n; o[2] = (u32)(uintptr_t)(n + LENT_SEQ); o[LENT_SEQ] = 0xE51FF018;
@@ -5620,7 +7612,7 @@ static void rd_restore_all(void)
 {
     for (u32 i = 0; i < rd_n; i++) {
         u32 *o = rd_list[i].at;
-        o[0] = rd_list[i].w[0]; o[1] = rd_list[i].w[1]; o[2] = rd_list[i].w[2]; if (!short_due()) o[LENT_SEQ] = rd_list[i].w[3];
+        o[0] = rd_list[i].w[0]; o[1] = rd_list[i].w[1]; o[RD2] = rd_list[i].w[2]; if (!short_due()) o[LENT_SEQ] = rd_list[i].w[3];
         DC_FlushRange(o, (LENT_SEQ + 1) * 4);
         IC_InvalidateRange(o, (LENT_SEQ + 1) * 4);
     }
@@ -5633,7 +7625,7 @@ static void rd_untarget(const u32 *lo, const u32 *hi)
         u32 *o = rd_list[i].at;
         const u32 *t = (const u32 *)(uintptr_t)o[1];             // its tier target (lent[1])
         if (t >= lo && t < hi) {
-            o[0] = rd_list[i].w[0]; o[1] = rd_list[i].w[1]; o[2] = rd_list[i].w[2]; if (!short_due()) o[LENT_SEQ] = rd_list[i].w[3];
+            o[0] = rd_list[i].w[0]; o[1] = rd_list[i].w[1]; o[RD2] = rd_list[i].w[2]; if (!short_due()) o[LENT_SEQ] = rd_list[i].w[3];
             DC_FlushRange(o, (LENT_SEQ + 1) * 4);
             IC_InvalidateRange(o, (LENT_SEQ + 1) * 4);
             rd_list[i] = rd_list[--rd_n];
@@ -5648,6 +7640,9 @@ __attribute__((long_call, noinline)) static void rd_drop(const u32 *lo, const u3
 
 // Room for one more block at aused: evict the oldest chunk(s) ahead.
 u32 gba_xlevold;                        // A/B XLEVOLD: ring chunks do not grow to a straddling block's end (before v151i: stale links)
+#if defined(ARM9) && !defined(ODSI_DEV)
+#define gba_xlevold 0
+#endif
 static void ensure_room(void)
 {
     while (evict_pos - aused < BLOCK_MAX_WORDS) {
@@ -5663,6 +7658,8 @@ static void ensure_room(void)
         // a stale tier link into a reused body; DSi v151g DBZ Taiketsu [E] crash).
         for (bool grew = true; grew; ) {
             grew = false;
+            for (u32 v = 0; v < XV_N; v++)                            // T195: also to the end of a saved translation
+                if (xvar[v].code && xvar[v].code < chi && xvar[v].code + xvar[v].nwords > chi) { chi = xvar[v].code + xvar[v].nwords; grew = true; }
             for (u32 i = 0; i < (1u << A_HASH_BITS); i++) {
                 const u32 *c = (atab[i].lent && atab[i].lent < atab[i].code) ? atab[i].lent : atab[i].code;   // block start (Thumb: linked entry first; ARM: it is at the end)
                 if (atab[i].code && c < chi && c + atab[i].nwords > clo && c >= arena + ring_lo) {
@@ -5675,7 +7672,9 @@ static void ensure_room(void)
         for (u32 v = 0; v < XV_N; v++)                                // saved translations in the chunk go too
             if (xvar[v].code && xvar[v].code < chi && xvar[v].code + xvar[v].nwords > clo) { xvar[v].code = NULL; xvar[v].key = 0; }
         rd_drop(clo, chi);
+        ev_margin = BLOCK_MAX_WORDS;
         slots_evict(clo, chi);
+        ev_margin = 0;
         evict_pos = hi;
         jita_stats.flushes++;
     }
@@ -5721,10 +7720,27 @@ static u32 rk_n[8], rk_pc[32], rk_c[32];                         // DEV: run exi
 // the old copy are undone (they link again to the new one).
 // Tier full: forget its blocks (they come back through the ring, and the hot
 // ones move again), so a finished phase (title screen) does not hold it.
+// T146: all pool blocks go (as a tier chunk in tier_room).
+#define POOL_FN __attribute__((long_call, noinline, section(".late9"), target("thumb"), optimize("Os")))
+POOL_FN static void pool_flush(void)
+{
+    if (!pool_n || !pool_used) return;
+    const u32 *lo = pool_base, *hi = pool_base + pool_n;
+    for (u32 i = 0; i < (1u << A_HASH_BITS); i++) {
+        ablock_t *t = &atab[i];
+        if (t->itcm == 3) { t->code = NULL; t->lent = NULL; t->hits = 0; t->itcm = 0; }
+    }
+    for (u32 v = 0; v < XV_N; v++) if (xvar[v].code && xvar[v].code >= lo && xvar[v].code < hi) { xvar[v].code = NULL; xvar[v].key = 0; }
+    rd_untarget(lo, hi);
+    slots_evict(lo, hi);
+    pool_used = 0; pool_miss = 0; pool_flushes++;
+    jita_stats.flushes++;
+}
 // As a ring eviction: links into and in it undone, flushes++ tells
 // xlate_enter that a pending link slot may be gone. Veneers stay.
 static void tier_reset(void)
 {
+    pool_flush();                                            // T146
     for (u32 i = 0; i < (1u << A_HASH_BITS); i++) {
         ablock_t *t = &atab[i];
         if (t->itcm == 1 && t->code) { t->code = NULL; t->lent = NULL; t->hits = 0; }
@@ -5734,6 +7750,7 @@ static void tier_reset(void)
     slots_evict(tier_base, tier_base + tier_words);
     tier_used = TIER_FIRST;
     tier_evpos = tier_words;
+    tier_full = 0;
     tier_resets++;
     jita_stats.flushes++;
 }
@@ -5742,29 +7759,60 @@ static void tier_reset(void)
 // evicting the oldest tier chunk(s) ahead. Was: forget the whole tier when full (tier_reset), which
 // cost a full re-translation (twice: ring, then tier) of the hot code: a9lib v150d TIERHITS 16, ROMs
 // with a new reset +4.5 % est, the others -2.2..-9 %.
+#ifndef XL_LATEMUL
+#define XL_LATEMUL 4
+#endif
 #define TIER_CHUNK 8192                 // words (32 KB; the tier: 114,688 words)
+// T196: after the first pass the chunk that goes is the one with the fewest PC samples, not the oldest: the first chunks hold the
+// main loop as often as the start code. tsc: samples per chunk (halved at each choice); the last chunks filled stay (few samples yet).
+__attribute__((section(".late9"), noinline)) static u32 tier_pick(void)
+{
+    u32 n = tier_words / TIER_CHUNK, best = 0, bs = ~0u;
+    for (u32 c = 0; c < n; c++) {
+        bool recent = c + 1 == (tsc_hist & 255) || c + 1 == ((tsc_hist >> 8) & 255) || c + 1 == ((tsc_hist >> 16) & 255);
+        if (!recent && tsc[c] < bs) { bs = tsc[c]; best = c; }
+        tsc[c] >>= 1;
+    }
+    tsc_hist = tsc_hist << 8 | (best + 1);
+    return best ? best * TIER_CHUNK : TIER_FIRST;
+}
 __attribute__((long_call, noinline)) static void tier_room(void)
 {
     while (tier_evpos - tier_used < BLOCK_MAX_WORDS) {
-        if (tier_evpos >= tier_words) {                          // wrap
-            tier_used = TIER_FIRST; tier_evpos = TIER_FIRST;
-            if (!gba_xltiernoadapt && tier_hits < TIER_HITS) tier_hits *= 2;   // v150i: hot code > tier: move less
+        if (tier_full) tier_used = tier_evpos = tier_pick();
+        else if (tier_evpos >= tier_words) {                     // the first time full
+            tier_full = 1;
+            if (!gba_xltiernoadapt && tier_late < 256) tier_late *= XL_LATEMUL;
+            tier_hits = tier_late;   // v150i: hot code > tier: move less
+            tier_used = tier_evpos = tier_pick();
         }
-        u32 lo = tier_evpos, hi = lo + TIER_CHUNK;
+        u32 lo = tier_evpos, hi = tier_full ? (lo / TIER_CHUNK + 1) * TIER_CHUNK : lo + TIER_CHUNK;
         if (hi > tier_words) hi = tier_words;
         const u32 *clo = tier_base + lo, *chi = tier_base + hi;
+    grow:
         for (u32 i = 0; i < (1u << A_HASH_BITS); i++) {
             ablock_t *t = &atab[i];
-            if (t->itcm != 1 || !t->code) continue;
+            if (!t->code) continue;                              // T195: by address: a block that pool_sample marked for a move (itcm 0) is here too, and stayed in the table
             const u32 *c = (t->lent && t->lent < t->code) ? t->lent : t->code;
             if (c < chi && c + t->nwords > clo) {
-                if (c + t->nwords > chi && !gba_xlevold) { chi = c + t->nwords; i = ~0u; }   // v151i: as ensure_room: to the block end, scan again
+                if (c < clo) { clo = c; i = ~0u; }            // T196: a block that starts in the chunk before (not evicted: any order): its entries too
+                else if (c + t->nwords > chi && !gba_xlevold) { chi = c + t->nwords; i = ~0u; }   // v151i: as ensure_room: to the block end, scan again
                 t->code = NULL; t->lent = NULL; t->hits = 0; t->itcm = 0; jita_stats.evicted++;
             }
         }
+        for (u32 v = 0; v < XV_N; v++)                                // T195: to the end of a saved translation (ensure_room too)
+            if (xvar[v].code && xvar[v].code < chi && xvar[v].code >= tier_base && xvar[v].code + xvar[v].nwords > clo) {
+                const u32 *c = xvar[v].code, *e = c + xvar[v].nwords;
+                if (c < clo) { clo = c; goto grow; }
+                if (e > chi) { chi = e; goto grow; }
+            }
         hi = (u32)(chi - tier_base);
-        rd_untarget(clo, chi);
+        for (u32 v = 0; v < XV_N; v++)                                // T95: saved translations in the chunk go too
+            if (xvar[v].code && xvar[v].code < chi && xvar[v].code + xvar[v].nwords > clo) { xvar[v].code = NULL; xvar[v].key = 0; }
+        ev_margin = BLOCK_MAX_WORDS;
+        rd_untarget(clo - BLOCK_MAX_WORDS, chi + BLOCK_MAX_WORDS);
         slots_evict(clo, chi);
+        ev_margin = 0;
         tier_evpos = hi;
         tier_chunks++;
         jita_stats.flushes++;
@@ -5780,7 +7828,8 @@ __attribute__((long_call, noinline)) static void tier_room(void)
 u32 gba_xltmkeep = 2;                   // v150c: 2 = also redirect the old copy's entries to the tier copy
 __attribute__((long_call, noinline)) static void tier_move(gba_t *g, u32 key, ablock_t *b)
 {
-    if (!gba_xltierreset && tier_evpos - tier_used < BLOCK_MAX_WORDS) tier_room();   // v150e: ring
+    bool pool = b->hits >= POOL_MARK, re = !pool && b->hits >= RE_MARK;   // T147, T149 (pool_sample)
+    if (!pool && !gba_xltierreset && tier_evpos - tier_used < BLOCK_MAX_WORDS) tier_room();   // v150e: ring
     if (tier_words - tier_used < BLOCK_MAX_WORDS && gba_xltierreset) {
 #ifdef ODSI_TNORESET
         b->itcm = 2; return;
@@ -5794,10 +7843,17 @@ __attribute__((long_call, noinline)) static void tier_move(gba_t *g, u32 key, ab
     xl_careful = (key & XL_CAREFUL) != 0;
     u8 ph = g->phase;
     g->phase = GBA_PH_TRANSL;
-    bool ok = xtranslate(g, key & ~XL_CAREFUL, b, true);
+    bool ok = xtranslate(g, key & ~XL_CAREFUL, b, pool ? 3 : 1);
     g->phase = ph;
     xl_careful = false;
+    if (pool) {
+        if (!ok || !b->code) { *b = old; b->itcm = 1; b->hits = 0; return; }   // the tier copy stays
+        b->mru = old.mru; b->key = old.key;
+        pool_moved++;
+        return;
+    }
     if (!ok || !b->code) { *b = old; b->itcm = 2; return; }
+    if (re) { b->mru = old.mru; b->key = old.key; return; }  // the old copy: unlinked already
     if (old.careful) { b->careful = 1; b->lent = NULL; }   // never a link target
     b->mru = old.mru;                                        // set[0]: the way-use bit
     b->key = old.key;
@@ -5844,9 +7900,10 @@ GBA_NWS(jita_smc_sweep) void jita_smc_sweep(gba_t *g)
 
 void jita_tier_log(void)
 {
-    if (gba_xltier) TRAPLOG("GBA_TIER", "on=%d used_words=%lu of=%lu moved=%lu resets=%lu veneers=%lu redirects=%lu live=%lu chunks=%lu hits=%lu", tier_base != NULL,
+    if (gba_xltier) TRAPLOG("GBA_TIER", "on=%d used_words=%lu of=%lu moved=%lu resets=%lu veneers=%lu redirects=%lu live=%lu chunks=%lu hits=%lu qs_bad=%lu pool=%lu/%lu pmoved=%lu pflush=%lu", tier_base != NULL,
                             (unsigned long)tier_used, (unsigned long)tier_words, (unsigned long)tier_moved, (unsigned long)tier_resets,
-                            (unsigned long)tier_nven, (unsigned long)rd_made, (unsigned long)rd_n, (unsigned long)tier_chunks, (unsigned long)tier_hits);
+                            (unsigned long)tier_nven, (unsigned long)rd_made, (unsigned long)rd_n, (unsigned long)tier_chunks, (unsigned long)tier_hits, (unsigned long)qs.bad,
+                            (unsigned long)pool_used, (unsigned long)pool_n, (unsigned long)pool_moved, (unsigned long)pool_flushes);
 }
 // The translation fields of an entry (not key, hits, bad, mru, smc).
 static inline void xv_take(ablock_t *to, const ablock_t *from)
@@ -5862,22 +7919,30 @@ GBA_NWS(xv_save) __attribute__((noinline)) static void xv_save(const ablock_t *b
     // patch of a self-modifying mixer was a new translation, then the
     // interpreter; DSi Unbound 44.2 -> 26.5). Their linked entry checks the
     // source pages first, and evictions unlink slots into any evicted code.
-    if (!b->code || b->itcm || (b->lent && b->lent < b->code) || !b->nsrc || gba_xlnovar) return;
+    // T95: tier copies too (tier_room drops the records of an evicted chunk): Driver 2, Star Wars and
+    // Doom 2 patch their inner loops, and every variant stayed in main RAM (3-13 % of the time).
+    if (!b->code || b->itcm == 2 || (b->lent && b->lent < b->code) || !b->nsrc || gba_xlnovar) return;
     u32 s = XV_N;
     for (u32 v = 0; v < XV_N; v++) if (!xvar[v].code) { s = v; break; }
     if (s == XV_N) { s = xvar_rr; xvar_rr = (xvar_rr + 1) & (XV_N - 1); }
-    xvar[s].key = b->key; xv_take(&xvar[s], b);
+    xvar[s].key = b->key; xv_tag[s] = (u8)XV_TAG(b->key); xv_take(&xvar[s], b); xvar[s].hits = b->hits;
     xvar_saves++;
 }
 // v142: source compare with the immediates masked that THIS copy masked
 // (its mask follows the page generations): a copy made before a word was
 // marked has that immediate as a constant in its code, so it must compare whole.
-static u32 vimm_cmp(const u32 *src, const u32 *cp, u32 nw)
+// T214: four words per step. The copy holds a masked immediate as 0, so a word that is equal is equal under the mask too.
+__attribute__((noinline, target("arm"), optimize("O2"))) static u32 vimm_cmp(const u32 *src, const u32 *cp, u32 nw)
 {
-    const u32 *m = cp + nw + 3;
-    u32 d = 0;
-    for (u32 i = 0; i < nw; i++) d |= (vbit(m, i) ? src[i] & ~0xFFFu : src[i]) ^ cp[i];
-    return d;
+    const u32 *m = cp + nw + 3, *s = src;
+    for (u32 i = 0; i < nw; i += 4, s += 4, cp += 4) {           // up to 3 words over the end: the generations; not compared below
+        if (i + 4 <= nw && !((s[0] ^ cp[0]) | (s[1] ^ cp[1]) | (s[2] ^ cp[2]) | (s[3] ^ cp[3]))) continue;
+        for (u32 k = 0; k < 4 && i + k < nw; k++) {
+            u32 d = s[k] ^ cp[k];
+            if (d && ((d & ~0xFFFu) || !vbit(m, i + k))) return d;
+        }
+    }
+    return 0;
 }
 // A saved translation of b->key made from the current source: swapped with
 // b's (b then holds it). src: the current source (word aligned).
@@ -5885,16 +7950,22 @@ GBA_NWS(xv_find) __attribute__((noinline)) static bool xv_find(ablock_t *b, cons
 {
     if (gba_xlnovar) return false;
     u32 key = b->key;
+    u32 pat = XV_TAG(key) * 0x01010101u;
     for (u32 v = 0; v < XV_N; v++) {
+        if (!(v & 3)) {                                          // T208: four tags at once: none equal: the next four
+            u32 w = *(const u32 *)__builtin_assume_aligned(&xv_tag[v], 4) ^ pat;
+            if (!((w - 0x01010101u) & ~w & 0x80808080u)) { v += 3; continue; }
+        }
+        if (xv_tag[v] != (u8)pat) continue;
         ablock_t *x = &xvar[v];
         if (x->key != key || !x->code) continue;
         u32 nw = (x->nsrc + ((key & 2) ? 2 : 0) + 3) / 4, d = 0;
         if (!(key & 1) && !gba_vimm1 && (x->src[nw + 3] | x->src[nw + 4])) d = vimm_cmp(src, x->src, nw);   // T8a: this copy's masked immediates
-        else for (u32 i = 0; i < nw; i++) d |= src[i] ^ x->src[i];
+        else for (u32 i = 0; i < nw && !d; i++) d = src[i] ^ x->src[i];
         if (d) continue;
         ablock_t tmp = *b;
-        xv_take(b, x);
-        if (tmp.code && !tmp.itcm && !(tmp.lent && tmp.lent < tmp.code)) xv_take(x, &tmp); else { x->key = 0; x->code = NULL; }
+        xv_take(b, x); b->hits = x->hits;                       // T95: tier hits per variant
+        if (tmp.code && tmp.itcm != 2 && !(tmp.lent && tmp.lent < tmp.code)) { xv_take(x, &tmp); x->hits = tmp.hits; } else { x->key = 0; x->code = NULL; }
         xvar_hits++;
         return true;
     }
@@ -5908,16 +7979,42 @@ GBA_NWS(xv_find) __attribute__((noinline)) static bool xv_find(ablock_t *b, cons
 // after XL_SMC_MAX new translations in a sweep period the interpreter runs
 // it (RAM and ARM blocks are no link targets: always entered through
 // get_block); 0: translate again (the old translation is saved).
+// T103: a block was compared with its source: the current page generations go into its linked entry.
+GBA_NWS(xv_miss) __attribute__((noinline)) static void gw_code(ablock_t *b, const u32 *gw, u32 np)
+{
+    if (!b->lent) return;
+    u32 at = (b->lent < b->code ? b->lent : b->code)[b->nwords - 1];   // the block's last word: 3 x 10 bits
+    for (u32 k = 0; k < np; k++, at >>= 10) {
+        u32 *w = b->lent + (at & 1023);
+        if ((u8)*w == (u8)gw[k]) continue;
+        *w = (*w & ~255u) | (u8)gw[k];
+        DC_FlushRange(w, 4);
+        IC_InvalidateRange(w, 4);
+    }
+}
+// T146: a block that changes now and then stays translated: at most one more translation per 4 frames in all (8 saved up).
+// Doom 2 03003b18: its first word has two values; translations lost with evicted chunks were counted as changes, and the
+// loop (220 instructions, 52 passes per frame) stayed in the interpreter until the next sweep: +8 % of the time, by chance.
+static u32 smc_tok, smc_tok_at;
+__attribute__((long_call, noinline, section(".late9"), target("thumb"), optimize("Os"))) static bool smc_token(void)
+{
+    u32 f = xg ? (u32)xg->frames : 0, d = (f - smc_tok_at) / 4;
+    if (f < smc_tok_at) { smc_tok_at = f; d = 0; }               // a new run
+    if (d) { smc_tok_at += 4 * d; smc_tok = smc_tok + d > 8 ? 8 : smc_tok + d; }
+    if (!smc_tok) return false;
+    smc_tok--;
+    return true;
+}
 GBA_NWS(xv_miss) __attribute__((noinline)) static int xv_miss(ablock_t *b, const u32 *src, u32 pc0, u32 p0)
 {
     u32 key = b->key;
     u32 nwa = (b->nsrc + 3) / 4;                                 // (ARM)
-    bool vm = !(key & 1) && b->src && (b->src[nwa + 3] | b->src[nwa + 4]);
-    if ((vm && !vimm_cmp(src, b->src, nwa)) || xv_find(b, src)) {   // v142: equal but for this copy's masked immediates
+    if (xv_find(b, src)) {                                       // T214: b's own masked immediates: compared in get_block
         u32 nw2 = (b->nsrc + ((key & 2) ? 2 : 0) + 3) / 4, np2 = rpage(pc0 + b->nsrc - 1) - p0 + 1;
-        if (rm_ok && !gba_xlnowg && np2 <= 3) for (u32 k = 0; k < np2; k++) b->src[nw2 + k] = rpage_gen(p0 + k);
+        if (rm_ok && !gba_xlnowg && np2 <= 3) { for (u32 k = 0; k < np2; k++) b->src[nw2 + k] = rpage_gen(p0 + k); gw_code(b, b->src + nw2, np2); }
         return 1;
     }
+    if (b->ahead) { b->ahead = 0; xv_save(b); return 0; }       // T180: made ahead from another source: like a first translation
     if (b->smc + 1 >= XL_SMC_MAX && !(key & 1) && !gba_xlnovimm && b->src && (key >> 24) >= 2 && (key >> 24) <= 3) {
         // v142: only patched immediates changed: mark them, translate again (once).
         // Only when the saved variants fail (else: the interpreter): a few
@@ -5955,6 +8052,17 @@ GBA_NWS(xv_miss) __attribute__((noinline)) static int xv_miss(ablock_t *b, const
     }
     jita_stats.retrans++;                                        // code changed: translate again
     xv_save(b);
+    if (b->smc + 1 >= XL_SMC_MAX && b->src) {                    // T116: split the block at the words that changed
+        const u32 *bm = b->src + nwa + 3;
+        u32 nw = (b->nsrc + ((key & 2) ? 2 : 0) + 3) / 4, add = 0;
+        for (u32 i = 1; i < nw; i++) {
+            u32 a = (pc0 & ~3u) + 4 * i;
+            if ((!(key & 1) && vbit(bm, i) ? src[i] & ~0xFFFu : src[i]) == b->src[i] || xl_vw[xl_vwix(a)] == a) continue;
+            xl_vw[xl_vwix(a)] = a; add++;
+        }
+        if (add) { b->smc = XL_SMC_MAX / 2; return 0; }
+    }
+    if (b->smc + 1 >= XL_SMC_MAX && smc_token()) return 0;       // T146
     if (++b->smc >= XL_SMC_MAX && !gba_xlsmcnative) {
         b->bad = 9; b->code = NULL; b->lent = NULL; smc_marked++;
         return -1;
@@ -5962,6 +8070,8 @@ GBA_NWS(xv_miss) __attribute__((noinline)) static int xv_miss(ablock_t *b, const
     return 0;
 }
 
+// T214: xv_miss got shorter: filler, so the hot NWRAM code behind it stays in its I-cache sets.
+GBA_NWS(xv_miss) __attribute__((naked, used, noinline)) static void xv_pad(void) { __asm__ volatile(".space 32"); }
 // v92: generations of the first two pages of a RAM key (a refusal is valid for them).
 static u16 bad_gen(u32 key)
 {
@@ -5969,13 +8079,50 @@ static u16 bad_gen(u32 key)
     return (u16)(rpage_gen(p) + rpage_gen(q));
 }
 
+// T146: a sample in the tier: the block that holds it goes to the pool when it has POOL_HEAT samples.
+POOL_FN static bool fm_thunked(const u32 *p, u32 n)
+{
+    for (; n--; p++) if ((*p >> 24) == 0xEA && (u32)(p + 2 + ((s32)(*p << 8) >> 8) - &fm_th[0][0]) < FM_TN * FM_TW) return true;
+    return false;
+}
+POOL_FN static void pool_sample(gba_t *g, u32 pc)
+{
+    u32 off = pc - (u32)(uintptr_t)tier_base;
+    if (off < tier_words * 4 && tsc[off / 4 / TIER_CHUNK] < 0xFFFF) tsc[off / 4 / TIER_CHUNK]++;   // T196
+    if (!pool_n || off >= tier_words * 4) return;
+    for (u32 k = 0; k < 4 && k <= (off >> 8); k++) {
+        u32 i = tmap[(off >> 8) - k];
+        if (!i) continue;
+        ablock_t *b = &atab[i - 1];
+        if (!b->code || b->itcm != 1) continue;
+        const u32 *lo = (b->lent && b->lent < b->code) ? b->lent : b->code;
+        u32 a = (u32)(uintptr_t)lo - (u32)(uintptr_t)tier_base;
+        if (off < a || off >= a + 4u * b->nwords) continue;
+        if (b->smc || b->careful || (b->key & XL_CAREFUL)) return;
+        bool re = !(b->hits & 3) && fm_thunked(lo, b->nwords);   // T149: accesses that go through thunks: translate again
+        if (!re && ++b->hits < POOL_HEAT) return;
+        b->hits = 0;
+        if (!re && b->nwords + 24u > pool_n - pool_used) {              // no room
+            if (b->nwords < pool_n / 4 && ++pool_miss >= pool_lim) { if (pool_lim < 4096) pool_lim *= 2; pool_flush(); }
+            return;
+        }
+        // T147: not here: xtranslate chooses the memory paths by the registers at the block's entry (VRAM byte stores, fm_pick);
+        // now they belong to other code (Doom 2: 5.4 -> 135 M cycles in xl_vbyte_vram). Unlinked, the next entry comes
+        // through get_block, whose hit test calls tier_move with the right registers.
+        rd_untarget(lo, lo + b->nwords);
+        slots_evict(lo, lo + b->nwords);
+        jita_stats.flushes++;                                    // a pending link slot of xlate_enter may be gone
+        b->itcm = 0; b->hits = re ? RE_MARK : POOL_MARK;
+        return;
+    }
+}
 GBA_NWS(samp_promote) __attribute__((noinline)) static void samp_promote(gba_t *g)
 {
     u32 w = jita_samp_w;
     if (w - jita_samp_r > 8) jita_samp_r = w - 8;
     while (jita_samp_r != w) {
         u32 off = jita_samp[jita_samp_r++ & 7] - (u32)(uintptr_t)arena;
-        if (off >= A_ARENA_WORDS * 4) continue;
+        if (off >= A_ARENA_WORDS * 4) { pool_sample(g, off + (u32)(uintptr_t)arena); continue; }   // T146
         for (u32 k = 0; k < 4 && k <= (off >> 8); k++) {
             u32 i = amap[(off >> 8) - k];
             if (!i) continue;
@@ -5984,7 +8131,11 @@ GBA_NWS(samp_promote) __attribute__((noinline)) static void samp_promote(gba_t *
             const u32 *lo = (b->lent && b->lent < b->code) ? b->lent : b->code;
             u32 a = (u32)(uintptr_t)lo - (u32)(uintptr_t)arena;
             if (off < a || off >= a + 4u * b->nwords) continue;
-            if (!b->smc && b->hits < tier_hits && (b->hits += SAMP_W) >= tier_hits) tier_move(g, b->key, b);
+            if (!b->smc && b->hits < tier_hits && (b->hits += SAMP_W) >= tier_hits) {   // T147: unlinked: moved at the next entry
+                rd_drop(lo, lo + b->nwords);
+                slots_evict(lo, lo + b->nwords);
+                jita_stats.flushes++;
+            }
             break;
         }
     }
@@ -6001,8 +8152,143 @@ GBA_NWTAIL __attribute__((noinline)) static u32 xl_has(u32 key)
     return b && b->code;
 }
 
+// T149: ROM code goes straight to the tier while it has room (the threshold was 4 entries then, and 80 % of the blocks moved within
+// some frames: two translations each, 0.5 ms per translation: 0.2 s of every scene change). What the first translation cannot know
+// (the regions of its accesses) pool_sample repairs in the hot blocks.
+// T176: the list of the ROM blocks a game used, kept on the card between sessions (gba_run.c pre_*). A scene change translated up to 200
+// new blocks in one frame (0.35 ms each: 30-70 ms, a third of the time of the slow seconds). With the list the blocks are made in
+// the idle time before the VBlank, soon after the start. Only a cache: a block made from the list is the block the game would get
+// (ROM never changes); the regions of the registers at its entry are hints for the memory paths, as at a first translation.
+typedef struct { u32 k, r0, r1; } pre_t;                 // key; r0-r14: address region, 4 bits each (15: no pointer); r1 bits 28-31: ROM timing
+pre_t *gba_pre; u32 gba_pre_n, gba_pre_restart;                           // NULL: off
+static u16 *pre_h; static u32 pre_i, pre_made, pre_away, pre_fail;
+// T180: RAM code too (overlays in IWRAM: up to 60 blocks, 100,000-200,000 cycles each, in the frame of a scene change): records of
+// key, r0, r1, words, the source words. Made with these words put at their address for a moment; the pages count as written, so the
+// first entry compares the block with what is there then, as after any write.
+u32 *gba_prm; u32 gba_prm_n; static u32 prm_i, prm_made;
+#define PRE_HASH 16384u
+#define PRE_FN __attribute__((long_call, noinline, section(".late9x"), target("thumb"), optimize("Os")))
+static inline __attribute__((always_inline)) u32 pre_sig(const gba_t *g) { u32 w = *(const u16 *)&g->io[0x204]; return ((w >> 2) & 7) | ((w >> 14) & 1) << 3; }
+PRE_FN bool jita_pre_alloc(void)                         // before each run in play mode
+{
+    static pre_t *buf;
+    if (!buf) buf = malloc(GBA_PRE_MAX * sizeof(pre_t));
+    if (!pre_h) pre_h = malloc(PRE_HASH * 2);
+    if (!gba_prm) gba_prm = malloc(GBA_PRM_MAX * 4);
+    gba_pre_n = pre_i = pre_made = pre_away = pre_fail = gba_prm_n = prm_i = prm_made = 0;
+    gba_pre = buf && pre_h && gba_prm ? buf : NULL;
+    if (gba_pre) memset(pre_h, 0, PRE_HASH * 2);
+    return gba_pre != NULL;
+}
+PRE_FN bool jita_pre_add(u32 k, u32 r0, u32 r1)          // false: known, no ROM block, or full
+{
+    if ((k >> 24) - 8 > 1 || (k & 3) == 2 || gba_pre_n >= GBA_PRE_MAX) return false;
+    for (u32 h = ((k * 2654435761u) >> 18) ^ (r1 >> 28);; h++) {
+        u32 i = pre_h[h & (PRE_HASH - 1)];
+        if (!i) { pre_h[h & (PRE_HASH - 1)] = (u16)(gba_pre_n + 1); break; }
+        if (gba_pre[i - 1].k == k && !((gba_pre[i - 1].r1 ^ r1) >> 28)) return false;
+    }
+    gba_pre[gba_pre_n++] = (pre_t){ k, r0, r1 };
+    return true;
+}
+PRE_FN static void pre_note(gba_t *g, u32 key, const ablock_t *b)
+{
+    u32 w[2] = { 0, 0 };
+    for (u32 i = 0; i < 15; i++) { u32 a = g->r[i] >> 24; w[i >> 3] |= (a - 2 < 12 ? a : 15) << (4 * (i & 7)); }
+    w[1] = (w[1] & 0x0FFFFFFF) | pre_sig(g) << 28;
+    if (!b->nsrc) { jita_pre_add(key, w[0], w[1]); return; }
+    u32 nw = (b->nsrc + ((key & 2) ? 2 : 0) + 3) / 4, *m = b->src + nw + 3;
+    if ((key >> 24) - 2 > 1 || nw > 256 || gba_prm_n + 4 + nw > GBA_PRM_MAX || (!(key & 1) && (m[0] | m[1]))) return;   // m: patched immediates (v142)
+    for (u32 i = 0; i < gba_prm_n; i += 4 + gba_prm[i + 3]) if (gba_prm[i] == key && !((gba_prm[i + 2] ^ w[1]) >> 28)) return;   // the first source of a key only
+    u32 *o = gba_prm + gba_prm_n;
+    o[0] = key; o[1] = w[0]; o[2] = w[1]; o[3] = nw;
+    memcpy(o + 4, b->src, nw * 4);
+    gba_prm_n += 4 + nw;
+}
+PRE_FN static void pre_regs(gba_t *g, u32 r0, u32 r1)
+{
+    for (u32 i = 0; i < 15; i++) {
+        u32 a = ((i < 8 ? r0 : r1) >> (4 * (i & 7))) & 15;
+        g->r[i] = a == 15 ? 0xFF000000u : a == 4 ? 0x04000000u : a << 24 | 0x100;
+    }
+}
+PRE_FN static bool pre_make(gba_t *g, u32 key, ablock_t *set, ablock_t *b, u32 r0, u32 r1)
+{
+    u32 r[15]; u8 m0 = set[0].mru, ph = g->phase;
+    memcpy(r, g->r, sizeof r);
+    pre_regs(g, r0, r1);
+    memset(b, 0, sizeof(*b));
+    b->key = key;
+    g->phase = GBA_PH_TRANSL;
+    bool ok = (tier_hits < tier_late && gba_xltier && tier_base && xtranslate(g, key, b, 1)) || xtranslate(g, key, b, false);
+    g->phase = ph;
+    memcpy(g->r, r, sizeof r);
+    if (ok && b->code) pre_made++;
+    else { memset(b, 0, sizeof(*b)); pre_fail++; ok = false; }   // the game's own first entry decides
+    set[0].mru = m0;
+    return ok;
+}
+PRE_FN static ablock_t *pre_way(ablock_t *set, u32 key)     // a way for a new block; NULL: the key has one
+{
+    ablock_t *b;
+    if (set[0].key == key) b = &set[0]; else if (set[1].key == key) b = &set[1];
+    else b = !set[0].key ? &set[0] : !set[1].key ? &set[1] : !set[0].code ? &set[0] : &set[1];
+    return b->code || (b->key == key && b->bad) ? NULL : b;
+}
+PRE_FN static bool pre_ram(gba_t *g, const u32 *o)
+{
+    u32 key = o[0], nw = o[3], a = key & ~3u, ew = (a >> 24) == 2, at = a & (ew ? 0x3FFFFu : 0x7FFFu), sv[256];
+    ablock_t *set = aset(key), *b = pre_way(set, key);
+    if (!b || nw > 256 || !nw || at + nw * 4 > (ew ? 0x40000u : 0x8000u)) return false;
+    u32 *h = (u32 *)(void *)((ew ? g->ewram : g->iwram) + at);
+    memcpy(sv, h, nw * 4);
+    memcpy(h, o + 4, nw * 4);
+    bool ok = pre_make(g, key, set, b, o[1], o[2]);
+    memcpy(h, sv, nw * 4);
+    gba_rmark_host(g->ewram, (const u8 *)h, nw * 4);         // written: the first entry compares
+    if (ok) { b->ahead = 1; prm_made++; }                    // made ahead (xv_miss: another source is no change of the code)
+    return true;
+}
+// One block of the list. false: nothing more to do now. Called in a frame callback: a block of the game can be running, so nothing is
+// evicted here: only while the arena was never full, into a free way of the table.
+PRE_FN bool gba_rom_here(gba_t *g, u32 a);
+PRE_FN bool jita_pre_step(gba_t *g, u32 left)              // left: lines of time
+{
+    if (gba_pre_restart) gba_pre_restart = pre_i = prm_i = 0;
+    if (!gba_pre || g->t_epoch != xl_epoch || evict_pos != RING_END || RING_END - aused < A_ARENA_WORDS / 4 || xl_careful) return false;
+    u32 sig = pre_sig(g) << 28;
+    while (prm_i < gba_prm_n) {                              // RAM code first: it gets the tier
+        const u32 *o = gba_prm + prm_i;
+        if (left < 32 + o[3] / 2 && left < 150) return false;    // a source word takes about half a line
+        prm_i += 4 + o[3];
+        if (!((o[2] ^ sig) >> 28) && pre_ram(g, o)) return true;
+    }
+    while (pre_i < gba_pre_n) {
+        pre_t p = gba_pre[pre_i++];
+        if ((p.r1 ^ sig) >> 28) continue;
+        ablock_t *set = aset(p.k), *b = pre_way(set, p.k);
+        if (!b) continue;
+        if (!gba_rom_here(g, p.k)) { pre_away++; continue; }     // its ROM page is not in memory (9.5 ms)
+        pre_make(g, p.k, set, b, p.r0, p.r1);
+        return true;
+    }
+    return false;
+}
+PRE_FN void jita_pre_log(void)
+{
+    if (gba_pre) TRAPLOG("GBA_XLLIST", "ram=%lu/%lu n=%lu made=%lu away=%lu fail=%lu tier=%lu arena=%lu hits=%lu", (unsigned long)prm_made, (unsigned long)gba_prm_n, (unsigned long)gba_pre_n, (unsigned long)pre_made, (unsigned long)pre_away,
+                         (unsigned long)pre_fail, (unsigned long)tier_used, (unsigned long)aused, (unsigned long)tier_hits);
+}
+__attribute__((section(".late9"), long_call, noinline)) static bool xl_first(gba_t *g, u32 key, ablock_t *b)
+{
+    // T178: also RAM code (was: Game Pak only): an overlay's blocks were made twice in the same frame (NFS Underground 2: 102 of 355)
+    bool ok = (tier_hits < tier_late && gba_xltier && tier_base && !(key & XL_CAREFUL) && !b->smc && xtranslate(g, key, b, 1))
+           || xtranslate(g, key & ~XL_CAREFUL, b, false);
+    if (gba_pre && ok && b->code && !(key & XL_CAREFUL) && !b->smc) pre_note(g, key, b);   // T176
+    return ok;
+}
 // Block for key (pc | thumb), translated when hot; NULL if none can run.
-__attribute__((section(".itcm.text.jita"), target("arm"), noinline))
+__attribute__((section(".itcm.text.jita"), target("thumb"), optimize("Os"), noinline))
 static ablock_t *get_block(gba_t *g, u32 key, bool hot)
 {
     if (SAMP_ON && jita_samp_w != jita_samp_r && gba_xltier && tier_base) samp_promote(g);   // v153c: the sample test first
@@ -6021,7 +8307,9 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
             if (gba_xlnopend || !pend_hot(key)) return NULL;
         }
         u32 w;
-        if (!set[0].code) w = 0;
+        // T116: two keys that are only counted took way 0 from each other and never got hot (NFS Most Wanted: its geometry
+        // code, once per frame each, stayed in the interpreter): an empty way first, then the lower count.
+        if (!set[0].code) w = set[0].key && !set[1].code && (!set[1].key || set[1].hits < set[0].hits);
         else if (!set[1].code) w = 1;
         else w = set[0].mru ? 0 : 1;                             // LRU way
 #ifdef ODSI_DEV
@@ -6047,7 +8335,7 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
         }
         if (b->bad || (!hot && ++b->hits < XL_HOT)) return NULL;
     } else {
-        if (!b->itcm && !b->smc && gba_xltier && tier_base && ++b->hits >= tier_hits) tier_move(g, key, b);   // v153c: block fields first
+        if (!b->itcm && gba_xltier && tier_base && ++b->hits >= tier_hits && !b->smc) tier_move(g, key, b);   // v153c: block fields first
         if (!b->nsrc) return b;                                  // ROM: never changes
 #ifdef ODSI_DEV
         jita_stats.checks++;
@@ -6064,33 +8352,45 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
             u8 *mk = (ew ? gba_rdirty : gba_rdirty_iw) + (o0 >> 8);
             u32 *gn = rpgen + p0;
             if (np == 1) {                                       // v153c: one page (most blocks): no loop
-                if (!*mk) { *mk = 1; (*gn)++; }
+                if (!*mk) *mk = rp_clean(gn);
                 same = *gn == *gw;
             } else
             for (u32 k = 0; k < np; k++) {
-                if (!mk[k]) { mk[k] = 1; gn[k]++; }
+                if (!mk[k]) mk[k] = rp_clean(&gn[k]);
                 if (gn[k] != gw[k]) same = false;
             }
         }
-        if (same && !gba_xlwgcheck) return b;                    // no page written since: unchanged
+        if (same && !gba_xlwgcheck) {                            // no page written since: unchanged
+            if (__builtin_expect(b->smc && !b->itcm && b->hits >= tier_hits && gba_xltier && tier_base, 0)) tier_move(g, key, b);   // T95: patched code, this variant is hot
+            return b;
+        }
 #ifdef ODSI_DEV
         smc_full++; smc_words += nw; if (!wg) smc_nowg++;        // full source compare (cost: nw words, both copies)
 #endif
         const u32 *src = (const u32 *)((uintptr_t)src_ptr(g, pc0, &maxb) & ~(uintptr_t)3);
         const u32 *cp = b->src;
         u32 i = 0;
+        const bool vm = !(key & 1) && (cp[nw + 3] | cp[nw + 4]);   // T214: v142: equal but for this copy's masked immediates: one compare (was: this one, then vimm_cmp in xv_miss)
+        if (vm) d = vimm_cmp(src, cp, nw);
+        else {
         for (; i + 4 <= nw; i += 4)                              // 4 words per step (ldm pairs)
             d |= (src[i] ^ cp[i]) | (src[i + 1] ^ cp[i + 1]) | (src[i + 2] ^ cp[i + 2]) | (src[i + 3] ^ cp[i + 3]);
         for (; i < nw; i++) d |= src[i] ^ cp[i];
+        }
 #ifdef ODSI_DEV
         if (same && d) xl_wg_bad++;                              // XLWGCHECK: a write path without a mark
 #endif
         if (!d) {
-            if (wg) for (u32 k = 0; k < np; k++) gw[k] = rpgen[p0 + k];   // checked now: current generations
+            if (wg) { for (u32 k = 0; k < np; k++) gw[k] = rpgen[p0 + k]; gw_code(b, gw, np); }   // checked now: current generations
+            if (vm) goto patched;
             return b;
         }
         int m = xv_miss(b, src, pc0, p0);                        // source changed (NWRAM: rare path)
-        if (m > 0) return b;                                     // a saved translation of this source
+        if (m > 0) {                                             // a saved translation of this source
+        patched:
+            if (!b->itcm && ++b->hits >= tier_hits && gba_xltier && tier_base) tier_move(g, key, b);   // T95
+            return b;
+        }
         if (m < 0) return NULL;                                  // keeps changing: the interpreter
 #ifdef ODSI_DEV
         rt_note(key, nw);
@@ -6102,7 +8402,7 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
     ensure_room();
     g->phase = GBA_PH_TRANSL;
     xl_careful = (key & XL_CAREFUL) != 0;
-    bool ok = xtranslate(g, key & ~XL_CAREFUL, b, false);
+    bool ok = xl_first(g, key, b);
     g->phase = GBA_PH_XL;
 #ifdef ODSI_DEV
     u32 cold = cpuGetTiming() - t0;
@@ -6129,10 +8429,26 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
     return b->code ? b : NULL;
 }
 
+// T103: a page generation's low byte wrapped: no link stays (a block gets links again after get_block checked it).
+__attribute__((noinline, section(".late9"))) static void links_drop(void)
+{
+    rp_wrapped = false;
+    for (u32 i = 0; i < nslots; i++) {
+        u32 *e = slot_list[i];
+        if (!e) continue;
+        u32 *sl = (u32 *)((uintptr_t)e & ~(uintptr_t)3);
+        if ((uintptr_t)e & 2) tier_edge(sl, NULL);
+        *sl = (u32)(uintptr_t)(((uintptr_t)e & 1) ? atx_exit : tx_exit);
+    }
+    nslots = 0; slot_nfree = 0; slot_nocache = false;
+    dtab_clear(); dtab_a_clear();
+    if (!gba_xlnoxlink) dtab_x_clear();
+}
+
 // After a dynamic exit that missed its table (cold: once per new target).
 // v100: ARM target (atx_dyn; v146b: also a Thumb BX to ARM) -> dtab_a;
 // v146b: ARM BX to Thumb -> dtab.
-__attribute__((noinline, cold)) static void xl_dyn_fill(gba_t *g, u32 pc, u32 t, ablock_t *b, u32 dyn)
+GBA_NWT2 static void xl_dyn_fill(gba_t *g, u32 pc, u32 t, ablock_t *b, u32 dyn)
 {
     if (!b->lent || g->on_trace || gba_xlnolink) return;
 #ifdef ODSI_DEV
@@ -6140,7 +8456,7 @@ __attribute__((noinline, cold)) static void xl_dyn_fill(gba_t *g, u32 pc, u32 t,
 #endif
     if ((dyn == 2 || (!gba_xlnoxlink && dyn == 6)) && !t && !b->fixed && pc != m4a_o && pc != m4a_o + 8
 #ifndef ODSI_RNOTDEF
-        && !(dyn == 6 && gba_xltier && tier_base && !b->itcm && !b->smc && !gba_xlxtall)   // v149n: as dtab_x
+        && !((dyn == 6 || pc >> 24 >= 8) && gba_xltier && tier_base && !b->itcm && !b->smc && !gba_xlxtall && tier_hits < tier_late)   /* T105: as xl_link */    // v149n: as dtab_x
 #endif
        ) {
 #ifdef ODSI_DEV
@@ -6150,7 +8466,7 @@ __attribute__((noinline, cold)) static void xl_dyn_fill(gba_t *g, u32 pc, u32 t,
     }
     else if (dyn == 4 && t && !gba_xlnoxlink && !gba_xlnofill4
 #ifndef ODSI_RNOTDEF
-             && !(gba_xltier && tier_base && !b->itcm && !b->smc && !gba_xlxtall)   // v149n: as v126: only a block that
+             && !(gba_xltier && tier_base && !b->itcm && !b->smc && !gba_xlxtall && tier_hits < tier_late)   // v149n: as v126: only a block that
 #endif                                                                             // cannot move (else no hits: no tier)
             ) dtab_x_put(pc, b->lent);                                    // v148u: own table
 }
@@ -6191,16 +8507,103 @@ __attribute__((optimize("Os"))) GBA_M4AFAST static bool m4a_try(gba_t *g, u32 *p
     return true;
 }
 
+
+#if defined(ARM9) && !defined(ODSI_DEV)
+// T112: the common case of xlate_enter's loop after an event: IRQ handler block, IRQ return, the interrupted code, the next
+// event. One pass took ~200 instructions there and ~90 in get_block (state on the stack, tests for rare cases). Only a block
+// that is in the tier and whose pages did not change; everything else goes back: 0: to the loop's top (state in *s), 1: a run
+// of s->b ended in another way than a taken branch without a link slot (s->npc): to the code after the run; 2: the event
+// needs gba_run.
+typedef struct { u32 pc, t, tn, tx, avail, iret; ablock_t *b; u32 npc; } xf_t;
+__attribute__((section(".itcm.text.jita"), target("arm"), noinline, optimize("O2")))
+static u32 xl_fast(gba_t *g, xf_t *s)
+{
+    extern u8 *gba_rdirty, *gba_rdirty_iw; extern u32 gba_wait_pc;
+    u32 gba_xl_event(gba_t *g, u32 *ppc, u32 n, u32 x, bool due);
+    u32 pc = s->pc, t = s->t, tn = 0, tx = 0, avail = s->avail, iret = 1, ret;
+    for (;;) {
+        u32 r = pc >> 24;
+        ret = 0;
+        if (r > 0xD || !((0x3F0Cu >> r) & 1)) break;
+        if (r == 3 && !t && gba_xlm4a && jita_m4a_on && m4a_word(g, pc)) break;
+        u32 key = pc | t;                                         // T214: no test for SWI 4 / 5 at iret: no block starts at a SWI (b->code 0)
+        ablock_t *b = aset(key);
+        if (b->key == key) b->mru = 0;
+        else { if (b[1].key != key) break; b->mru = 1; b++; }
+        if (!b->code || !b->itcm || rp_wrapped || (SAMP_ON && jita_samp_w != jita_samp_r)) break;
+        u32 ns = b->nsrc;
+        if (ns) {
+            u32 m = r == 2 ? 0x3FFFFu : 0x7FFFu, o0 = pc & m, o1 = o0 + ns - 1, p = o0 >> 8;
+            s32 k = (s32)((o1 >> 8) - p);
+            if (!rm_ok || o1 > m || k > 2) break;
+            const u32 *gw = b->src + (ns + (pc & 2) + 3) / 4;
+            u8 *mk = (r == 2 ? gba_rdirty : gba_rdirty_iw) + p;
+            u32 *gn = rpgen + p + (r == 2 ? 0 : GBA_EWRAM_SIZE >> 8);
+            do { if (!*mk || *gn != *gw) break; mk++; gn++; gw++; } while (--k >= 0);
+            if (k >= 0) break;
+        }
+        s32 slim = (s32)(avail - tn - tx) - 1;
+        if (slim > (s32)CAP) slim = (s32)CAP;
+        if (slim < -16384) slim = -16384;
+        if (XL_BIAS) { g->jit_dyn_lim = 0xFFFF0000u; g->jit_dyn_n = (u32)~slim << 16; }
+        else g->jit_dyn_lim = (u32)slim << 16;
+        g->xl_seq = 0; g->xl_slot = 0;
+        g->pf_live = b->pflive;
+        g->mem_writes += b->store;                                // T140: before the run (b's line leaves the D-cache in it)
+        g->xl_lo = pc & ~3u; g->xl_hi = pc + ns;
+        g->xl_used = tn + tx + (XL_BIAS ? (u32)slim + 1 : 0);
+        xl_avail = avail;
+        evl_set(g);
+        u32 npc;
+        if (b->fixed) { tentry_fn te = (tentry_fn)(uintptr_t)tx_entry; npc = te(g, b->code); }
+        else { ablock_fn fn = (ablock_fn)(uintptr_t)b->code; npc = fn(g); }
+        u32 n = XL_CNT(g->jit_dyn_n) + (XL_BIAS ? g->xl_used - tn - tx : 0);
+        // T141: tag 2 (a dynamic ARM jump) with nothing to fill: the IRQ return (0x138, never in the table: every return came
+        // here: ~300 per frame in ISS, Sword of Mana, Colin) or a target that is in dtab_a (its linked entry found the event due).
+        const u32 sl = g->xl_slot;
+        if ((npc & 1) || g->xl_seq || !n || (sl && (sl != 2 || (npc != 0x138 && !dtab_a_has(npc))))) { s->b = b; s->npc = npc; ret = 1; break; }
+        avail -= xl_avcut; xl_avcut = 0;
+        tn += n;
+        pc = npc; t = (g->cpsr >> 5) & 1;
+        if (pc == 0x138 && !t) {
+            u32 c = xl_irq_ret(g, (s32)avail - (s32)(tn + tx), &s->npc);
+            ret = 0;
+            if (!c) { iret = 1; break; }
+            tn += 2; tx += c;
+            pc = iret = s->npc; t = (g->cpsr >> 5) & 1;
+            if (!((!(g->cpsr & 0x80) && (IO16(g, 0x208) & 1) && (IO16(g, 0x200) & IO16(g, 0x202) & 0x3FFF)) || pc == gba_wait_pc)) continue;
+        } else if (tn + tx < avail) continue;
+        s->pc = pc;
+        u32 a = gba_xl_event(g, &s->pc, tn, tx, true);
+        tn = tx = 0;
+        pc = s->pc; t = (g->cpsr >> 5) & 1;
+        if (!a) { ret = 2; break; }
+        avail = a; iret = 1; g->xl_seq = 0;
+    }
+    s->pc = pc; s->t = t; s->tn = tn; s->tx = tx; s->avail = avail; s->iret = iret;
+    return ret;
+}
+#endif
+
+// T175: translated code and stubs contain the costs of 0x08 / 0x09 only (code and data there; 0x0A-0x0D: the interpreter or a table
+// read at run time). A WAITCNT write that changes only the other areas keeps them: games set WS2 for the EEPROM chip and back (some 30
+// games: Need for Speed, Doom 2, Colin, Prince of Persia): two flushes, every block translated again.
+static u32 ws0_sig(const gba_t *g) { return g->tn16[8] | (u32)g->ts16[8] << 4 | (u32)g->tn32[8] << 8 | (u32)g->ts32[8] << 16 | (u32)g->pf_en << 24; }
+static u32 xl_ws0;
+__attribute__((long_call, noinline)) static void epoch_new(gba_t *g)
+{
+    xl_epoch = g->t_epoch;
+    if (ws0_sig(g) == xl_ws0 && !ws12_dep) return;
+    xl_ws0 = ws0_sig(g); ws12_dep = false;
+    stubs_rebuild(g);
+    arena_reset();
+}
 __attribute__((section(".itcm.text.jita"), target("arm"), noinline))
 static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *x_out)
 {
     u32 tn = 0, tx = 0, t = key & 1, pc = key & ~1u;
     u8 ph_in = g->phase;
-    if (__builtin_expect(g->t_epoch != xl_epoch, 0)) {          // WAITCNT changed: costs are in the code
-        xl_epoch = g->t_epoch;
-        stubs_rebuild(g);
-        arena_reset();
-    }
+    if (__builtin_expect(g->t_epoch != xl_epoch, 0)) epoch_new(g);   // WAITCNT changed: costs are in the code
     g->phase = GBA_PH_XL;
 #ifdef XL_PROF
     u32 ta = cpuGetTiming();
@@ -6230,7 +8633,10 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 #define XE(k) ((void)0)
 #define N0(k) ((void)0)
 #endif
+    extern u8 xl_moved; u32 gba_xl_event(gba_t *g, u32 *ppc, u32 n, u32 x, bool due);
+    xl_moved = 0;
     int chain;
+    ablock_t *b; u32 npc;
     u32 iret = 1;                                                 // v153a: pc after the last IRQ return here (1: none)
     for (chain = 0; chain < 64; chain++) {
         if (__builtin_expect(pc == 0x138, 0) && !t && !gba_xlirqret_old && !g->on_trace && left > tn + 0x10000) {
@@ -6240,7 +8646,8 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
                 pc = np; t = (g->cpsr >> 5) & 1;
                 iret = pc;                                        // v153a: a waiting SWI may follow
                 dyn = 0; link_slot = NULL; link_pcw = NULL; link_arm = false; link_seq = false;
-                if (!(g->cpsr & 0x80) && (IO16(g, 0x208) & 1) && (IO16(g, 0x200) & IO16(g, 0x202) & 0x3FFF)) { chain++; break; }
+                if (!(g->cpsr & 0x80) && (IO16(g, 0x208) & 1) && (IO16(g, 0x200) & IO16(g, 0x202) & 0x3FFF)) goto event;
+                if (pc == gba_wait_pc) goto event;           // T93: a known wait loop: gba_xl_event skips on (T107; was: gba_run)
                 continue;
             }
         }
@@ -6257,10 +8664,12 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
             u32 op = xl_op16(g, pc);
             if (op == 0xDF04 || op == 0xDF05) { swop = op; if (!(gba_t24_off & 2)) goto swi_wait; }
         }
+        // T105: the event first: the block after it is looked up then (was: get_block, event, get_block).
+        if (chain && !g->xl_seq && tn + tx >= avail && left > tn + 0x10000) { XE(3); goto event; }
         u32 ev0 = jita_stats.flushes;
         bool hot = chain == 0;
         if (__builtin_expect(pc == apc_pc, 0) && !t) { hot = true; gba_xl_apck = pc; }   // T14
-        ablock_t *b = get_block(g, pc | t, hot);
+        b = get_block(g, pc | t, hot);
         if (jita_stats.flushes != ev0) link_slot = NULL;           // code was evicted: the slot may be gone
 #ifdef ODSI_DEV
         if (!b) { ablock_t *e = afind(pc | t); xw_note(pc | t, (e && e->bad) ? 2 + e->bad : 1); }
@@ -6283,6 +8692,9 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
             // interpreter would run it next. No event point comes before it (a taken arrival
             // with the event due stopped above; the caller's due check follows it, xl_seq 0).
             if (swop) goto swi_wait;                                 // T24 off (bit 2): here, after get_block
+#if defined(ARM9) && !defined(ODSI_DEV)
+            if (left > 0x40000000u) { u32 gba_xl_swi(gba_t *g, u32 pc, u32 *tn, u32 *tx); swop = gba_xl_swi(g, pc, &tn, &tx); if (swop) goto swi_wait; }   // T110
+#endif
             XE(2); break;
         }
         u32 used = tn + tx;
@@ -6293,7 +8705,7 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
         // straight-line parts do not check the cycle limit (M3): keep that much room under a
         // finite instruction cap (frame runs: left = 0x7FFFFFFF), plus the caller's branch.
         if (left <= tn + 0x10000) { XE(3); break; }
-        if (chain && !g->xl_seq && used >= avail) { XE(3); break; }
+        if (chain && !g->xl_seq && used >= avail) { XE(3); goto event; }
         s32 slim = (s32)avail - (s32)used - 1;
         if ((s32)(left - tn - 1) < slim) slim = (s32)(left - tn - 1);
         if (slim > (s32)CAP) slim = (s32)CAP;
@@ -6326,9 +8738,9 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 #endif
             break;
         }
-        g->jit_dyn_lim = lim << 16;                         // M3: due checks (lim - used < 0: due); lim may be < 0
+        if (XL_BIAS) { g->jit_dyn_lim = 0xFFFF0000u; g->jit_dyn_n = ~lim << 16; }
+        else g->jit_dyn_lim = lim << 16;                         // M3: due checks (lim - used < 0: due); lim may be < 0
         g->xl_seq = 0;
-        u32 npc;
 #ifdef XL_PROF
         u32 tb = cpuGetTiming();
 #endif
@@ -6357,11 +8769,12 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 #ifdef ODSI_TDEFSEQ
                 link_seq &&
 #endif
-                (u32)((const u32 *)link_slot - tier_base) < tier_words) { }
+                (tier_hits < tier_late || (u32)((const u32 *)link_slot - tier_base) < tier_words || IN_POOL(link_slot))) { }
             else
 #endif
             xl_link(b, pc, t, link_slot, link_pcw, link_arm, link_seq);
         }
+        if (__builtin_expect(rp_wrapped, 0)) links_drop();
         if (__builtin_expect(dyn, 0)) xl_dyn_fill(g, pc, t, b, dyn);   // v100 / v146b: dtab_a / dtab (cold)
         dyn = 0;
         link_slot = NULL; link_pcw = NULL; link_arm = false; link_seq = false;
@@ -6383,7 +8796,10 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
             g->xvj_end = (u32)(uintptr_t)(xvj_buf + 3 * XVJ_N - 3);
         }
 #endif
-        g->xl_used = tn + tx;
+        g->mem_writes += b->store;                               // T140: before the run (a miss at the first instruction counts too: harmless)
+        g->xl_used = tn + tx + (XL_BIAS ? lim + 1 : 0);
+        xl_avail = avail;
+        xl_evl_set(g);
         if (b->fixed) {
             tentry_fn te = (tentry_fn)(uintptr_t)tx_entry;
             asm volatile("" : "+r"(te));                         // indirect call (ARM)
@@ -6393,7 +8809,11 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
             asm volatile("" : "+r"(f));
             npc = f(g);
         }
+#if defined(ARM9) && !defined(ODSI_DEV)
+    ran:
+#endif
         g->phase = GBA_PH_XL;
+        if (__builtin_expect(xl_avcut, 0)) { avail -= xl_avcut; xl_avcut = 0; }   // T105: a store moved the next event
 #ifdef ODSI_DEV
         { u32 i = xring_i++ & 31; xring[i].key = pc | t; xring[i].npc = npc; xring[i].cpsr = g->cpsr; xring[i].slot = g->xl_slot; xring[i].f = g->frames; xring[i].ht = xl_hit_t; xring[i].ha = xl_hit_a; xl_hit_t = xl_hit_a = 0; }
 #endif
@@ -6429,6 +8849,8 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 #endif
             && g->xl_apcx == npc) apc_pc = npc;
         u32 v = g->jit_dyn_n, n = v & 0xFFFF;
+        if (XL_BIAS) v = n = XL_CNT(v) + g->xl_used - tn - tx;
+        else if (ONE_CNT) { n += v >> 16; v = n; }                    // T99: all cycles (>= the instructions; 0: the first one missed)
 #ifdef ODSI_DEV
         if (gba_xlverify && n && g->frames >= gba_xlverify) {
             u32 pr[16], p_nzcv = g->nzcv, p_cpsr = g->cpsr; u8 p_pfc = g->pf_c, p_ns = g->t_nseq;
@@ -6504,18 +8926,33 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
                         (unsigned long)avail, (unsigned long)left, b->maxc, (unsigned long)(g->jit_dyn_lim >> 16), chain);
         }
 #endif
-        if (b->store) g->mem_writes++;
 #ifdef XL_PROF
         jita_stats.runs++;
         b->runs++; b->insns += n;
 #endif
         pc = npc;
-        if (cstop) { XE(9); chain++; break; }                     // DEV xe_n[9]: chain ends at a CPSR change
+        if (cstop) { XE(9); goto event; }                         // DEV xe_n[9]: chain ends at a CPSR change
         // v90: the block left at an instruction that missed (memory / I/O the
         // native path refused). A block entered there would miss again at
         // its first instruction (n = 0): go to the interpreter now.
 #ifdef ODSI_DEV
         if (g->xl_seq == 2 && !gba_xlmissretry) { static int shown; if (xe_n[5] > 100000 && shown++ < 12) TRAPLOG("GBA_XL_MISSAT", "pc=%08lx r0=%08lx r1=%08lx r2=%08lx r3=%08lx r4=%08lx", (unsigned long)pc, (unsigned long)g->r[0], (unsigned long)g->r[1], (unsigned long)g->r[2], (unsigned long)g->r[3], (unsigned long)g->r[4]); }
+#endif
+#if defined(ARM9) && !defined(ODSI_DEV)
+        if (g->xl_seq == 2 && left > 0x40000000u) {              // T212: a DMA start by STMIA: done here, then on in native code
+            extern u32 xl_iodue;
+            u32 xl_due(gba_t *g, u32 *ppc, u32 n, u32 x) __attribute__((long_call)), gba_xl_stm(gba_t *g, u32 pc, u32 t, u32 n, u32 x), k;
+            if (xl_iodue && (k = xl_due(g, &pc, tn, tx)) != 0) { // T214: 1, 2: the instruction is done; ~0: only the sync
+                tn = tx = 0; xl_moved = 1; t = (g->cpsr >> 5) & 1;
+                g->xl_seq = 1;
+                if (k == 2) { chain++; break; }
+                if (k == 1) goto event;
+                avail = g->next_event - g->tick_pending - g->ins_pending; iret = 1;
+                link_slot = NULL; link_pcw = NULL; link_arm = false; link_seq = false; dyn = 0; continue;
+            }
+            k = gba_xl_stm(g, pc, t, tn, tx);
+            if (k) { tn += 1; tx += k - 1; pc += t ? 2 : 4; g->xl_seq = 1; link_slot = NULL; link_pcw = NULL; link_arm = false; link_seq = false; dyn = 0; continue; }
+        }
 #endif
         if (g->xl_seq == 2 && !gba_xlmissretry) { XE(5); N0(pc | 0x80000000u); chain++; break; }
         continue;
@@ -6524,8 +8961,26 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
         pc = gba_xl_swiwait(g, pc, swop, &x);                    // sets brk: the chain stops
         tn += 1; tx += x;
         g->xl_seq = 0;
-        chain++;
-        break;
+    }
+    event: {                                                      // T100: the event point here, then the next block
+        if (left < 0x40000000 || g->on_trace) { chain++; break; }
+        u32 a = gba_xl_event(g, &pc, tn, tx, !g->xl_seq);
+        tn = tx = 0; xl_moved = 1;
+        t = (g->cpsr >> 5) & 1;
+        if (!a) { chain++; break; }
+        avail = a; iret = 1; apc_pc = 1; dyn = 0;
+        link_slot = NULL; link_pcw = NULL; link_arm = false; link_seq = false;
+        g->xl_seq = 0;                                            // as after a taken exit (the mixer does not set it)
+#if defined(ARM9) && !defined(ODSI_DEV)
+        {
+            xf_t s; s.pc = pc; s.t = t; s.avail = a;
+            u32 k = xl_fast(g, &s);
+            pc = s.pc; t = s.t; tn = s.tn; tx = s.tx; avail = s.avail; iret = s.iret;
+            if (k == 2) { chain++; break; }
+            if (k) { b = s.b; npc = s.npc; goto ran; }
+        }
+#endif
+        continue;
     }
     }
 #ifdef ODSI_DEV
@@ -6779,28 +9234,29 @@ __attribute__((long_call, noinline)) static void stubs_rebuild(gba_t *g)
     emit_stubs();
     if (gba_xlstubmain) ovf = true;                          // test: the stubs-in-main-RAM fallback
     tx_itcm = false;
-    if (!ovf && cn + 40 < climit && !gba_xltxarena) {        // the shared Thumb entry/exit too (21 words)
+    tx_pad = 0;
+    // T81 (Astra #1562, after astra_t63/firstgen3.py tx_pad): the FIQ copy left ITCM (+30 words of room):
+    // +30 here keeps every game's tight / tx_pad choice, so the arena offsets stay as before.
+    bool tight = cn + 70 >= climit;
+    // emit_tx adds three words only for the optional Thumb-to-ARM link.
+    // climit already reserves the final eight words. E checks each write.
+    bool return_link = !gba_xlnoxlink && !gba_xlnoxla && !gba_xlnodyna && !gba_xlnoalink;
+    u32 need_tx = return_link ? 26 : 23;
+    if (!ovf && cn + need_tx <= climit && !gba_xltxarena && (!tight || gba_tx_room_old != 1)) {
         u32 cap = e_cap;
         e_cap = 4096;                                        // past the per-block cap (E() stops there)
         u32 cn0 = cn, nl0 = nlit;
         emit_tx();
         e_cap = cap;
         tx_itcm = !ovf;
+        if (tx_itcm && tight && !gba_tx_room_old) {
+            tx_pad = cn - cn0;
+            if (return_link && !gba_xlink_inline && tx_pad >= 3) tx_pad -= 3;
+        }
         if (ovf) { cn = cn0; nlit = nl0; ovf = false; }      // v146d: no room for tx: it goes to the arena, the stubs stay
     }
-    itcm_stub_end = ovf ? 0 : cn;
-#ifndef XLB_HOST
-    // A branch out of this image would also shift its destination by
-    // XL_ITCM_MIRROR. Be conservative even if a literal resembles a
-    // branch. The current helpers have no immediate BLX instructions.
-    mirror_safe = itcm_stub_end != 0;
-    for (u32 i = 0; i < itcm_stub_end; i++) {
-        u32 op = itcm_base[i];
-        if ((op & 0x0E000000u) != 0x0A000000u) continue;
-        u32 dst = i + 2 + (u32)((s32)(op << 8) >> 8);
-        if ((op >> 28) == 15 || dst >= itcm_stub_end) { mirror_safe = false; break; }
-    }
-#endif
+    itcm_stub_end = itcm_stub0 = ovf ? 0 : cn;
+    mirror_check();
     static bool map_logged;             // stub entry offsets (bytes from the stub base), once per boot: pc buckets -> stub kinds
     if (!ovf && !map_logged) {
         map_logged = true;
@@ -6856,10 +9312,18 @@ __attribute__((target("arm"), noinline)) void jita_mirror(bool begin)
         mirror_on = false;
     }
     leaveCriticalSection(old);
+    if (begin && mirror_on) { if (!pool_n) pool_set(); }     // T146: arena_reset came before the mirror
+    else if (begin) { pool_flush(); pool_n = 0; }            // no mirror: no pool
     if (begin) TRAPLOG("GBA_TIER", "itcm_mirror=%u", (unsigned)mirror_on);
 }
 #endif
 
+__attribute__((section(".late9"))) void jita_mem_early(void)   // T195: the tier's memory map, before gba_mem_alloc places the VRAM copy
+{
+#ifndef XLB_HOST
+    if (gba_xltier) tier_init();
+#endif
+}
 bool jita_init(gba_t *g)
 {
 #ifndef XLB_HOST
@@ -6868,6 +9332,7 @@ bool jita_init(gba_t *g)
     gba_bus_resolve = xl_site_pc;
     g->bus_site = 0;
     memset(exit_pc, 0, sizeof(exit_pc)); memset(exit_n, 0, sizeof(exit_n));
+    memset(&qs, 0, sizeof(qs));                               // T144
     m4a_o = 0;                                                // a new run: no known mixer loop
     jita_m4a_on = 1;
     jita_m4a_found = 0;
@@ -6875,8 +9340,8 @@ bool jita_init(gba_t *g)
 #ifndef XLB_HOST
     if (gba_xltier) tier_init();
 #endif
-    if (!gba_xltierhits) gba_xltierhits = tier_end == TIER_END_A ? 32 : TIER_HITS;   // v150f: 32 with the 640 KB tier (a9lib -2.1 %)
-    tier_hits = gba_xltierhits;                                // v150i: per run
+    if (!gba_xltierhits) gba_xltierhits = tier_end > TIER_END ? 32 : TIER_HITS;   // v150f: 32 with the 640 KB tier (a9lib -2.1 %)
+    tier_late = gba_xltierhits; tier_hits = 4; // v150i: per run
     if (!arena || !atab) jita_alloc();
     if (!arena || !atab) return false;
     jita_arena_lo = arena; jita_arena_hi = arena + A_ARENA_WORDS;
@@ -6884,13 +9349,13 @@ bool jita_init(gba_t *g)
     memset(&jita_stats, 0, sizeof(jita_stats));
     xg = g;
     if (!itcm_base) {
-        u32 lo = ((u32)(uintptr_t)__itcm_end + 31) & ~31u, hi = 0x01008000;
+        u32 lo = ((u32)(uintptr_t)__itcm_end + 31) & ~31u, hi = DTAB_A_AT;
         if (lo < hi && hi - lo >= 1024) { itcm_base = (u32 *)(uintptr_t)lo; itcm_words = (hi - lo) / 4; }
     }
     stubs_rebuild(g);                                         // costs from this run's WAITCNT
-    xl_epoch = g->t_epoch;
-    jita_stats.itcm_free = (itcm_words - itcm_stub_end) * 4;
+    xl_epoch = g->t_epoch; xl_ws0 = ws0_sig(g); ws12_dep = false;
     arena_reset();
+    jita_stats.itcm_free = (itcm_words - itcm_stub_end) * 4;
     jita_stats.flushes = 0;
     g->jit_arm = xlate_enter;
     gba_xl_has = xl_has;

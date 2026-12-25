@@ -403,7 +403,7 @@ shows a gain), rerun the melonDS gate on the default build, commit, merge.
 - Mac reference: `src/tools/gbaprobe/gbaprobe rom frames` (env KEYS, MEMHASH=1,
   MH2LO/MH2HI, IWDUMP/EWDUMP + *FILE, TRACE_FRAME/TRACE_N (pc op cycle), TRACEW).
   `src/tools/keys2host.py` converts DSi KEYS scripts.
-- DSi (real, 192.168.100.34): `src/tools/lzbench.sh label <crc>` (Lazarus,
+- DSi (real, 192.168.1.3): `src/tools/lzbench.sh label <crc>` (Lazarus,
   ref bf3c8c5c since the event model fix; was 697b1c60), `src/tools/frbench.sh label` (FireRed, Mac ref d0a0b533; was 897eaf76),
   `EXTRA="..."` adds autorun lines. `src/tools/opendsi.py` (push/pull/ls/reboot/logs).
   Autorun commands (DEV): KEYS, GBAPROBE n path, MEMHASH, MEMHASH2 lo hi,

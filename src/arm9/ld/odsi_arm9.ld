@@ -115,7 +115,7 @@ SECTIONS
         . = ALIGN(32); __hm_12 = .; *(.text.rom_thumb) . = MAX(., __hm_12 + 0xa0);
         . = ALIGN(32); __hm_13 = .; *(.text.slots_evict) . = MAX(., __hm_13 + 0x100);
         . = ALIGN(32); __hm_14 = .; *(.text.bad_gen) . = MAX(., __hm_14 + 0x80);
-        . = ALIGN(32); __hm_15 = .; *(.text.xl_timer_ctl) . = MAX(., __hm_15 + 0x180);
+        . = ALIGN(32); __hm_15 = .; *(.text.xl_timer_ctl) . = MAX(., __hm_15 + 0x200);
         . = ALIGN(32); __hm_16 = .; *(.text.reach) . = MAX(., __hm_16 + 0xe0);
         . = ALIGN(32); __hm_17 = .; *(.text.cart_read16) . = MAX(., __hm_17 + 0xc0);
         . = ALIGN(32); __hm_18 = .; *(.text.plain_span) . = MAX(., __hm_18 + 0x160);
@@ -224,10 +224,16 @@ SECTIONS
            before it, and all after it moves by exactly 4 KB (same cache sets). */
         /* v152e: the NDS boot stub (copied into ITCM before it runs: nds_loader.c;
            before the cold pad: it does not move the cold area) */
+        /* T62: rare main-RAM code placed here: the cold pad below absorbs its size,
+           so no other main-RAM code moves */
+        *(.late9 .late9.*)
+        . = ALIGN(4);
         __boot9_lo = .;
         KEEP(*(.boot9))
         . = ALIGN(4);
         __boot9_hi = .;
+        /* T72c. New run builder uses the existing space before the cold area. */
+        *(.linepad .linepad.*)
         /* v152e: the cold area (and the main-RAM veneers after .coldtail) at the v152a I-cache
            sets (address mod 2 KB): code growth before it does not move the veneers' sets. */
         __cold_pad = (0x4d8 - ABSOLUTE(.)) & 0x7FF; . = . + __cold_pad;
@@ -236,6 +242,11 @@ SECTIONS
         . = ALIGN(4);
         __cold_end = .;
         . = __cold_start + 0x1000;
+        /* T70: rare frontend code and data after the fixed cold area: only .rodata (2 KB aligned)
+           and what follows it can move, by whole 2 KB (same cache sets). */
+        *source/gba_video.c.o(.late9x)
+        . = MAX(., __cold_start + 0x1918);
+        *(.late9x .late9x.*)
     } >ewram :main = 0xff
     ASSERT(__cold_end <= __cold_start + 0x1000, "OpenDSi: .coldtail is over 4 KB (raise the area by 4 KB)")
 
@@ -252,7 +263,9 @@ SECTIONS
        (v148f: +0xB0 here cost 1.3 % in exact mode, layoutcheck did not see it). */
     .rodata ALIGN(2048) :
     {
-        . = . + 1136;   /* v148k: core tables on the v148e cache sets (A/B: v148h placement -1 %) */
+        __pad0 = .;
+        KEEP(*(.padcode .padcode.*))            /* T220: rare code in the filler: nothing else moves (also not the linker's jump stubs) */
+        . = __pad0 + 1136;   /* v148k: core tables on the v148e cache sets (A/B: v148h placement -1 %) */
         __rodata_hot = ABSOLUTE(.);
         *gbacore/*.c.o(.rodata .rodata.*)
         *source/xlate.c.o(.rodata .rodata.*)
@@ -380,6 +393,16 @@ SECTIONS
        cached; a main-RAM I-cache miss costs ~93 cycles, NWRAM ~40). Its
        load copy follows .data, before the BSS (crt0 clears the BSS);
        nwcode_init copies it at the start of main. */
+    /* T96: the GBA IWRAM (32 KB) at the start of WRAM-C: its own MPU region (user access: LDRT / STRT), and
+       host - 0x03000000 = 0x00E00000 is an ARM immediate. The code after it keeps its cache sets (+32 KB). */
+    .nwiw (NOLOAD) :
+    {
+        __nwiw_start = ABSOLUTE(.);
+        *(.nwiw)
+        . = 0x8000;
+    } >nwram :NONE
+    ASSERT(__nwiw_start == 0x03000000, "IWRAM copy moved")
+
     .nwram :
     {
         __nwram_start = ABSOLUTE(.);
@@ -397,7 +420,7 @@ SECTIONS
         . = ALIGN(32); __nw_10 = .; *(.nwram.text.xl_cpsr_changed) . = MAX(., __nw_10 + 0xa0);
         . = ALIGN(32); __nw_11 = .; *(.nwram.text.xv_save) . = MAX(., __nw_11 + 0xe0);
         . = ALIGN(32); __nw_12 = .; *(.nwram.text.xl_io_high) . = MAX(., __nw_12 + 0xc0);
-        . = ALIGN(32); __nw_13 = .; *(.nwram.text.scan) . = MAX(., __nw_13 + 0xc40);
+        . = ALIGN(32); __nw_13 = .; *(.nwram.text.scan) . = MAX(., __nw_13 + 0xcc0);
         . = ALIGN(32); __nw_14 = .; *(.nwram.text.xv_find) . = MAX(., __nw_14 + 0x160);
         . = ALIGN(32); __nw_15 = .; *(.nwram.text.xv_miss) . = MAX(., __nw_15 + 0x2e0);
         . = ALIGN(32); __nw_16 = .; *(.nwram.text.xl_save_gate_ld) . = MAX(., __nw_16 + 0x160);
@@ -405,7 +428,7 @@ SECTIONS
         . = ALIGN(32); __nw_18 = .; *(.nwram.text.xtranslate) . = MAX(., __nw_18 + 0x2fc0);
         . = ALIGN(32); __nw_19 = .; *(.nwram.text.samp_promote) . = MAX(., __nw_19 + 0x120);
         . = ALIGN(32); __nw_20 = .; *(.nwram.text.xl_save_gate) . = MAX(., __nw_20 + 0x1c0);
-        . = ALIGN(32); __nw_21 = .; *(.nwram.text.gba_xl_io) . = MAX(., __nw_21 + 0x8c0);
+        . = ALIGN(32); __nw_21 = .; *(.nwram.text.gba_xl_io) *(.nwram.text.rs_irq) . = MAX(., __nw_21 + 0x8c0);
         . = ALIGN(32); __nw_22 = .; *(.nwram.text.jita_smc_sweep) . = MAX(., __nw_22 + 0xe0);
         . = ALIGN(32); __nw_23 = .; *(.nwram.text.io_notify) . = MAX(., __nw_23 + 0x120);
         . = ALIGN(32); __nw_24 = .; *(.nwram.text.lnlog_hbpal) . = MAX(., __nw_24 + 0xc0);
@@ -416,7 +439,7 @@ SECTIONS
         . = ALIGN(32); __nw_29 = .; *(.nwram.text.gba_obs_dist) . = MAX(., __nw_29 + 0x240);
         . = ALIGN(32); __nw_30 = .; *(.nwram.text.gba_vbl_dist) . = MAX(., __nw_30 + 0xa0);
         . = ALIGN(32); __nw_31 = .; *(.nwram.text.gba_vcnt_dist) . = MAX(., __nw_31 + 0x180);
-        . = ALIGN(32); __nw_32 = .; *(.nwram.text.io_write16) . = MAX(., __nw_32 + 0x980);
+        . = ALIGN(32); __nw_32 = .; *(.nwram.text.io_write16) *(.nwram.text.io_write16_e) . = MAX(., __nw_32 + 0xde0);
         . = ALIGN(32); __nw_33 = .; *(.nwram.text.open_bus) . = MAX(., __nw_33 + 0x220);
         . = ALIGN(32); __nw_34 = .; *(.nwram.text.open_bus16) . = MAX(., __nw_34 + 0x60);
         . = ALIGN(32); __nw_35 = .; *(.nwram.text.unmapped16) . = MAX(., __nw_35 + 0x60);
@@ -431,8 +454,13 @@ SECTIONS
         . = ALIGN(32); __nw_44 = .; *(.nwram.text.rd8) . = MAX(., __nw_44 + 0x80);
         . = ALIGN(32); __nw_45 = .; *(.nwram.text.wr16) . = MAX(., __nw_45 + 0xc0);
         . = ALIGN(32); __nw_46 = .; *(.nwram.text.rd16) . = MAX(., __nw_46 + 0x100);
-        . = ALIGN(32); __nw_47 = .; *(.nwram.text.spin_vcount) . = MAX(., __nw_47 + 0x600);
-        . = ALIGN(32); __nw_48 = .; *(.nwram.text.spin_check) . = MAX(., __nw_48 + 0x1760);
+        . = ALIGN(32); __nw_47 = .; *(.nwram.text.spin_vcount) *(.nwram.text.xl_timer_ctl) . = MAX(., __nw_47 + 0x600);
+        . = ALIGN(32); __nw_48 = .; *(.nwram.text.spin_check)
+        /* Place the HBlank handler in the unused tail of this slot. */
+        *(.nwram.text.dma_line_run)
+        . = ALIGN(32); *(.nwram.text.rs_ldt)     /* T224 */
+        ASSERT(. <= __nw_48 + 0x1760, "HBlank handler exceeds spare space after spin_check");
+        . = MAX(., __nw_48 + 0x1760);
         . = ALIGN(32); __nw_49 = .; *(.nwram.text.run_arm) . = MAX(., __nw_49 + 0x2880);
         . = ALIGN(32); __nw_50 = .; *(.nwram.text.gba_msr_cpsr) . = MAX(., __nw_50 + 0xc0);
         . = ALIGN(32); __nw_51 = .; *(.nwram.text.sub_flags) . = MAX(., __nw_51 + 0x80);
@@ -446,8 +474,37 @@ SECTIONS
        its load copy follows .nwram's at the same distance (ASSERT below). */
     .nwtail :
     {
+        __nwtail_start = .;
+        *source/xl_io.s.o(.nwtail)
+        *source/gba_video.c.o(.nwtail)
+        /* T70: the line-table builders at most the v152/T66 span (ln_build_old + ln_build):
+           the cold NWRAM code after them (xl_has, dma_disp, ...) keeps its address. */
+        . = MAX(., __nwtail_start + 0x1260);
+        *source/xlate.c.o(.nwtail)
+        *gbacore/gba_state.c.o(.nwtail)
+        *gbacore/gba_mem.c.o(.nwtail)
+        /* T70: the code after dma_disp (gba_mem.c state getters, gba_cpu.c, gba_bios.c, stubs) at
+           its v152/T66 address (dma_disp is 0xc smaller). */
+        . = MAX(., __nwtail_start + 0x1d20);
+        . = MAX(., __nwtail_start + 0x1ec0);    /* T211: odsi_memcmp at its T210 address (P1) */
+        *gbacore/gba_mem.c.o(.nwtail.st)
         *(.nwtail)
         . = ALIGN(4);
+        /* T70: at least the v152/T66 size: .nwbss (dispatch tables, IWRAM copy) keeps its address
+           when .nwtail code shrinks (cache sets; gate est). */
+        . = MAX(., __nwtail_start + 0x1f30);
+        *source/nwcode.c.o(.nwtail2)
+        *source/gba_video.c.o(.nwtail2)
+        . = MAX(., __nwtail_start + 0x2468);    /* T221: xl_dyn_fill at its T220 address */
+        *(.nwtail2)
+        /* T211: the hot code after a function that got smaller stays at its T210 address (I-cache sets) */
+        . = MAX(., __nwtail_start + 0x2c00);    /* gbaa_run */
+        *source/gba_audio.c.o(.nwtail3)
+        *source/gba_video.c.o(.nwtail3)
+        . = MAX(., __nwtail_start + 0x3e00);    /* rs_sth */
+        *(.nwtail3) *(.nwtail4)                 /* T110: later additions: the hot code above keeps its addresses */
+        /* T107: hot functions that were in main RAM; + 4 KB: the later tables keep their cache sets */
+        . = MAX(., __nwtail_start + 0xa6e0);   /* T146: + 12 KB (.nwtail4) */
         __nwram_end = ABSOLUTE(.);
     } >nwram AT>ewram :nwram = 0xff
     /* v150g: hot zero-init GBA/translator tables in NWRAM (cached; D-fill ~25 cycles vs ~80 in main RAM).
@@ -457,6 +514,15 @@ SECTIONS
         . = ALIGN(32);
         __nwbss_start = ABSOLUTE(.);
         *(.nwbss .nwbss.*)
+        . = ALIGN(32);
+        __xlink_start = ABSOLUTE(.);
+        *(.xlink_text)
+        /* T72d: DEV has no stub area (xlate.c ODSI_DEV); its NWRAM code already ends past 0371e000. */
+        ASSERT(ABSOLUTE(.) == __xlink_start || ABSOLUTE(.) <= 0x03027000, "Cross-state stubs move translated tier");
+        . = ALIGN(32);
+        *(.nwend)                   /* T95: EWRAM page marks (the tier starts 4 KB later) */
+        . = ALIGN(32);
+        *(.nwrec)                   /* T211: lrec, dma_latch */
         . = ALIGN(32);
         __nwbss_end = ABSOLUTE(.);
         __nwfree = ABSOLUTE(.);
@@ -509,6 +575,7 @@ SECTIONS
     {
         __sbss_start = ABSOLUTE(.);
         __sbss_start__ = ABSOLUTE(.);
+        KEEP(*(.sbssend))         /* T95: IWRAM page marks; T103: negative offsets from gba_core too */
         KEEP(*(.sbss.ven_target)) /* 256 B, addressable as negative offsets from gba_core */
         KEEP(*(.sbss.gbacore))    /* v150a: 256-byte aligned, xlate.c rm_ok rule */
         *(.sbss)

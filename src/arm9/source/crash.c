@@ -8,8 +8,10 @@
 // ARM7 heartbeat and record.
 #include <nds.h>
 #include <nds/arm9/exceptions.h>
+#include <nds/disc_io.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 #include "../../common/odsi_shared.h"
 #include "crash.h"
@@ -130,10 +132,25 @@ __attribute__((target("arm"), naked, noinline)) static void crash_on_stack(void 
         "bx lr\n");
 }
 static void arm9_exception_body(void);
+#ifndef ODSI_GIT
+#define ODSI_GIT "none"
+#endif
+// Fixed size (16 B): a new commit id does not move other data (layout noise).
+static const char odsi_build[16] = ODSI_GIT;
+char crash_rom[96];
+// Which build and which game: written first, before any value that a broken
+// stack can spoil (owner's week: crashes without a game name, 2026-12-20).
+static void log_context(void)
+{
+    CRASHLOG("CONTEXT", "build=%s ver=%s rom=%s", odsi_build, ODSI_VERSION, crash_rom[0] ? crash_rom : "-");
+}
+#include "blackbox.h"
 static void arm9_exception_handler(void)
 {
+    box_fault();
     if (exc_depth++) {                  // fault inside this handler: no logging, restart only
         REG_IME = 0;
+        box_dead();
         while (1)
             ;                           // the ARM7 watchdog restarts the console (beat stops)
     }
@@ -142,6 +159,7 @@ static void arm9_exception_handler(void)
 
 static void arm9_exception_body(void)
 {
+    if (box_test) { box_test = false; __builtin_trap(); }
     uint32_t cpsr = getCPSR();
     uint32_t spsr = BIOS9_SPSR;
     uint32_t r[16];
@@ -187,6 +205,7 @@ static void arm9_exception_body(void)
 
     if (tm_sd_ok && !tm_fs_busy) {
         irqs_on_for_io();
+        log_context();
         CRASHLOG("EXCEPTION", "cpu=ARM9 kind=%s pc=%08lx thumb=%d stage=%s",
                  kind, (unsigned long)fault_pc, thumb, (const char *)crash_stage);
         CRASHLOG("REGS", "cpu=ARM9 r0=%08lx r1=%08lx r2=%08lx r3=%08lx r4=%08lx r5=%08lx "
@@ -256,7 +275,7 @@ static volatile uint32_t hang_pc, hang_spsr;
 static volatile bool arm7_crash_flag, arm7_hang_flag;
 static volatile bool pending_hang;      // hang seen while the SD was busy
 
-static ARM_CODE __attribute__((noinline)) uint32_t read_spsr_irq(void)
+__attribute__((noinline)) static ARM_CODE uint32_t read_spsr_irq(void)
 {
     uint32_t v, old;
     asm volatile(
@@ -328,7 +347,7 @@ static void watchdog_tick(void)
     if (!wd_enabled)
         return;
     if (!wd7_frozen)
-        wd7_publish(ODSI_WD7_MAGIC);    // the beat value stops changing when the main loop stops
+        { wd7_publish(ODSI_WD7_MAGIC); box_tick(); }   // the beat value stops changing when the main loop stops
 
     static uint32_t wd_pause_ticks;
     if (crash_wd_pause && crash_main_beat == wd_last_beat && ++wd_pause_ticks < 30 * WD_HZ) {
@@ -399,6 +418,7 @@ void hang_report(uint32_t *saved, uint32_t sp)
     char stack[200];
     dump_stack(sp, stack, sizeof(stack));
     if (tm_sd_ok) {
+        log_context();
         CRASHLOG("HANG", "cpu=ARM9 pc=%08lx thumb=%d mode=%s stage=%s beat=%lu timeout_ms=%d",
                  (unsigned long)hang_pc, thumb, mode_name(hang_spsr),
                  (const char *)crash_stage, (unsigned long)crash_main_beat,
@@ -439,6 +459,7 @@ void crash_init(void)
     memset(m, 0, sizeof(*m));
     m->magic = ODSI_MBOX_MAGIC;
     DC_FlushRange(m, sizeof(*m));
+    box_clear();
     timerStart(WD_TIMER, ClockDivider_1024, TIMER_FREQ_1024(WD_HZ), watchdog_tick);
     wd_enabled = true;
 }
@@ -483,15 +504,17 @@ void crash_test_arm9(int kind)
     }
 }
 
-void crash_test_hang_fs(void)
+__attribute__((noinline, section(".late9"))) static void test_wait(void) { for (int i = 0; i < 60; i++) { crash_main_beat++; swiWaitForVBlank(); } }   // the watchdog is armed by its first tick
+__attribute__((noinline, section(".late9"))) void crash_test_hang_fs(void)
 {
+    test_wait();
     crash_stage = "hang_test_fs_busy";
     tm_fs_busy = true;      // looks like a hang inside an SD access
     while (1)
         ;
 }
 
-void crash_test_hang(void)
+__attribute__((noinline, section(".late9"))) void crash_test_hang(void)
 {
     crash_stage = "hang_test";
     while (1)
@@ -500,8 +523,9 @@ void crash_test_hang(void)
 
 // ARM9 stops with IRQs off: no ARM9 watchdog, no FIFO. The ARM7 watchdog
 // must restart the console after ODSI_WD7_S seconds.
-void crash_test_hard_hang(void)
+__attribute__((noinline, section(".late9"))) void crash_test_hard_hang(void)
 {
+    test_wait(); box_pad_ref();
     crash_stage = "hang_test_hard";
     REG_IME = 0;
     setCPSR(getCPSR() | 0x80u);

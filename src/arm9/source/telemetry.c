@@ -79,7 +79,7 @@ void tm_init(bool sd_ok)
 // Deferred lines (boot): one heap buffer per log, written in one open/append/
 // close instead of one per line. Flushed before anything risky (crash log,
 // end of boot).
-#define DEFER_CAP 8192                   // GBA runs defer all lines (no SD writes in deep callbacks)
+#define DEFER_CAP 24576                  // GBA runs defer all lines (no SD writes in deep callbacks); T190: 24 KB (was 8): gba_run.c log_idle
 static char *dbuf[2];
 static int dlen[2];
 static const char *const dpath[2] = { LOG_BOOT, LOG_TRAP };
@@ -96,12 +96,18 @@ static void write_lines(const char *path, const char *text, int n)
     tm_fs_busy = false;
 }
 
+u32 tm_fl_n, tm_fl_ms, tm_fl_max;               // T190: SD writes of log lines: number, time, the longest
+int tm_pending(void) { return dbuf[1] ? dlen[1] : 0; }
 void tm_flush(void)
 {
+    if (!dlen[0] && !dlen[1]) return;
+    u32 t0 = tm_ms();
     for (int i = 0; i < 2; i++) {
         if (dbuf[i] && dlen[i]) write_lines(dpath[i], dbuf[i], dlen[i]);
         dlen[i] = 0;
     }
+    t0 = tm_ms() - t0; tm_fl_n++; tm_fl_ms += t0;
+    if (t0 > tm_fl_max) tm_fl_max = t0;
 }
 
 void tm_defer(bool on)
@@ -140,7 +146,9 @@ void tm_log(const char *path, const char *tag, const char *fmt, ...)
     va_end(ap);
 
     if (tm_sd_ok) {
-        int k = path == dpath[0] ? 0 : path == dpath[1] ? 1 : -1;
+        // T198: compare the text. The linker keeps more than one copy of the name (gba_run.c has its own): with the addresses, all
+        // lines of the game loop went to the SD card one by one, 5 ms each and at times 200-600 ms.
+        int k = !strcmp(path, dpath[0]) ? 0 : !strcmp(path, dpath[1]) ? 1 : -1;
         if (k < 0) tm_flush();                  // crash log: earlier lines first
         int len = (int)strlen(line);
         if (k >= 0 && dbuf[k]) {

@@ -11,6 +11,11 @@
 // change no results, only speed). A new or changed item: bump the version.
 #include "gba.h"
 #include <string.h>
+#ifdef __NDS__                  // T211: a save or load of a state is rare: main RAM (their NWRAM: dma_line_full)
+#define GBA_STFN __attribute__((section(".late9x"), noinline, long_call))
+#else
+#define GBA_STFN
+#endif
 
 #define ST_MAGIC 0x5353444Fu            // "ODSS"
 #define ST_VERSION 2   // 2: EEPROM buffer 112 bits
@@ -35,12 +40,12 @@ static const struct { u16 off, n; } rfields[] = {
 };
 
 typedef struct { u8 *p; u32 n, cap; const u8 *q; bool bad; u32 (*rd)(void *ctx, void *dst, u32 n); void *ctx; } io_t;
-GBA_NWTAIL static void put(io_t *s, const void *src, u32 n)
+GBA_STFN static void put(io_t *s, const void *src, u32 n)
 {
     if (s->n + n > s->cap) { s->bad = true; return; }
     memcpy(s->p + s->n, src, n); s->n += n;
 }
-GBA_NWTAIL static void get(io_t *s, void *dst, u32 n)
+GBA_STFN static void get(io_t *s, void *dst, u32 n)
 {
     if (s->n + n > s->cap) { s->bad = true; return; }
     if (s->rd) { if (s->rd(s->ctx, dst, n) != n) s->bad = true; }   // stream: straight into the target (no big buffer)
@@ -48,7 +53,7 @@ GBA_NWTAIL static void get(io_t *s, void *dst, u32 n)
     s->n += n;
 }
 
-GBA_NWTAIL u32 gba_rom_id(gba_t *g)
+GBA_STFN u32 gba_rom_id(gba_t *g)
 {
     const u8 *p = g->rom ? g->rom : gba_rom_page0(g);
     u32 h = 0xFFFFFFFFu;                                       // CRC-32 (bitwise: small, rare)
@@ -60,7 +65,7 @@ GBA_NWTAIL u32 gba_rom_id(gba_t *g)
 }
 
 // Every item in order; save: dir = 1.
-GBA_NWTAIL static void items(gba_t *g, io_t *s, int dir)
+GBA_STFN static void items(gba_t *g, io_t *s, int dir)
 {
     void (*mv)(io_t *, void *, u32) = dir ? (void (*)(io_t *, void *, u32))put : get;
     for (u32 i = 0; i < sizeof(gfields) / sizeof(gfields[0]); i++) mv(s, (u8 *)g + gfields[i].off, gfields[i].n);
@@ -80,10 +85,11 @@ GBA_NWTAIL static void items(gba_t *g, io_t *s, int dir)
     else if (has_rtc) s->bad = true;                           // state with a clock, this run without one
 }
 
-GBA_NWTAIL u32 gba_state_save(const gba_t *gc, u8 *out, u32 cap)
+GBA_STFN u32 gba_state_save(const gba_t *gc, u8 *out, u32 cap)
 {
     gba_t *g = (gba_t *)gc;                                    // items() moves both ways; save only reads
     io_t s = { out, 0, cap, NULL, false, NULL, NULL };
+    gba_tm_flush(g);
     u32 hdr[4] = { ST_MAGIC, ST_VERSION, gba_rom_id(g), 0 };
     put(&s, hdr, sizeof(hdr));
     items(g, &s, 1);
@@ -94,7 +100,7 @@ GBA_NWTAIL u32 gba_state_save(const gba_t *gc, u8 *out, u32 cap)
 
 // Load from a stream (rd: bytes read). The DSi reads the file in place:
 // no 520 KB buffer (the ROM cache and the translator use the heap).
-GBA_NWTAIL int gba_state_load_fn(gba_t *g, u32 (*rd)(void *ctx, void *dst, u32 n), void *ctx)
+GBA_STFN int gba_state_load_fn(gba_t *g, u32 (*rd)(void *ctx, void *dst, u32 n), void *ctx)
 {
     u32 hdr[4];
     if (rd(ctx, hdr, sizeof(hdr)) != sizeof(hdr)) return -1;
@@ -108,6 +114,7 @@ GBA_NWTAIL int gba_state_load_fn(gba_t *g, u32 (*rd)(void *ctx, void *dst, u32 n
     g->stop = STOP_NONE;
     g->ev_ok = 0;
     gba_tm_lazy(g, 0, 0);                                      // v151g
+    g->sio_on = 0; gba_sio_start(g);                           // T137: a transfer in a state starts again
     g->hbl_lazy = 1;                                           // v152d: native no-sync I/O to C until xl_hbl_due clears it
     g->brk = 1;
     g->in_dma = 0;
@@ -116,20 +123,21 @@ GBA_NWTAIL int gba_state_load_fn(gba_t *g, u32 (*rd)(void *ctx, void *dst, u32 n
     g->bus_site = 0;
     g->spin_pc = 0;                                            // spin snapshot: none (a new one is taken)
     g->spin_miss = 0;
+    gba_spin_late_reset(g);
     memset(g->xl_hot, 0, sizeof(g->xl_hot));
     memset(g->vram_dirty, 0xFF, sizeof(g->vram_dirty));       // the frontend copies all VRAM
     return 0;
 }
 
 typedef struct { const u8 *p; u32 n, at; } mem_rd_t;
-GBA_NWTAIL static u32 mem_rd(void *ctx, void *dst, u32 n)
+GBA_STFN static u32 mem_rd(void *ctx, void *dst, u32 n)
 {
     mem_rd_t *m = ctx;
     if (m->at + n > m->n) n = m->n - m->at;
     memcpy(dst, m->p + m->at, n); m->at += n;
     return n;
 }
-GBA_NWTAIL int gba_state_load(gba_t *g, const u8 *in, u32 n)
+GBA_STFN int gba_state_load(gba_t *g, const u8 *in, u32 n)
 {
     u32 total;
     if (n < 16) return -1;

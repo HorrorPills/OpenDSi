@@ -17,8 +17,8 @@ odsi_xl_io:
     sub     r0, r0, #4
     cmp     r0, #4              @ 4..7 -> lower
     subhs   r0, r0, #6          @ v151b: 10..15 -> 0..5 (Game Pak WS1/WS2 loads, save)
-    cmphs   r0, #6
-    bhs     2f
+    cmphs   r0, #0xF6           @ T148: 0x10-0xFF -> 6..0xF5 too (was #6: every store there left native code; DKC 1: 1,680 per frame)
+    bhs     2f                  @ 8, 9: negative
 3:  push    {r1-r12, lr}        @ 13 words: sp 8-byte aligned here
     mov     r0, r12             @ g
     add     r1, r12, #0x1600    @ v152e (review E3): g->hbl_lazy (0x16BB) set: gba_xl_io_hbl
@@ -61,12 +61,12 @@ odsi_xl_dma:
     sub     r0, r11, #0x04000000
     sub     r0, r0, #0xb0
     cmp     r0, #48
-    ldrhs   pc, =odsi_xl_io
+    ldrhs   pc, =xl_vbyte        @ T84: VRAM byte stores first (gba_video.c), others to odsi_xl_io there
     tst     r0, #1
     ldrne   pc, =odsi_xl_io
     push    {r1-r5}
     add     r1, r12, #0x1600
-    ldrh    r2, [r1, #0xba]      @ irq_lazy or hbl_lazy
+    ldrb    r2, [r1, #0xbb]      @ T82: hbl_lazy only (irq_lazy: DMA registers and dma_run never see IF/IE/timers)
     ldrb    r3, [r12, #0x87]     @ pf_live
     orrs    r2, r2, r3
     bne     .Lother
@@ -78,7 +78,7 @@ odsi_xl_dma:
     mov     r3, r10, lsl #16
     add     r2, r2, r3, lsr #16
     ldr     r3, [r1, #0xa8]      @ next_event
-    add     r2, r2, r10, lsr #16
+    add     r2, r2, r10, asr #16    @ T139: signed
     cmp     r2, r3
     bhs     .Lother
 
@@ -102,7 +102,7 @@ odsi_xl_dma:
     tst     r0, #3
     bne     .Lother
     cmp     r0, #8               @ would also write CNT_H
-    bhs     .Lother
+    bhs     xl_dmago             @ T79: CNT_L + CNT_H (gba_mem.c; declines go to odsi_xl_io)
     mov     r5, #2
     ldrb    r3, [r12, #0x68]     @ tn32[4]
     b       .Lstore
@@ -111,7 +111,7 @@ odsi_xl_dma:
     cmp     r2, r3
     bne     .Lother
     cmp     r0, #10
-    beq     .Lother
+    beq     xl_dmago             @ T79: CNT_H
     mov     r5, #1
     ldrb    r3, [r12, #0x48]     @ tn16[4]
 .Lstore:
@@ -122,11 +122,19 @@ odsi_xl_dma:
     str     r1, [r12, #0xf4]
     str     r2, [r12, #0xf8]
     mov     r11, r4              @ caller executes its original STR(H)
-    b       .Ldone
+    add     r10, r10, r3, lsl #16
+.Lpatch:                         @ T124: the next time this site goes to rs_sth / rs_stw / rs_ld
+    push    {r12, lr}
+    mov     r0, lr
+    mov     r1, r11             @ T212: a store: the host address of the register
+    mov     lr, pc
+    ldr     pc, =rs_patch
+    pop     {r12, lr}
+    b       .Ldone2
 
 .Lread:
     cmp     r0, #8               @ address reads use open bus
-    blo     .Lother
+    ldrlo   pc, =xl_unm          @ T222: or the store of a register without a DSi register to an address
     ldr     r3, =0xe59b0000
     cmp     r2, r3
     bne     .Lhalfread
@@ -139,7 +147,7 @@ odsi_xl_dma:
 .Lhalfread:
     ldr     r3, =0xe1db00b0
     cmp     r2, r3
-    bne     .Lother
+    ldrne   pc, =xl_unm          @ T183: a store of a register without a DSi register?
     cmp     r0, #8
     moveq   r1, #0
     ldrhne  r1, [r4]
@@ -164,6 +172,8 @@ odsi_xl_dma:
     add     r3, r3, #1           @ load internal cycle
 .Ldone:
     add     r10, r10, r3, lsl #16
+    b       .Lpatch
+.Ldone2:
     pop     {r1-r5}
     pop     {r0}
     msr     cpsr_f, r0
@@ -174,3 +184,21 @@ odsi_xl_dma:
     ldr     pc, =odsi_xl_io
     .ltorg
     .size odsi_xl_dma, . - odsi_xl_dma
+
+@ T183: ldr lr, [r12, #reg]; str lr, [r11] at a DMA register: the next time the site goes to rs_stwu (xlate.c); now the old route.
+    .section .late9x, "ax", %progbits
+    .arm
+    .balign 4
+xl_unm:
+    mov     r3, r1, lsr #12
+    ldr     r5, =0xe59ce
+    cmp     r3, r5
+    bne     1f
+    push    {r12, lr}
+    mov     r0, lr
+    mov     lr, pc
+    ldr     pc, =rs_patch
+    pop     {r12, lr}
+1:  pop     {r1-r5}
+    ldr     pc, =odsi_xl_io
+    .ltorg

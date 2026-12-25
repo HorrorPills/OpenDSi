@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "nds_patch.h"
 #include "../../common/odsi_shared.h"
 #include "crash.h"
 #include "nds_loader.h"
@@ -122,6 +123,7 @@ static bool dest_ok(uint32_t ram, uint32_t size, bool arm7, const char **why)
 // +0x40..+0x5F section pointers, +0x60 io type, +0x64 features,
 // +0x68..+0x7F function pointers.
 #include <nds/arm9/dldi.h>
+#include "../../cardeng/card.h"
 
 static const char *dldi_patch(uint8_t *bin, uint32_t ram, uint32_t size)
 {
@@ -192,6 +194,8 @@ typedef struct {
     uint32_t argv_str;         // staged command line
     uint32_t argv_len;
     uint32_t mbox;
+    uint32_t clr7;                 // card game: end of the ARM7 binary at its place
+    uint32_t card_id;              // a card game: DS mode registers and the firmware's data for it (0: no)
 } boot9_params_t;
 
 static inline ARM_CODE __attribute__((always_inline)) void wcopy(uint32_t dst, uint32_t src, uint32_t len)
@@ -235,17 +239,40 @@ void boot9_stub(const boot9_params_t *pp)
     asm volatile("mcr p15, 0, %0, c1, c0, 0" :: "r"(c1));
 
     volatile uint32_t *state = (volatile uint32_t *)(p.mbox + 84);
+    if (p.card_id) {                                         // new shared WRAM bank C0 to the ARM7, for its card engine (only the ARM9 can give it)
+        *(volatile uint32_t *)0x0400405Cu = 0;
+        *(volatile uint8_t *)0x0400404Cu = 0x81;
+    }
     *state = BOOT9_IN_STUB;
 
     wcopy(p.dst9, p.src9, p.len9);
     if (p.len9i)
         wcopy(p.dst9i, p.src9i, p.len9i);
+    // The DS firmware leaves cleared RAM: some games use words that they never set.
+    if (p.card_id) SH->p0[2] = 1;                            // the program is in its place: the ARM7 may decrypt its secure area
+    if (p.card_id) for (uint32_t a = (p.dst9 + p.len9 + 3) & ~3u; a < 0x02380000u; a += 4) *(volatile uint32_t *)a = 0;
     wcopy(0x02FFFE00u, p.hdr_src, 0x170);
     if (p.write_ntr_mirror)
         wcopy(0x027FFE00u, p.hdr_src, 0x170);
     if (p.write_twl_hdr)
         wcopy(0x02FFE000u, p.hdr_src, 0x1000);
 
+    if (p.card_id) {
+        // What the DS firmware leaves for a card game (GBATEK "DS Cartridge/firmware boot"): card ID, header CRCs, boot indicator, user settings.
+        for (uint32_t a = 0x027FF000u; a < 0x027FFC80u; a += 4) *(volatile uint32_t *)a = 0;
+        *(volatile uint32_t *)0x027FF800u = p.card_id; *(volatile uint32_t *)0x027FF804u = p.card_id;
+        *(volatile uint32_t *)0x027FFC00u = p.card_id; *(volatile uint32_t *)0x027FFC04u = p.card_id;
+        uint32_t crc = (*(volatile uint32_t *)(p.hdr_src + 0x15C) >> 16) | (*(volatile uint32_t *)(p.hdr_src + 0x6C) << 16);
+        *(volatile uint32_t *)0x027FF808u = crc; *(volatile uint32_t *)0x027FFC08u = crc;
+        *(volatile uint32_t *)0x027FF850u = 0x5835; *(volatile uint32_t *)0x027FFC10u = 0x5835;
+        *(volatile uint32_t *)0x027FFC30u = 0xFFFF; *(volatile uint32_t *)0x027FFC40u = 1;
+        wcopy(0x027FFC80u, 0x02FFFC80u, 0x70);
+        // DS clock (67 MHz), DS hardware; 16 MB of RAM stay open. No new shared WRAM in the DS memory map.
+        *(volatile uint32_t *)0x04004054u = 0; *(volatile uint32_t *)0x04004058u = 0; *(volatile uint32_t *)0x0400405Cu = 0;
+        // The clock change: this code runs in ITCM, and no other memory or register may be used for some cycles after the write (GBATEK, SCFG_CLK).
+        asm volatile("mcr p15, 0, %1, c7, c10, 4\n strh %1, [%0]\n mov r3, #64\n1: subs r3, r3, #1\n bne 1b\n" :: "r"(0x04004004u), "r"(0) : "r3", "cc", "memory");
+        *(volatile uint32_t *)0x04004008u = (*(volatile uint32_t *)0x04004008u & ~0x00013FFFu) | 0x8000u;
+    }
     // argv block (homebrew convention): magic, pointer, length.
     volatile uint32_t *argv = (volatile uint32_t *)0x02FFFE70u;
     for (int k = 0; k < 8; k++)
@@ -258,9 +285,36 @@ void boot9_stub(const boot9_params_t *pp)
 
     while (*state != BOOT7_COPIED)
         ;
+    if (p.card_id) for (uint32_t a = p.clr7; a < 0x02400000u; a += 4) *(volatile uint32_t *)a = 0;
     REG_IPC_SYNC = 0;
     REG_IPC_FIFO_CR = IPC_FIFO_SEND_CLEAR | IPC_FIFO_ERROR;
+    if (p.card_id) {
+        // Display, keys, timers and FIFOs as after a reset. Above all no VBlank interrupt of ours: a request that waits in IF goes to the
+        // game's handler before the game has set up its data (Shrek Super Slam, Tank Battles). Start right after the start of a VBlank.
+        *(volatile uint16_t *)0x04000004u = 0; *(volatile uint16_t *)0x04000132u = 0;
+        *(volatile uint16_t *)0x04000304u = 0x820F;     // screens, both 2D engines and the 3D engine on: some games never turn the 3D engine on (Golden Compass)
+        for (uint32_t e = 0x04000000u; e <= 0x04001000u; e += 0x1000) {
+            *(volatile uint32_t *)e = 0; *(volatile uint32_t *)(e + 0x6C) = 0;
+            for (uint32_t a = 8; a < 0x58; a += 4) *(volatile uint32_t *)(e + a) = 0;
+        }
+        *(volatile uint32_t *)0x04000064u = 0;
+        // Empty video memory: palettes, sprites, all banks but C (the ARM7 is in it). Then all banks off.
+        for (uint32_t a = 0; a < 0x800; a += 4) { *(volatile uint32_t *)(0x05000000u + a) = 0; *(volatile uint32_t *)(0x07000000u + a) = 0; }
+        for (uint32_t k = 0; k < 10; k++) if (k != 2 && k != 7) *(volatile uint8_t *)(0x04000240u + k) = 0x80;     // 7 is WRAMCNT
+        for (uint32_t a = 0x06800000u; a < 0x068A4000u; a += 4) { if (a == 0x06840000u) a = 0x06860000u; *(volatile uint32_t *)a = 0; }
+        for (uint32_t k = 0; k < 10; k++) if (k != 2 && k != 7) *(volatile uint8_t *)(0x04000240u + k) = 0;
+        while (*(volatile uint16_t *)0x04000006u == 193) ;
+        while (*(volatile uint16_t *)0x04000006u != 193) ;
+        REG_IF = ~0u;
+    }
     *state = BOOT9_GO;
+    if (p.card_id) {
+        while (*state != BOOT7_LEFT) ;
+        for (uint32_t n = 0; n < 1000; n++) asm volatile("nop");                                                  // its last instructions in bank C
+        *(volatile uint8_t *)0x04000242u = 0x80;
+        for (uint32_t a = 0x06840000u; a < 0x06840400u; a += 4) *(volatile uint32_t *)a = 0;                      // where its start code was
+        *(volatile uint8_t *)0x04000242u = 0;
+    }
 
     asm volatile(
         "mov r0, #0\n"
@@ -288,7 +342,165 @@ static void fail(nds_result_t *r, const char *stage, const char *reason)
     BOOTLOG("NDS_FAIL", "stage=%s reason=%s", stage, reason);
 }
 
-bool nds_boot(const char *path, bool dry_run, nds_result_t *r)
+// After a GBA run the heap top stays high (the ROM cache, translator and
+// audio memory are kept; free() does not lower sbrk): no NDS can be staged
+// until the next boot. The menu then restarts into the NDS (launch.txt).
+bool nds_heap_blocks_stage(void)
+{
+    uint32_t slo, shi;
+    stage_window(&slo, &shi);
+    return (uint32_t)sbrk(0) >= slo;
+}
+
+// A DS card game from the SD card (DSi mode). The game gets its 4 MB; the RAM above holds two small engines (cardeng/), a cache of the
+// ROM file (344 blocks of 32 KB) and the save chip's content. The game's own card functions are changed in RAM (nds_patch.c): the ARM9
+// takes pages from the cache, the ARM7 reads missing blocks from the SD card and writes the .sav. The files on the card stay as they are.
+#include <nds/disc_io.h>
+#include <sys/stat.h>
+#define CARD_ID   0x00003FC2u
+#define CARD_S7   0x023C0000u              // ARM7 binary (its place 02380000h.. stays free)
+#define CARD_HDR  0x023FE000u              // header, argv
+#define CARD_S9   0x02800000u              // ARM9 binary: read, unpacked and patched here (a cache area: empty at the start)
+#define CARD_ROOM 0x00380000u
+static uint32_t card_n9;
+
+// Where the sectors of a file are on the card: own walk through the FAT (read only).
+static uint32_t fat_vol, fat_start, fat_data, fat_spc, fat_at = ~0u; static bool fat_16; static uint8_t fat_buf[512] __attribute__((aligned(32)));
+static bool sd_sector(uint32_t s) { if (fat_at == s) return true; fat_at = ~0u; if (!get_io_dsisd()->readSectors(s, 1, fat_buf)) return false; fat_at = s; return true; }
+static bool fat_open(void)
+{
+    fat_vol = 0; fat_at = ~0u;
+    if (!sd_sector(0) || rd16(fat_buf + 510) != 0xAA55) return false;
+    if (!((fat_buf[0] == 0xEB || fat_buf[0] == 0xE9) && rd16(fat_buf + 11) == 512 && fat_buf[13])) {
+        fat_vol = rd32(fat_buf + 0x1C6);
+        if (!sd_sector(fat_vol) || rd16(fat_buf + 510) != 0xAA55 || rd16(fat_buf + 11) != 512 || !fat_buf[13]) return false;
+    }
+    uint32_t n = rd16(fat_buf + 22); fat_16 = n != 0;
+    if (!n) n = rd32(fat_buf + 36);
+    fat_spc = fat_buf[13]; fat_start = fat_vol + rd16(fat_buf + 14);
+    fat_data = fat_start + fat_buf[16] * n + (rd16(fat_buf + 17) * 32u + 511) / 512;
+    return n != 0;
+}
+static bool card_extents(FILE *f, uint32_t bytes, cardext_t *x, uint32_t max, uint32_t *nx)
+{
+    struct stat st; uint32_t n = 0, sec = 0, total = (bytes + 511) / 512;
+    if (fstat(fileno(f), &st)) return false;
+    for (uint32_t c = st.st_ino; sec < total;) {
+        if (c < 2 || c >= (fat_16 ? 0xFFF8u : 0x0FFFFFF8u)) return false;
+        uint32_t d = fat_data + (c - 2) * fat_spc, k = total - sec < fat_spc ? total - sec : fat_spc;
+        if (n && x[n - 1].disk + x[n - 1].n == d) x[n - 1].n += k;
+        else { if (n == max) return false; x[n] = (cardext_t){ sec, d, k }; n++; }
+        sec += k;
+        if (!sd_sector(fat_start + (fat_16 ? c / 256 : c / 128))) return false;
+        c = fat_16 ? rd16(fat_buf + (c % 256) * 2) : rd32(fat_buf + (c % 128) * 4) & 0x0FFFFFFFu;
+    }
+    *nx = n;
+    return true;
+}
+// T209: the first sector of a file on the card (0: not known).
+__attribute__((noinline, section(".late9"))) uint32_t file_sector0(FILE *f)
+{
+    struct stat st;                                              // (not card_extents: a second caller would change nds_boot_run's layout)
+    return !fstat(fileno(f), &st) && st.st_ino >= 2 && fat_open() ? fat_data + ((uint32_t)st.st_ino - 2) * fat_spc : 0;
+}
+// <rom>.sav: the content of the save chip. A missing file is made (512 KB, FFh = an empty chip); one that is there keeps its size.
+static bool card_save(const char *path, nds_result_t *r)
+{
+    static char sp[300]; uint8_t *s = (uint8_t *)CARD_SAVE; const char *dot = strrchr(path, '.'), *sl = strrchr(path, '/');
+    int stem = dot && (!sl || dot > sl) ? (int)(dot - path) : (int)strlen(path);
+    snprintf(sp, sizeof sp, "%.*s.sav", stem, path);
+    memset(s, 0xFF, 0x80000);
+    tm_fs_busy = true;
+    FILE *f = fopen(sp, "rb"); uint32_t n = 0; bool made = false;
+    if (f) { fseek(f, 0, SEEK_END); n = (uint32_t)ftell(f); if (!n) { fclose(f); f = NULL; } }
+    if (!f) {
+        made = true; f = fopen(sp, "wb"); bool ok = f && fwrite(s, 1, 0x80000, f) == 0x80000;
+        if (f && fclose(f)) ok = false;
+        f = ok ? fopen(sp, "rb") : NULL; n = 0x80000;
+    }
+    if (n > 0x80000) n = 0x80000;
+    bool ok = f && fseek(f, 0, SEEK_SET) == 0 && fread(s, 1, n, f) == n && card_extents(f, n, SH->sav, 64, (uint32_t *)&SH->sav_exts);
+    if (f) fclose(f);
+    tm_fs_busy = false;
+    SH->sav_sectors = n / 512;
+    BOOTLOG("NDS_SAVE", "ok=%d new=%d bytes=%lu pieces=%lu", ok, made, (unsigned long)n, (unsigned long)SH->sav_exts);
+    if (!ok) fail(r, "card", "save_file_not_ready");
+    return ok;
+}
+// A test run (autorun NDSTEST n): the player's save files are not touched; the engine writes its picture into this file and restarts.
+uint32_t nds_test_frames; char nds_test_name[24];                    // name: a result file of its own (many games in one chain)
+#define TEST_FILE "/OpenDSi/test/ndsshot.bin"
+static bool card_test_file(nds_result_t *r)
+{
+    memset((void *)CARD_SAVE, 0xFF, 0x80000);
+    tm_fs_busy = true;
+    char name[64]; snprintf(name, sizeof name, nds_test_name[0] ? "sd:/OpenDSi/test/nds_%s.bin" : "%s", nds_test_name[0] ? nds_test_name : TEST_FILE);
+    FILE *f = fopen(name, "rb+"); uint32_t n = 0;
+    if (f) { fseek(f, 0, SEEK_END); n = (uint32_t)ftell(f); }
+    if (n < CARD_TEST_FILE) {
+        if (f) fclose(f);
+        f = fopen(name, "wb"); bool ok = f && fwrite((void *)CARD_SAVE, 1, CARD_TEST_FILE, f) == CARD_TEST_FILE;
+        if (f && fclose(f)) ok = false;
+        f = ok ? fopen(name, "rb") : NULL;
+    } else {                                                           // no result of an earlier run may stay
+        memset((void *)CARD_SAVE, 0, 512); fseek(f, 0, SEEK_SET); fwrite((void *)CARD_SAVE, 1, 512, f); fflush(f); memset((void *)CARD_SAVE, 0xFF, 512);
+    }
+    bool ok = f && card_extents(f, CARD_TEST_FILE, SH->sav, 64, (uint32_t *)&SH->sav_exts);
+    if (f) fclose(f);
+    tm_fs_busy = false;
+    SH->test = nds_test_frames; SH->sav_sectors = 0; memset((void *)CARD_TRACE, 0, 0x8000);
+    if (!ok) fail(r, "card", "test_file_not_ready");
+    return ok;
+}
+// A player's run is recorded if this file is on the card (it is never made here): the last 34 s before the game is left (eng9.c, eng7.c).
+#define REC_FILE "/OpenDSi/test/ndsplay.bin"
+static void card_rec_file(void)
+{
+    tm_fs_busy = true;
+    FILE *f = fopen(REC_FILE, "rb"); uint32_t n = 0;
+    if (f) { fseek(f, 0, SEEK_END); if ((uint32_t)ftell(f) >= CARD_REC_FILE && card_extents(f, CARD_REC_FILE, SH->log, 8, &n)) SH->log_exts = n; fclose(f); }
+    tm_fs_busy = false;
+    if (SH->log_exts) { memset((void *)CARD_TRACE, 0, 0x10000); BOOTLOG("NDS_RECORD", "file=%s pieces=%lu", REC_FILE, (unsigned long)n); }
+}
+static bool card_enc;                                                  // the ROM's secure area is encrypted: the ARM7 engine decrypts it at the start (secure())
+static bool card_stage(FILE *f, const char *path, uint32_t fsize, const ndsinfo_t *h, nds_result_t *r)
+{
+    extern const uint32_t nds_eng9[], nds_eng9_end[], nds_raw9[], nds_raw9_end[]; extern const uint8_t nds_blob9[], nds_blob7[]; extern const uint32_t nds_blob9_size, nds_blob7_size;
+    uint32_t t0 = tm_ms(), n9 = (h->arm9_size + 3) & ~3u, room = CARD_ROOM + 32;
+    uint8_t *a9 = (uint8_t *)CARD_S9;
+    if (h->arm7_size > CARD_HDR - CARD_S7) { fail(r, "card", "arm7_too_large"); return false; }
+    if (n9 > CARD_ROOM || !read_at(f, h->arm9_off, a9, h->arm9_size)) { fail(r, "card", "arm9_read_failed"); return false; }
+    if (!read_at(f, h->arm7_off, (void *)CARD_S7, h->arm7_size)) { fail(r, "card", "arm7_read_failed"); return false; }
+    card_n9 = n9;
+    if (!nds_unpack9(a9, &card_n9, room, h->arm9_ram)) { fail(r, "card", "arm9_unpack_failed"); return false; }
+    ndspatch_t np = { .a9 = a9, .a7 = (uint8_t *)CARD_S7, .a9_len = card_n9, .a7_len = h->arm7_size, .a9_ram = h->arm9_ram,
+                      .a7_ram = h->arm7_ram, .chip_id = CARD_ID, .eng9 = nds_eng9, .eng9_words = (uint32_t)(nds_eng9_end - nds_eng9), .eng7 = CARD_ENG7, .eng9_ram = CARD_ENG9,
+                      .raw9 = nds_raw9, .raw9_words = (uint32_t)(nds_raw9_end - nds_raw9) };
+    nds_patch(&np);
+    BOOTLOG("NDS_PATCH", "found=%03lx read=%08lx dma=%08lx arm9_unpacked=%lu ms=%lu", (unsigned long)np.found, (unsigned long)np.pio_at,
+            (unsigned long)np.dma_at, (unsigned long)card_n9, (unsigned long)(tm_ms() - t0));
+    if (!(np.found & NP_PIO)) { fail(r, "card", "card_read_function_not_found"); return false; }
+    if (!(np.found & NP_IDLE)) { fail(r, "card", "arm7_idle_not_found"); return false; }
+    t0 = tm_ms();
+    memset(SH, 0, sizeof *SH); memset((void *)CARD_MAP, 0, 8192); memset((void *)CARD_W9, 0, 0x8000);
+    if (!fat_open()) { fail(r, "card", "sd_format_not_known"); return false; }
+    if (nds_test_frames ? !card_test_file(r) : !card_save(path, r)) return false;
+    if (!nds_test_frames || !strcmp(nds_test_name, "rec")) card_rec_file();   // "NDSTEST n rec": a test run with the record, without the picture
+    if (!card_extents(f, fsize, SH->rom, CARD_EXT_MAX, (uint32_t *)&SH->rom_exts)) { fail(r, "card", "rom_file_in_too_many_pieces"); return false; }
+    if (np.found & NP_RAW) {                                           // the direct reader: this game can reset itself (language choice, L+R+START+SELECT)
+        uint32_t s7 = (CARD_S9 + card_n9 + 31) & ~31u, e = s7 + h->arm7_size;
+        SH->k9 = CARD_S9; SH->k9_off = h->arm9_off; SH->k9_size = h->arm9_size; SH->k9_n = card_n9;
+        memcpy((void *)s7, (void *)CARD_S7, h->arm7_size);
+        SH->k7 = s7; SH->k7_off = h->arm7_off; SH->k7_size = h->arm7_size; SH->kslots = (e - 0x02800000u + CARD_BLK - 1) / CARD_BLK;
+    }
+    if (card_enc) { SH->p2[0] = rd32(h->gamecode); SH->p2[1] = h->arm9_ram; }
+    memcpy((void *)CARD_ENG9, nds_blob9, nds_blob9_size); memcpy((void *)CARD_ENG7_LD, nds_blob7, nds_blob7_size);
+    if (nds_blob7_size > CARD_ENG7_N) { fail(r, "card", "arm7_engine_too_large"); return false; }
+    BOOTLOG("NDS_ROM", "bytes=%lu pieces=%lu first=%lu ms=%lu", (unsigned long)fsize, (unsigned long)SH->rom_exts, (unsigned long)SH->rom[0].disk, (unsigned long)(tm_ms() - t0));
+    return true;
+}
+
+static bool nds_boot_run(const char *path, bool dry_run, nds_result_t *r)
 {
     memset(r, 0, sizeof(*r));
     uint32_t t_start = tm_ms();
@@ -302,6 +514,11 @@ bool nds_boot(const char *path, bool dry_run, nds_result_t *r)
 
     uint32_t slo, shi;
     stage_window(&slo, &shi);
+    uint8_t unit = 0, off9[4] = { 0 }, code[4] = { 0 };
+    // T207: not homebrew ("####"): the current tools give it the offset and unit code of a card game, and T203 sent it through card_stage.
+    bool card = isDSiMode() && read_at(f, 0x12, &unit, 1) && (unit == 0 || unit == 2) && read_at(f, 0x20, off9, 4) && rd32(off9) >= 0x4000
+                && read_at(f, 0x0C, code, 4) && memcmp(code, "####", 4);
+    if (card) { slo = CARD_HDR; shi = CARD_HDR + 0x2000; }       // header and argv above the ARM7 binary's place
     uint32_t heap_top = (uint32_t)sbrk(0);
     if (heap_top >= slo) {
         fclose(f);
@@ -329,13 +546,14 @@ bool nds_boot(const char *path, bool dry_run, nds_result_t *r)
         fclose(f); fail(r, "header", "header_crc_mismatch"); return false;
     }
 
+    bool ok_card = false;
     // Classify.
     bool homebrew = !memcmp(h.gamecode, "####", 4) || h.arm9_off < 0x4000;
     bool secure_encrypted = false;
     if (!homebrew) {
         uint8_t sa[8];
         if (read_at(f, 0x4000, sa, 8))
-            secure_encrypted = !(rd32(sa) == 0xE7FFDEFFu && rd32(sa + 4) == 0xE7FFDEFFu);
+            secure_encrypted = rd32(sa) != 0xE7FFDEFFu;        // the first word: some decrypted dumps have another second one (New Rainbow Islands (J))
     }
     r->retail = !homebrew;
     BOOTLOG("NDS_CLASS", "kind=%s unit=%s secure_area=%s modcrypt=%d",
@@ -344,10 +562,11 @@ bool nds_boot(const char *path, bool dry_run, nds_result_t *r)
             homebrew ? "none" : (secure_encrypted ? "encrypted" : "decrypted"),
             (h.flags_1c >> 1) & 1);
 
-    if (secure_encrypted) {
-        fclose(f); fail(r, "classify", "secure_area_encrypted_no_decryptor"); return false;
+    card_enc = secure_encrypted;
+    if (secure_encrypted && (h.arm9_off != 0x4000 || h.arm9_size < 0x800 || (h.unitcode & 1))) {
+        fclose(f); fail(r, "classify", "secure_area_encrypted_not_supported"); return false;
     }
-    bool twl = (h.unitcode & 0x02) && isDSiMode();
+    bool twl = (h.unitcode & 0x02) && isDSiMode() && !card;      // a DSi-enhanced card game (Pokemon Black) runs as on a DS: without its DSi parts
     if (twl && (h.flags_1c & 0x02)) {
         fclose(f); fail(r, "classify", "modcrypt_area_not_supported"); return false;
     }
@@ -370,6 +589,11 @@ bool nds_boot(const char *path, bool dry_run, nds_result_t *r)
         fclose(f); fail(r, "arm7i_dest", why); return false;
     }
 
+    if (card && !dry_run) {
+        ok_card = card_stage(f, path, fsize, &h, r);
+        fclose(f);
+        if (!ok_card) return false;
+    }
     // Lay out the staging window.
     uint32_t p = slo + 0x1000;
     uint32_t argv_at = p; p += 0x100;
@@ -377,6 +601,7 @@ bool nds_boot(const char *path, bool dry_run, nds_result_t *r)
     uint32_t s9i = p; p += twl ? ((h.arm9i_size + 31) & ~31u) : 0;
     uint32_t s7 = p;  p += (h.arm7_size + 31) & ~31u;
     uint32_t s7i = p; p += twl ? ((h.arm7i_size + 31) & ~31u) : 0;
+    if (ok_card) { s9 = CARD_S9; s7 = CARD_S7; h.arm9_size = card_n9; p = slo; }
     if (p > shi) { fclose(f); fail(r, "stage", "binaries_larger_than_stage_window"); return false; }
 
     struct { uint32_t lo, hi; const char *n; } dst[4] = {
@@ -403,13 +628,13 @@ bool nds_boot(const char *path, bool dry_run, nds_result_t *r)
     // Read the binaries.
     crash_stage = "nds_stage";
     uint32_t t_read = tm_ms();
-    bool ok = read_at(f, h.arm9_off, (void *)s9, h.arm9_size) &&
-              read_at(f, h.arm7_off, (void *)s7, h.arm7_size);
+    bool ok = ok_card || (read_at(f, h.arm9_off, (void *)s9, h.arm9_size) &&
+              read_at(f, h.arm7_off, (void *)s7, h.arm7_size));
     if (ok && twl && h.arm9i_size)
         ok = read_at(f, h.arm9i_off, (void *)s9i, h.arm9i_size);
     if (ok && twl && h.arm7i_size)
         ok = read_at(f, h.arm7i_off, (void *)s7i, h.arm7i_size);
-    fclose(f);
+    if (!ok_card) fclose(f);
     if (!ok) { fail(r, "stage", "binary_read_failed"); return false; }
     uint32_t bytes = h.arm9_size + h.arm7_size + (twl ? h.arm9i_size + h.arm7i_size : 0);
     uint32_t read_ms = tm_ms() - t_read;
@@ -432,7 +657,7 @@ bool nds_boot(const char *path, bool dry_run, nds_result_t *r)
                         path[0] == '/' && drive[strlen(drive) - 1] == '/' ? path + 1 : path);
     alen += 1;
 
-    if (r->retail) {
+    if (r->retail && !ok_card) {
         // OpenDSi does not patch card reads (yet). The game reads its own
         // ROM through the slot-1 card bus. The slot is empty or another
         // card. Record this before the jump.
@@ -461,6 +686,7 @@ bool nds_boot(const char *path, bool dry_run, nds_result_t *r)
     m->arm7_entry = h.arm7_entry;
     m->arm7i_src = s7i; m->arm7i_dst = twl ? h.arm7i_ram : 0;
     m->arm7i_len = twl ? h.arm7i_size : 0;
+    m->apply_mbk = ok_card ? 2 : 0;
     m->boot_state = BOOT7_IDLE;
 
     static boot9_params_t bp;
@@ -469,13 +695,20 @@ bool nds_boot(const char *path, bool dry_run, nds_result_t *r)
     bp.entry9 = h.arm9_entry;
     bp.hdr_src = (uint32_t)hdr;
     bp.write_twl_hdr = twl;
-    bp.write_ntr_mirror = isDSiMode() && h.unitcode == 0;
+    bp.card_id = ok_card ? CARD_ID : 0; bp.clr7 = (h.arm7_ram + h.arm7_size + 3) & ~3u;
+    bp.write_ntr_mirror = ok_card || (isDSiMode() && h.unitcode == 0);
     bp.argv_str = argv_at;
-    bp.argv_len = alen;
+    bp.argv_len = ok_card ? 0 : alen;
     bp.mbox = (uint32_t)m;
 
     DC_FlushAll();
 
+    // A card game must find empty video memory (as after a reset; our file list stayed in it).
+    // Bank C here, before the ARM7 gets it; the others in boot9_stub.
+    if (ok_card) {
+        VRAM_C_CR = VRAM_ENABLE;                             // LCDC: 0x06840000
+        for (uint32_t a = 0x06840000u; a < 0x06860000u; a += 4) *(volatile uint32_t *)a = 0;
+    }
     // VRAM C becomes ARM7 WRAM at 0x06000000 for the ARM7 stub.
     VRAM_C_CR = VRAM_ENABLE | VRAM_C_ARM7_0x06000000;
     // All shared WRAM to ARM7 (the DS boot state).
@@ -534,4 +767,17 @@ void nds_check_last_session(void)
         BOOTLOG("PREV_SESSION", "result=no_return_after_jump note=target_ran_or_hung "
                 "last=\"%s\"", last);
     }
+}
+
+// T145: radio off before the first SD read when there is no link. DSi 2026-12-23 02:28 (photo): RUN of a test NDS after the
+// 60 s wait for the link ("assoc_timeout, retry 3"), ARM7 STOP at nds_stage, SD in=167 out=166: the 1-2 MB read ran next to
+// the connection attempts (ARM7 freeze class, TEST_LOG 1k). net_shutdown came only after the read. With a link the read
+// is done as before (no failure seen there).
+bool nds_boot(const char *path, bool dry_run, nds_result_t *r)
+{
+    bool off = !dry_run && !net_linked();
+    if (off) net_pause();
+    bool ok = nds_boot_run(path, dry_run, r);
+    if (off) net_resume();                                   // only after a failure: a started program does not return
+    return ok;
 }

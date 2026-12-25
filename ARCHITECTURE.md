@@ -169,7 +169,7 @@ Two rules from testing:
 
 `/OpenDSi/host.cfg`:
 ```
-host=192.168.100.32
+host=192.168.1.2
 port=7777
 ssid=        (optional: else the DSi saved Wi-Fi settings are used)
 pass=

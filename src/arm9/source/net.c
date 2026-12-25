@@ -233,10 +233,13 @@ static void cmd_ls(const char *path)
             continue;
         snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
         struct stat s;
-        if (stat(full, &s) == 0 && S_ISDIR(s.st_mode))
+        // T194: one search of the folder per file (was two), and progress for the watchdog: ~230 long names took > 3 s = a restart.
+        bool ok = stat(full, &s) == 0;
+        if (ok && S_ISDIR(s.st_mode))
             sendf("D %s", e->d_name);
         else
-            sendf("F %s %ld", e->d_name, (long)(stat(full, &s) == 0 ? s.st_size : -1));
+            sendf("F %s %ld", e->d_name, ok ? (long)s.st_size : -1L);
+        crash_main_beat++;
     }
     closedir(d);
     sendf("END");
@@ -821,8 +824,18 @@ void net_shutdown(void)
     net_close();
     st = NS_OFF;
     if (Wifi_CheckInit()) {
+        // Radio off, then the same wait as net_pause before any SD access: SD
+        // access while the ARM7 still stops the radio is the ARM7 freeze class
+        // (TEST_LOG 1k). DSi 2026-12-20 21:03: RUN of a test NDS while the link
+        // retried, ARM7 STOP at nds_stage, SD in=113 out=112 ("state=shutdown"
+        // and NDS_JUMP never reached the log).
+        // No Wifi_Deinit: right after Wifi_DisableWifi it always returned at
+        // once (the ARM7 still had the radio on); after the wait it calls
+        // wifi_lwip_deinit, which stops with libndsCrash ("DSWifi can't be
+        // disabled if lwIP is active"; DSi 22:07). The next program starts its
+        // own ARM7 code.
         Wifi_DisableWifi();
-        Wifi_Deinit();
+        if (!paused) for (int i = 0; i < 15; i++) { crash_main_beat++; swiWaitForVBlank(); }
         BOOTLOG("NET", "state=shutdown");
     }
 }

@@ -11,7 +11,7 @@ NEW="$1"; GOOD="$2"; OUT="device_logs/install_$(date +%m%d_%H%M)_${3:-new}"; mkd
 for f in "$NEW" "$GOOD"; do [ -f "$f" ] || { echo "FAIL: no such file $f"; exit 1; }; done
 dsi() { timeout 400 python3 -u src/tools/opendsi.py --wait 300 "$@"; }
 last_boot() { python3 -c "import sys; s=open(sys.argv[1],errors='replace').read(); print(s[s.rfind(' BOOT version='):])" "$1"; }
-until ping -c1 -t3 192.168.100.34 >/dev/null 2>&1; do sleep 30; done
+until ping -c1 -t3 192.168.1.3 >/dev/null 2>&1; do sleep 30; done
 echo "DSi up $(date)"; sleep 30
 dsi ping logs:"$OUT/before" push:"$GOOD":/OpenDSi_prev.nds > "$OUT/l1.txt" 2>&1 || { echo "FAIL: step 1/2, nothing changed (see $OUT/l1.txt)"; exit 1; }
 dsi ping push:"$NEW":/OpenDSi.nds push:"$NEW":/boot.nds reboot > "$OUT/l2.txt" 2>&1 || { echo "FAIL: step 3 push (see $OUT/l2.txt): check boot.nds before any restart"; exit 1; }

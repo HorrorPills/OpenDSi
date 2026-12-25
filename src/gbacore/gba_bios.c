@@ -78,6 +78,67 @@ static void out_byte(out_t *o, u8 b)
 void (*gba_long_beat)(void);
 #define LONG_BEAT(t) do { if (gba_long_beat && !(++(t) & 0x3FFF)) gba_long_beat(); } while (0)
 
+u8 *gba_out_span(gba_t *g, u32 a, u32 bytes, bool half);
+void gba_out_done(gba_t *g, u32 a, u32 bytes, u32 writes);
+const u8 *gba_in_seg(gba_t *g, u32 a, u32 *left);
+
+// T160: LZ77 straight into the target memory (lz77 below went through the bus for every byte). Same bytes, marks, write count and
+// scratch window as lz77. false: nothing changed (target not in one plain piece, or the source can lie in the target).
+static bool lz77_direct(gba_t *g, u32 src, u32 dst, u32 size, bool vram)
+{
+    u8 *const dh = gba_out_span(g, dst, size, vram), *win = g->scratch;
+    if (!dh || !size) return false;
+    u32 sr = src >> 24, left = 0, beat = 0;
+    if (sr != 2 && sr != 3 && (sr < 8 || sr > 0xC)) return false;
+    if (sr < 4) {
+        u32 most = size + (size >> 3) + 32;                     // a stream is at most 9/8 of its output
+        const u8 *s = gba_in_seg(g, src, &left);
+        if (most > left || (s < dh + size && dh < s + most)) return false;
+        left = 0;
+    }
+    u8 *d = dh, *const end = dh + size, last = end[-1];
+    const u8 *sp = NULL;
+    while (d < end) {
+        LONG_BEAT(beat);
+        u8 tmp[17];
+        const u8 *p;
+        if (left < 17) sp = gba_in_seg(g, src, &left);
+        bool edge = left < 17;                                  // one group (at most 17 bytes) can cross the end of the piece
+        if (edge) {
+            u32 f = tmp[0] = gba_read8(g, src), n = 8;
+            for (; f; f &= f - 1) n++;
+            for (u32 i = 1; i <= n; i++) tmp[i] = gba_read8(g, src + i);
+            p = tmp;
+        } else p = sp;
+        const u8 *const p0 = p;
+        u32 flags = (u32)*p++ << 24;
+        if (!flags && end - d >= 8) {
+            d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = p[3]; d[4] = p[4]; d[5] = p[5]; d[6] = p[6]; d[7] = p[7];
+            d += 8; p += 8;
+        } else for (int i = 0; i < 8 && d < end; i++, flags <<= 1) {
+            if (!(flags & 0x80000000u)) { *d++ = *p++; continue; }
+            u32 b1 = p[0], len = (b1 >> 4) + 3, disp = (((b1 & 15) << 8) | p[1]) + 1;
+            p += 2;
+            if (len > (u32)(end - d)) len = (u32)(end - d);
+            while (len && disp > (u32)(d - dh)) { *d = win[((u32)(d - dh) - disp) & 0xFFF]; d++; len--; }     // before the start: the old window
+            const u8 *q = d - disp;
+            for (; len; len--) *d++ = *q++;
+        }
+        u32 used = (u32)(p - p0);
+        src += used;
+        if (edge) left = 0;
+        else { sp += used; left -= used; }
+    }
+    for (u32 o = size > 4096 ? size - 4096 : 0; o < size; ) {       // the window as lz77 leaves it
+        u32 w = o & 0xFFF, n = 4096 - w < size - o ? 4096 - w : size - o;
+        memcpy(win + w, dh + o, n);
+        o += n;
+    }
+    if (vram && (size & 1)) { end[-1] = last; size--; }             // 16-bit writes: an odd last byte is never written
+    gba_out_done(g, dst, size, vram ? size >> 1 : size);
+    return true;
+}
+
 static void lz77(gba_t *g, u32 src, u32 dst, bool vram)
 {
     u32 beat = 0;
@@ -88,6 +149,7 @@ static void lz77(gba_t *g, u32 src, u32 dst, bool vram)
     // Keep a copy of output for back-references (VRAM writes are 16-bit).
     // GBA LZ77: displacement <= 4096, so a 4 KB ring is enough (was 256 KB
     // of static memory); it lives in the shared GBA scratch buffer.
+    if (lz77_direct(g, src, dst, size, vram)) { GBA_CYC(g, size * 3); return; }
     u8 *win = g->scratch;
     while (done < size) {
         LONG_BEAT(beat);
@@ -167,6 +229,33 @@ static void huff(gba_t *g, u32 src, u32 dst)
     u32 out = 0, outbits = 0, written = 0;
     u32 node = tree + 1;
     u32 beat = 0;
+    if ((src >> 24) - 8 <= 4 && !(src & 1) && size) {           // T162: data in ROM: the tree is read once (one node per bit went through the bus)
+        static u8 tb[512];
+        for (u32 i = 0; i < tree_size; i++) tb[i] = gba_read8(g, tree + i);
+        #define TREE(o) ((o) < tree_size ? tb[o] : gba_read8(g, tree + (o)))
+        u32 at = 1, nv = TREE(1);
+        const u32 top = nv;
+        while (written < size) {
+            LONG_BEAT(beat);
+            u32 word = gba_read32(g, data);
+            data += 4;
+            for (u32 b = 32; b && written < size; b--, word <<= 1) {
+                u32 right = word >> 31, leaf = nv & (0x80u >> right);
+                at = (at & ~1u) + ((nv & 0x3F) + 1) * 2 + right;
+                nv = TREE(at);
+                if (!leaf) continue;
+                out |= nv << outbits;
+                outbits += bits;
+                at = 1; nv = top;
+                if (outbits == 32) {
+                    gba_write32(g, dst, out);
+                    dst += 4; written += 4; out = 0; outbits = 0;
+                }
+            }
+        }
+        #undef TREE
+        return;
+    }
     while (written < size) {
         LONG_BEAT(beat);
         u32 word = gba_read32(g, data);
@@ -291,6 +380,11 @@ static const u32 semi16[13] = { 65536, 69433, 73562, 77936, 82570, 87480, 92682,
 bool gba_hle_swi(gba_t *g, u32 n)
 {
     u32 *r = g->r;
+    // T143: decompression calls (0x10-0x18) with a source in the BIOS area do nothing. GBATEK says this for CpuSet /
+    // CpuFastSet only; here it is INFERRED: Yoshi's Island (SMA3) calls LZ77 with source 0 at a level start (Froggers too).
+    // The size is then the BIOS open-bus value: 14.9 MB of output, all of EWRAM lost, 15-20 s per call on the DSi with the
+    // sound in a loop. The game runs on real hardware, so the real BIOS cannot do that. (8 cycles: as cpu_set.)
+    if (n - 0x10 <= 8 && !(r[0] & 0x0E000000)) { GBA_CYC(g, 8); return true; }
     switch (n) {
     case 0x00: {                                            // SoftReset
         u8 ram = g->iwram[0x7FFA];                          // return flag, read before the clear
@@ -355,7 +449,7 @@ bool gba_hle_swi(gba_t *g, u32 n)
     case 0x06: case 0x07: {                                 // Div, DivArm
         s32 num = (s32)(n == 6 ? r[0] : r[1]), den = (s32)(n == 6 ? r[1] : r[0]);
         if (den == 0) { r[0] = num < 0 ? (u32)-1 : 1; r[1] = (u32)num; r[3] = 1; if (n == 6) r[2] = 0xEF060000; return true; }
-        s32 q = div32(num, den), m = (num == (s32)0x80000000 && den == -1) ? 0 : num % den;
+        s32 q = div32(num, den), m = (s32)((u32)num - (u32)q * (u32)den);      // T211: was num % den: a second (software) division
         r[0] = (u32)q; r[1] = (u32)m; r[3] = q < 0 ? 0u - (u32)q : (u32)q;
         if (n == 6) r[2] = 0xEF060000;                      // the BIOS leaves the SWI opcode in r2
         GBA_CYC(g, 40);

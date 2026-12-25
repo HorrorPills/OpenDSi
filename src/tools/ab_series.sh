@@ -1,7 +1,7 @@
 #!/bin/bash
 # Wait until the DSi answers, then run Lazarus benches: label:EXTRA ...
 cd "$(dirname "$0")/../.."
-until ping -c 1 -t 3 192.168.100.34 >/dev/null 2>&1; do sleep 30; done
+until ping -c 1 -t 3 192.168.1.3 >/dev/null 2>&1; do sleep 30; done
 sleep 20
 for spec in "$@"; do
     label="${spec%%:*}"; extra="${spec#*:}"; [ "$extra" = "$spec" ] && extra=""

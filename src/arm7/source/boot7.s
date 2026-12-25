@@ -16,6 +16,7 @@
     .equ MB_ISRC,     104
     .equ MB_IDST,     108
     .equ MB_ILEN,     112
+    .equ MB_MBK,      152
 
 boot7_stub_start:
     msr   cpsr_c, #0xDF          @ system mode, IRQ+FIQ off
@@ -62,6 +63,45 @@ boot7_stub_start:
     subs  r3, r3, #4
     b     3b
 4:
+    ldr   r1, [r0, #MB_MBK]      @ 2: a DS card game: the DS hardware (no new shared WRAM, DS BIOS, no DSi DMA/sound/IRQ changes)
+    cmp   r1, #2
+    bne   6f
+    mov   r1, #0
+    str   r1, [r12, #0x218]      @ IE2 = 0: the SD interrupt of our own driver (a DS game does not know it: endless interrupts)
+    mvn   r2, #0
+    str   r2, [r12, #0x21C]      @ IF2 = clear all
+    strh  r1, [r12, #4]          @ DISPSTAT: no VBlank interrupt of ours (it would wait in IF for the game)
+    add   r3, r12, #0x130
+    strh  r1, [r3, #2]           @ KEYCNT
+    mov   r2, #0x400
+7:  str   r1, [r12, r2]          @ sound channels off
+    add   r2, r2, #0x10
+    cmp   r2, #0x500
+    bne   7b
+    mvn   r2, #0
+    str   r2, [r12, #0x214]      @ IF = clear all
+    add   r3, r12, #0x4000
+    str   r1, [r3, #0x54]        @ MBK6, MBK7: no windows
+    str   r1, [r3, #0x58]
+    ldr   r2, =0x07080700        @ MBK8: 32 KB of WRAM-C at 03700000h, where no DS game looks: the card engine
+    str   r2, [r3, #0x5C]
+    ldr   r2, =0x02FA0000
+    ldr   r4, =0x03700000
+    add   r5, r2, #0x4000
+8:  ldr   r6, [r2], #4
+    str   r6, [r4], #4
+    cmp   r2, r5
+    bne   8b
+    ldr   r1, [r3, #0x08]        @ SCFG_EXT7
+    ldr   r2, =0x00013F87
+    bic   r1, r1, r2
+    str   r1, [r3, #0x08]
+    ldr   r1, =0x0303
+    strh  r1, [r3]               @ SCFG_ROM: DS BIOS on both CPUs
+    ldr   r2, =0x0370000C        @ card engine: decrypts the secure area if the ROM has an encrypted one (keeps all registers but r2)
+    mov   lr, pc
+    bx    r2
+6:
     mov   r1, #2                 @ BOOT7_COPIED
     str   r1, [r0, #MB_STATE]
 5:  ldr   r1, [r0, #MB_STATE]    @ wait for BOOT9_GO
@@ -72,6 +112,10 @@ boot7_stub_start:
     add   r3, r12, #0x180
     strh  r1, [r3]               @ IPCSYNC = 0
     ldr   r1, [r0, #MB_ENTRY]
+    ldr   r4, [r0, #MB_MBK]      @ card game: the ARM9 waits for this, then it clears this VRAM bank
+    cmp   r4, #2
+    moveq r4, #5                 @ BOOT7_LEFT
+    streq r4, [r0, #MB_STATE]
     mov   r0, #0
     mov   r2, #0
     mov   r3, #0

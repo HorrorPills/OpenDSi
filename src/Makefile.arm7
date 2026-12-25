@@ -108,7 +108,7 @@ CXXFLAGS	:= $(WARNFLAGS) $(INCLUDEFLAGS) $(DEFINES) \
 		   -fno-exceptions -fno-rtti \
 		   -specs=$(SPECS) $(CXXFLAGS)
 
-LDFLAGS		:= $(ARCH) $(LIBDIRSFLAGS) -Wl,-Map,$(MAP) $(DEFINES) \
+LDFLAGS		:= -Wl,--wrap=sdmmcMsgHandler $(ARCH) $(LIBDIRSFLAGS) -Wl,-Map,$(MAP) $(DEFINES) \
 		   -Wl,--start-group $(LIBS) -Wl,--end-group -specs=$(SPECS) \
 		   $(LDFLAGS)
 

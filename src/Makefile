@@ -80,11 +80,19 @@ endif
 ifneq ($(DEV),1)
 M4AFAST		?= 1
 TIER		?= 1
+# Direct jumps between translated blocks. All tests on the DSi use this option.
+XDEF		?= -DODSI_XLINK
 endif
 
 # Release and DEV objects differ (ODSI_DEV): a mode change cleans the ARM9 build.
 BUILD_MODE := $(if $(DEV),dev,release)$(if $(IPROF),-iprof,)$(if $(XLPROF),-xlprof,)$(if $(filter 1,$(M4AFAST)),-m4afast,)$(if $(filter 1,$(TIER)),-tier,)$(if $(XDEF),-x$(subst $() ,,$(XDEF)),)
-arm9:
+# DS card games: the two SD card engines (cardeng/) as byte arrays in the ARM9 binary.
+CARDENG	:= $(filter-out %.elf,$(wildcard cardeng/*))
+arm9/source/nds_blobs.c: $(CARDENG)
+	@echo "  CARDENG $@"
+	$(V)PATH="$(WONDERFUL_TOOLCHAIN)/toolchain/gcc-arm-none-eabi/bin:$$PATH" sh cardeng/build.sh >/dev/null
+
+arm9: arm9/source/nds_blobs.c
 	$(V)if [ -f build/.mode ] && [ "$$(cat build/.mode)" != "$(BUILD_MODE)" ]; then \
 		echo "  MODE $(BUILD_MODE): clean ARM9 objects"; $(MAKE) -f Makefile.arm9 clean --no-print-directory >/dev/null; fi
 	$(V)mkdir -p build && echo $(BUILD_MODE) > build/.mode
@@ -120,9 +128,11 @@ endif
 
 $(ROM): arm9 arm7
 	@echo "  NDSTOOL $@"
+	$(V)head -c 156 /dev/zero > build/blank_logo.bin
 	$(V)$(BLOCKSDS)/tools/ndstool/ndstool -c $@ \
 		-7 build/arm7.elf -9 build/arm9.elf \
 		-b $(GAME_ICON) "$(GAME_FULL_TITLE)" \
+		-o build/blank_logo.bin \
 		$(NDSTOOL_ARGS)
 
 sdimage:

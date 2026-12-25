@@ -34,19 +34,23 @@ __attribute__((target("arm"), noinline)) void nwcode_mpu(void)
     leaveCriticalSection(old);
 }
 
+__attribute__((target("arm")))
 void nwcode_init(void)
 {
     u32 n = (u32)(__nwram_end - __nwram_start);
     if (!n) { nwcode_ok = true; nwcode_why = "empty"; return; }
     if (!isDSiMode() || !nwramIsAvailable()) { nwcode_why = "no_nwram"; return; }
+    // T97: WRAM-C/B/A are at 0x03000000 (was 0x03700000): MPU region 3 = 16 MB (SDK: 8 MB). The distance to the GBA
+    // addresses keeps a wrong-region access of translated code out of the user windows (xlate.c fm_begin).
+    asm volatile("mcr p15,0,%0,c6,c3,0" :: "r"(0x0300002F));
     for (int i = 0; i < 8; i++) {                       // never take a slot the ARM7 owns
         u32 b = (XMBK(4 + i / 4) >> (8 * (i & 3))) & 0xFF;
         if ((b & 0x80) && (b & 3) == 1) { nwcode_why = "arm7_slot"; return; }
     }
     for (int i = 0; i < 8; i++)
         if (nwramMapWramCSlot(i, NWRAM_C_SLOT_MASTER_ARM9, i, true) != 0) { nwcode_why = "map"; return; }
-    nwramSetBlockMapping(NWRAM_BLOCK_C, 0x03700000, 0x40000, NWRAM_BLOCK_IMAGE_SIZE_256K);
-    vu32 *nw = (vu32 *)0x03700000;
+    nwramSetBlockMapping(NWRAM_BLOCK_C, 0x03000000, 0x40000, NWRAM_BLOCK_IMAGE_SIZE_256K);
+    vu32 *nw = (vu32 *)0x03000000;
     nw[0] = 0x12345678; nw[0xFFFF] = 0x9ABCDEF0;
     if (nw[0] != 0x12345678 || nw[0xFFFF] != 0x9ABCDEF0) { nwcode_why = "rw"; return; }
     nwcode_mpu();
@@ -65,3 +69,37 @@ void nwcode_log(void)
             (unsigned long)(__nwram_end - __nwram_start), (unsigned long)(uintptr_t)__nwram_start,
             (unsigned long)(__nwbss_end - __nwbss_start));
 }
+
+#if defined(ARM9) && !defined(ODSI_DEV)
+// T109: the C library's memcmp compares byte by byte from main RAM (ln_build_old's line logs: Advance GTA 136 k,
+// Sword of Mana 118 k cycles per frame). Aligned words here, 4 per step; the byte loop finds the first difference.
+__attribute__((section(".nwtail2"), noinline, used, target("arm"), optimize("O2")))
+int odsi_memcmp(const void *pa, const void *pb, size_t n)   // not the global memcmp: nwcode_init checks this NWRAM copy with that one
+{
+    const unsigned char *a = pa, *b = pb;
+    if (!(((uintptr_t)a | (uintptr_t)b) & 3)) {
+        size_t w = n >> 4;
+        if (w) {
+            const unsigned char *a0 = pa;
+            __asm__ volatile(
+                "1:  ldmia   %0!, {r3, r4, r5, r12}\n"
+                "    ldmia   %1!, {r6, r7, r8, lr}\n"
+                "    cmp     r3, r6\n"
+                "    cmpeq   r4, r7\n"
+                "    cmpeq   r5, r8\n"
+                "    cmpeq   r12, lr\n"
+                "    bne     2f\n"
+                "    subs    %2, %2, #1\n"
+                "    bne     1b\n"
+                "    b       3f\n"
+                "2:  sub     %0, %0, #16\n"            // the bytes below find it
+                "    sub     %1, %1, #16\n"
+                "3:\n"
+                : "+r"(a), "+r"(b), "+r"(w) : : "r3", "r4", "r5", "r6", "r7", "r8", "r12", "lr", "cc", "memory");
+            n -= (size_t)(a - a0);
+        }
+    }
+    for (; n; n--, a++, b++) if (*a != *b) return *a - *b;
+    return 0;
+}
+#endif

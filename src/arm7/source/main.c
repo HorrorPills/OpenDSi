@@ -5,6 +5,9 @@
 #include <stddef.h>
 #include <string.h>
 
+#include <nds/arm7/sdmmc.h>
+#include <nds/arm7/codec.h>
+#include "../../cardeng/card.h"
 #include "../../common/odsi_shared.h"
 
 // Boot stub in boot7.s. Position independent. Runs from VRAM.
@@ -52,6 +55,25 @@ static void sd_value_wrap(u32 value, void *userdata)
     d->sd_out++;
 }
 
+// T209: the black box goes to its own sector (odsi_shared.h), from the main loop, just before the restart.
+static void box_write(void)
+{
+    volatile uint32_t *b = ODSI_BOX; uint32_t *t = (uint32_t *)(ODSI_MBOX_ADDR + ODSI_BOX_OFFSET + 512), s = b[1];
+    if (!isDSiMode() || b[0] != ODSI_BOX_MAGIC || !s || b[2] != ~s) return;
+    if (SDMMC_readSectors(SDMMC_DEV_CARD, s, t, 1) || t[0] != ODSI_BOX_MAGIC || t[1] != s || t[2] != ~s) return;   // not our sector: no write
+    for (int i = 0; i < 128; i++) t[i] = b[i];
+    for (int k = 0; k < 2; k++) {                                // the texts: stage, game
+        const char *p = (const char *)b[11 + k]; char *o = (char *)(t + (k ? 84 : 80)); int n = k ? 47 : 15;
+        if ((uint32_t)p < 0x02000000u || (uint32_t)p >= 0x02F80000u) p = "?";
+        while (n-- && *p) *o++ = *p++;
+        *o = 0;
+    }
+    const volatile uint32_t *d = (const volatile uint32_t *)ODSI_A7DIAG;
+    for (int i = 0; i < 8; i++) t[96 + i] = d[i];
+    t[3] = 1;
+    SDMMC_writeSectors(SDMMC_DEV_CARD, s, t, 1);
+}
+
 static void vblank_handler(void)
 {
     odsi_a7diag_t *d = ODSI_A7DIAG;
@@ -73,7 +95,8 @@ static void vblank_handler(void)
     // Watchdog of the ARM9 (odsi_shared.h): restart when its beat stops.
     static uint32_t wd_last, wd_frames;
     odsi_wd7_t *w = ODSI_WD7;
-    if (w->armed != ODSI_WD7_MAGIC || w->arm9_beat != wd_last) {
+    if (w->armed == ODSI_WD7_MAGIC && w->pad[0] == ODSI_WD7_DEAD && wd_frames < ODSI_WD7_S * 60) wd_frames = ODSI_WD7_S * 60;   // T209: no wait
+    else if (w->armed != ODSI_WD7_MAGIC || w->arm9_beat != wd_last) {
         wd_last = w->arm9_beat;
         wd_frames = 0;
     } else if (++wd_frames == ODSI_WD7_S * 60) {
@@ -151,6 +174,25 @@ static void odsi_fifo_cmd(u32 value)
         SCHANNEL_TIMER(0) = (u16)ODSI_MBOX->snd_timer;
         SCHANNEL_TIMER(1) = (u16)ODSI_MBOX->snd_timer;
         break;
+    case ODSI_CMD_SND_SET: {                       // T199: per stream
+        odsi_mbox_t *m = ODSI_MBOX;
+        if (!sound_on) { enableSound(); sound_on = true; }
+        master_volume();
+        u32 cr[2] = { 0, 0 };
+        for (int ch = 0; ch < 2; ch++) {
+            if (!m->ds[ch].act) continue;
+            cr[ch] = SCHANNEL_ENABLE | SOUND_REPEAT | SOUND_FORMAT_8BIT | SOUND_VOL(m->ds[ch].vol) | SOUND_PAN(m->ds[ch].pan);
+            if (m->ds[ch].act == 1) {
+                SCHANNEL_CR(ch) = 0;
+                SCHANNEL_SOURCE(ch) = m->snd_src[ch];
+                SCHANNEL_REPEAT_POINT(ch) = 0;
+                SCHANNEL_LENGTH(ch) = m->snd_words;
+            }
+            SCHANNEL_TIMER(ch) = m->ds[ch].timer;
+        }
+        for (int ch = 0; ch < 2; ch++) if (cr[ch]) SCHANNEL_CR(ch) = cr[ch];   // still on: no restart, only volume and side
+        break;
+    }
     case ODSI_CMD_SND_STOP:
         SCHANNEL_CR(0) = 0;
         SCHANNEL_CR(1) = 0;
@@ -197,12 +239,43 @@ static void arm7_exception_handler(void)
         ;
 }
 
+// The touch and sound chip to its DS mode: DS games know only the DS touch protocol (order and values: GBATEK, "nds_mode_tsc_init_list").
+// Nothing of ours may talk to the chip after this.
+static uint8_t rtc_rd(uint8_t c) { uint8_t cmd[1] = { c }, v[1] = { 0 }; rtcTransaction(cmd, 1, v, 1); return v[0]; }
+// The clock chip has its own battery and keeps an interrupt signal that some program switched on, for ever. DS games listen to that line: with the
+// "once a second" signal the ARM7 of Mario Kart DS did not sleep for half of each second, and the game got slower and faster in that beat (DSi, 2026-12-24).
+// INT1 off; INT2 (an alarm) only if it has gone off. The time is not touched.
+static uint32_t rtc_quiet(void)
+{
+    uint8_t s1 = rtc_rd(READ_STATUS_REG1), s2 = rtc_rd(READ_STATUS_REG2), keep = s2 & (s1 & STATUS_INT2 ? 0x30 : 0x70);
+    if (keep != s2) { uint8_t w[2] = { WRITE_STATUS_REG2, keep }; rtcTransaction(w, 2, NULL, 0); }
+    return (uint32_t)s2 | (uint32_t)s1 << 8 | (uint32_t)rtc_rd(READ_STATUS_REG2) << 16;
+}
+static void ds_chip_mode(void)
+{
+    static const uint8_t list[][3] = {
+        {1, 0x26, 0xA7}, {1, 0x27, 0xA7},                              // speaker volume, left and right
+        {1, 0x2E, 0x03}, {3, 0x03, 0x00}, {1, 0x21, 0x20}, {1, 0x22, 0xF0}, {1, 0x22, 0x70}, {0, 0x52, 0x80}, {0, 0x51, 0x00},
+    };
+    for (unsigned i = 0; i < sizeof list / sizeof list[0]; i++) cdcWriteReg(list[i][0], list[i][1], list[i][2]);
+    cdcWriteReg(3, 0x02, cdcReadReg(3, 0x02) | 0x80);
+    cdcWriteReg(0xFF, 0x05, 0x00);                                     // the last write: DS mode from here
+    // The amplifier bit of the power registers belongs to the DS mode (DSi mode: no effect), and games expect it on (GBATEK: "And, set powerman[0].bit0=1").
+    uint32_t pm = readPowerManagement(0);
+    writePowerManagement(0, (pm & 0x3F) | 0x0D);                       // amplifier and both backlights
+    uint32_t rq = rtc_quiet();                                         // for the record: status 2 before | status 1, status 2 after
+    SH->p1[1] = 0x100 | pm | rq << 16; SH->p1[2] = 0x100 | readPowerManagement(0) | (rq >> 16) << 16;
+    *(volatile uint16_t *)0x04004C04 |= 0x100;                          // wireless: the DS hardware (a DS game that starts it would wait for ever)
+}
 static void do_boot_handoff(void)
 {
+    // A DS card game: its SD engine must know how the card counts (sectors or bytes).
+    if (isDSiMode() && ODSI_MBOX->apply_mbk == 2) { SdmmcInfo si; SDMMC_getDevInfo(SDMMC_DEV_CARD, &si); SH->sdhc = si.type >= 4; }
     // Stop the RTC timer and all IRQ sources before we leave libnds.
     REG_IME = 0;
     REG_IE = 0;
     REG_IF = ~0u;
+    if (isDSiMode() && ODSI_MBOX->apply_mbk == 2) ds_chip_mode();       // interrupts are off: no touch read of ours can come between
 
     size_t len = (size_t)(boot7_stub_end - boot7_stub_start);
     volatile uint32_t *dst = (volatile uint32_t *)ARM7_STUB_ADDR;
@@ -256,8 +329,10 @@ int main(void)
     while (!exit_loop) {
         if (boot_request)
             do_boot_handoff();
-        if (wd7_reboot)
-            systemReboot();             // ARM7: I2C reset (DSi) / power control
+        if (wd7_reboot) {
+            wd7_reboot = false; box_write();
+            systemReboot();             // (the VBlank IRQ restarts too, 4 s later, when the card does not answer)
+        }
         if (rtc_set) {                     // internet clock (ARM9 clock.c): local time to the RTC
             odsi_mbox_t *m = ODSI_MBOX;
             rtc_set = false;

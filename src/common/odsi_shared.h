@@ -18,6 +18,7 @@
 #define ODSI_CMD_JINGLE     0x08  // ARM7 plays mailbox snd_src[0] once on channel 0 (UI boot jingle)
 #define ODSI_CMD_HW_GET     0x09  // ARM7 reads volume / backlight / battery into mailbox hw, sets hw.valid
 #define ODSI_CMD_HW_SET     0x0A  // DSi: ARM7 writes mailbox hw.vol (0-31) / hw.bright (0-4) over I2C
+#define ODSI_CMD_SND_SET    0x0C  // T199: ARM7 applies mailbox ds[2] (start / settings of each GBA sound stream)
 #define ODSI_CMD_RTC_SET    0x0B  // ARM7 writes mailbox rtc (year 0-99, 24 h) to the RTC, resyncs, sets rtc.done
 
 // Mailbox in main RAM. ARM7 has no cache. ARM9 must flush the range.
@@ -46,6 +47,15 @@ typedef struct {
     volatile uint32_t pad[6];
 } odsi_wd7_t;
 #define ODSI_WD7 ((odsi_wd7_t *)(ODSI_MBOX_ADDR + ODSI_WD7_OFFSET))
+// Black box (T209): what the ARM9 did last, for a stop that cannot reach CRASH.LOG (a fault in the SD or heap code: the crash
+// handler uses the same code). The ARM9 fills it (exceptions, 4 Hz tick), the ARM7 watchdog writes it to ONE sector of the card, that
+// of /OpenDSi/logs/BLACKBOX.BIN (512 bytes, made by the ARM9), and only when that sector already holds the marker and its own number.
+// Words: 0 magic, 1 sector, 2 ~sector, 3 written (ARM7) | 8 beat, 9 pc, 10 spsr of the last tick, 11 stage, 12 rom (pointers), 13 SD busy,
+// 14 exceptions | 16-33 first fault r0-r15 cpsr spsr | 34-51 second | 52-75 stack | 80-95 stage, rom text (ARM7) | 96-103 ARM7 markers
+#define ODSI_BOX_OFFSET     0x800u
+#define ODSI_BOX_MAGIC      0x584F424Fu  // "OBOX"
+#define ODSI_BOX ((volatile uint32_t *)(ODSI_MBOX_ADDR + ODSI_BOX_OFFSET))
+#define ODSI_WD7_DEAD       0x44414544u  // odsi_wd7_t.pad[0]: the ARM9 gave up (fault in its fault handler): restart now
 #define ODSI_MBOX_MAGIC     0x4953444Fu  // "ODSI"
 // ARM7 stage markers (own 32-byte cache line; the ARM7 writes, the ARM9 only
 // invalidates and reads). When the ARM7 stops (red bottom screen) the ARM9
@@ -69,6 +79,7 @@ enum {
     BOOT7_IN_STUB = 1,   // ARM7 runs from VRAM, IRQs off
     BOOT7_COPIED = 2,    // ARM7 binary is at its destination
     BOOT9_GO = 3,        // ARM9 tells ARM7 to jump
+    BOOT7_LEFT = 5,      // card game: ARM7 is about to jump out of VRAM bank C (some instructions left)
     BOOT9_IN_STUB = 4,   // ARM9 runs from ITCM, IRQs off: ARM7 may copy
 };
 
@@ -106,6 +117,9 @@ typedef struct {
     struct { volatile uint8_t vol, bright, valid, batt; } hw __attribute__((aligned(32)));
     // Internet clock: the ARM9 writes local time here, then ODSI_CMD_RTC_SET (own cache line).
     struct { volatile uint8_t year, month, day, wday, hour, min, sec, done; } rtc __attribute__((aligned(32)));
+    // T199: the two GBA Direct Sound streams, each with its own rate, volume and side (own cache line).
+    // act: 0 nothing, 1 start (from the ring start), 2 timer / volume / pan of the running channel
+    struct { uint16_t timer; uint8_t vol, pan, act, pad[3]; } ds[2] __attribute__((aligned(32)));
 } odsi_mbox_t;
 // (checked on both CPUs: the mailbox must end before the ARM7 marker line)
 _Static_assert(sizeof(odsi_mbox_t) <= ODSI_A7DIAG_OFFSET, "mailbox size");

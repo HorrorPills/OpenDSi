@@ -2,7 +2,6 @@ backup/
 TEST_ROMS/
 emu/
 *.nds
-!dist/sd/**/*.nds
 build/
 *.elf
 *.map
@@ -32,3 +31,6 @@ CRASH_PHOTOS/
 src/tools/a9sim/a9sim
 src/tools/a9sim/a9sim_pgo
 src/tools/a9sim/a9sim.dSYM/
+
+# release packages (GitHub release downloads)
+dist/

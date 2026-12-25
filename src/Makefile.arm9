@@ -153,6 +153,9 @@ CXXFLAGS	:= $(WARNFLAGS) $(INCLUDEFLAGS) $(DEFINES) \
 # measured: the core ran 14 % slower). Target-specific: the last -O wins.
 $(BUILDDIR)/gbacore/%.c.o: CFLAGS += -O3
 $(BUILDDIR)/arm9/source/gba_run.c.o: CFLAGS += -O3
+# CRASH.LOG CONTEXT: commit id (+ = uncommitted changes); crash.c is rebuilt every time (tiny, cold).
+ODSI_GIT := $(shell git rev-parse --short=9 HEAD 2>/dev/null || echo none)$(shell git diff --quiet HEAD -- . 2>/dev/null || echo +)
+$(BUILDDIR)/arm9/source/crash.c.o: CFLAGS += -DODSI_GIT=\"$(ODSI_GIT)\"
 
 LDFLAGS		:= $(ARCH) $(LIBDIRSFLAGS) -Wl,-Map,$(MAP) $(DEFINES) \
 		   -Wl,--start-group $(LIBS) -Wl,--end-group -specs=$(SPECS) \
@@ -307,3 +310,8 @@ $(SOURCES_S) $(SOURCES_C) $(SOURCES_CPP): $(HEADERS_ASSETS)
 # --------------------------------------
 
 -include $(DEPS)
+
+# (at the end: a rule above "all" would become the default goal)
+$(BUILDDIR)/arm9/source/crash.c.o: FORCE
+.PHONY: FORCE
+FORCE:
