@@ -146,6 +146,7 @@ checked against reference runs of many games before it is used.
 
 | Method in OpenDSi | Paper |
 |---|---|
+| Code memory in parts: hot blocks and their helpers stay in reach of one direct branch (±32 MB), small veneers do the rest; a changed branch is written back and removed from the instruction cache | Hartley, Zakkak, Nisbet, Kotselidis, Luján: [Just-In-Time Compilation on ARM—A Closer Look at Call-Site Code Consistency](https://doi.org/10.1145/3546568), 2022 |
 | Hash tables from the target of a computed jump to its translated code | d'Antras, Gorgovan, Garside, Luján: [Optimizing Indirect Branches in Dynamic Binary Translators](https://doi.org/10.1145/2866573), 2016 |
 | The most used blocks move to the small fast memories (ITCM, NWRAM) | Baiocchi, Childers, Davidson, Hiser: [Enabling dynamic binary translation in embedded systems with scratchpad memory](https://doi.org/10.1145/2362336.2399178), 2012 |
 | Code memory with a fixed size; the oldest part is removed in one large piece | Hazelwood, Smith: [Managing bounded code caches in dynamic binary optimization systems](https://doi.org/10.1145/1162690.1162692), 2006 |
