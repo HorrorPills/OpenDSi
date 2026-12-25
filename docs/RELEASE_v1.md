@@ -9,7 +9,7 @@ on every game stays the long-term goal; it is not a v1.0 gate.
 | Item | State |
 |---|---|
 | Public source builds the tested program | PASS: same bytes as the tested build, only the header logo area differs |
-| No Nintendo logo in the program file | PASS in the file; the start on a real DSi is not tested yet |
+| No Nintendo logo in the program file | PASS: starts from the Unlaunch menu on a real DSi (hand test 2026-12-25) |
 | No secrets, no home network address, no game data in the source | PASS (scan of all files) |
 | Package: program, licences, empty game folders only | script `src/tools/package.sh` |
 | README, CHANGELOG, known issues, issue form, third-party licences | written |

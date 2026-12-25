@@ -6,7 +6,7 @@ First public beta.
 
 **Game Boy Advance**
 - Much faster: the median of the 59-game test went from 45.5 to 84.7 fps. All results are still exact.
-- Sound fault corrected: in many games the left and right sound data could go out of step. This made a buzz (for example in the Sword of Mana title).
+- Sound fault corrected: in many games the left and right sound data could go out of step. This made a buzz (for example in the Sword of Mana title; hand test on the DSi: the buzz is gone).
 - The flickering line at the edge of the picture is gone in Donkey Kong Country 3 and GT Advance 2.
 - Games with a save no longer freeze when the game folder is large.
 
