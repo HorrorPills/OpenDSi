@@ -207,7 +207,24 @@ The tool can send and read files, start a program, restart the console and show 
 **Security:** the link has no password. Whoever answers at the host address can read, write and remove files on the SD card and
 start code. Use it only in a network that you trust.
 
-## 10. Source files
+## 10. Upload mode
+
+`upload.c` is a small web server. It runs only while the upload screen is open.
+
+| Request | Answer |
+|---|---|
+| `GET /` | The page: one gzip file with its font and pictures, no internet needed |
+| `GET /check?name=N&size=B` | The folder, if the file exists, and the free space; or an error |
+| `PUT /file?name=N` | Stores the file and returns its CRC-32. The page compares it |
+
+- **Names:** the type of the file selects the folder (`/roms/gba`, `/roms/nds`; a save goes next to its game). A name cannot hold a folder.
+- **Broken uploads:** the file goes to `/OpenDSi/upload.part` and moves at the end. The old file stays until then.
+- **Large folders:** one search in a folder with some hundred games takes 0.5 s, a new name needs about eight. So the name is made once.
+- **Other websites** cannot send files: a file needs the header `X-OpenDSi`, and the `Host` must be the address of the DSi.
+- **No password:** everyone in the network can add files while the screen is open.
+- **Speed:** about 480 KB/s. The TCP window is seven packets, as many as the 12 KB receive buffer of the Wi-Fi driver holds.
+
+## 11. Source files
 
 ```
 src/arm9/source/    ARM9: menu, loader, GBA translator, picture, sound

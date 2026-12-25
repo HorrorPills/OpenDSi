@@ -134,8 +134,10 @@ static void read_dir(void)
 
 // ------------------------------------------------------------- drawing --
 
+static bool ui_load;                    // a game starts from the menu: its loading screen stays, no text screen
 static void draw_top(void)
 {
+    if (ui_load) return;
     consoleSelect(&top);
     consoleClear();
     printf("OpenDSi %s\n", ODSI_VERSION);
@@ -157,6 +159,7 @@ static void draw_top(void)
 
 static void draw_list(void)
 {
+    if (ui_load) return;
     consoleSelect(&bot);
     consoleClear();
     printf("\x1b[0;0H%.32s\n", cwd);
@@ -195,6 +198,8 @@ static void video_init(void)
 }
 
 
+void run_screen(void) { if (ui_load) { ui_load = false; video_init(); } }     // gba_run.c: the game takes the screens
+static bool ui_run;                     // the game was started from the menu: errors are shown there
 static void run_gba_inner(const char *path, bool examine_only, uint32_t frames);
 static uint32_t play_frames = 0xFFFFFFFF;   // DEV GBAPLAY: frame limit for play mode
 #ifdef ODSI_DEV
@@ -537,6 +542,8 @@ static void run_gba_inner(const char *path, bool examine_only, uint32_t frames)
         // The save and the logs are on the SD now (run_common: save_flush,
         // tm_defer). With the radio off during the game, restart instead of the
         // radio rejoin (the ARM7 stops seen 2026-11-30 came in that rejoin).
+        if (!ok && ui_run) ui_error(strcmp(r.reason, "save_write_failed") ? "The game stopped" : "Your progress was not saved",
+                                    strcmp(r.reason, "save_write_failed") ? "OpenDSi cannot run this game." : "The SD card is full or damaged.", r.reason);
         if (play_wifi_off) afterrun_restart(ok);
         net_resume();
     }
@@ -1465,6 +1472,7 @@ __attribute__((noinline)) static void go_home(bool intro)   // noinline: its loc
         intro = false;
         if (c == UI_POLL) break;
         if (c == UI_SETTINGS) { if (settings_ui() == UI_POLL) break; continue; }
+        if (c == UI_UPLOAD) { if (ui_upload(0) == UI_POLL) break; continue; }
         if (c == UI_TOOLS) { video_init(); tools_menu(); continue; }
         for (;;) {                                   // browser (NDS / GBA / SD card)
             char p[256];
@@ -1474,13 +1482,13 @@ __attribute__((noinline)) static void go_home(bool intro)   // noinline: its loc
             if (r == UI_SETTINGS) { if (settings_ui() == UI_POLL) goto out; continue; }
             if (r == UI_RUN) {
                 ui_note_played(p);
-                video_init();
+                ui_loading();                        // the game's name stays; the menu's memory is free
+                ui_load = ui_run = true;
                 run_file(p, false);                  // back here only on an error: show it
-                redraw();
-                for (int i = 0; i < 600; i++) {      // up to 10 s, or a key
-                    cothread_yield_irq(IRQ_VBLANK); net_poll(); crash_poll(); scanKeys();
-                    if (keysDown() || pending_run[0]) break;
-                }
+                ui_load = false;
+                char *c = strstr(message, "Cause: ");
+                if (!pending_run[0]) ui_error("The game did not start", "The file can be damaged.", c ? c + 7 : "unknown");
+                ui_run = false;
                 if (pending_run[0]) goto out;
             }
         }
@@ -1516,11 +1524,13 @@ int main(int argc, char **argv)
 
     consoleSelect(&top);
     printf("OpenDSi %s\nStart the SD card. Wait.\n", ODSI_VERSION);
+    setBrightness(3, 16);           // white until the start animation; the text only shows if there is no SD card
 
     crash_init();                   // first: the ARM7 watchdog also covers a stuck SD start
     crash_wd_pause = true;          // a known blocking call (30 s allowed, normal 21 ms)
     bool sd = fatInitDefault();
     crash_wd_pause = false;
+    if (!sd) setBrightness(3, 0);
     uint32_t fat_ms = tm_ms();
     tm_init(sd);
     volume_load();
@@ -1558,7 +1568,7 @@ int main(int argc, char **argv)
             bool gone = valid && remove(ODSI_LAUNCH) == 0;   // before the start: a failed start must not loop
             BOOTLOG("NDS_LAUNCH_FILE", "valid=%d removed=%d path=%s", valid, gone, valid ? lp : "-");
             if (gone) {
-                crash_stage = "menu";
+                crash_stage = "menu"; setBrightness(3, 0);
                 launch_from_file = true;    // no second restart (Astra #678)
                 tm_defer(false);            // write the boot lines before the jump (Astra #782)
                 run_file(lp, false);        // returns only on an error (nds_boot's guard, shown on the menu)
@@ -1578,7 +1588,7 @@ int main(int argc, char **argv)
     dsihw_boot();                   // DSi volume / brightness from dsihw.cfg
     struct stat ast;
     bool has_auto = sd && stat(ODSI_DIR "/autorun.txt", &ast) == 0;
-    if (has_auto) redraw();         // test benches: the list (the home screen waits for keys)
+    if (has_auto) { redraw(); setBrightness(3, 0); }         // test benches: the list (the home screen waits for keys)
     uint32_t menu_ms = tm_ms();
 
     net_start(net_run_request);

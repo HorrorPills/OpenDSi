@@ -345,7 +345,7 @@ static void keys_read(void)
 
 // ------------------------------------------------------------ SD size ----
 static char sd_txt[32] = "";
-static volatile bool sd_new;
+static volatile bool sd_new, sd_started;
 static int sd_thread(void *arg)
 {
     (void)arg;
@@ -703,7 +703,8 @@ static void jingle(void)
 // ------------------------------------------------------------- home ----
 static const char *const tile_name[3] = { "NDS", "GBA", "SD Card" };
 static const ui_img_t *const tile_img[3] = { &ui_icon_nds, &ui_icon_gba, &ui_icon_sd };
-static box_t home_box(int i) { return i < 3 ? (box_t){ 8 + i * 82, 30, 76, 98 } : (box_t){ 64, 138, 128, 34 }; }
+#define HN 5                            // three tiles, Upload, Settings
+static box_t home_box(int i) { return i < 3 ? (box_t){ 8 + i * 82, 30, 76, 98 } : (box_t){ i == 3 ? 8 : 131, 138, 117, 34 }; }
 static char clk[32];
 static void home_item(u16 *fb, int i, bool sel)
 {
@@ -714,9 +715,10 @@ static void home_item(u16 *fb, int i, bool sel)
         draw_tint(fb, tile_img[i], b.x + 12, b.y + 13, ic, 31);
         text_mid(fb, &ui_font_m, b.x + b.w / 2, b.y + 70, 16, tile_name[i], tc);
     } else {
-        int gx = b.x + (b.w - 16 - 7 - text_w(&ui_font_m, "Settings")) / 2;
-        draw_tint(fb, &ui_gear, gx, b.y + 8, ic, 31);
-        draw_text(fb, &ui_font_m, gx + 23, cap_y(&ui_font_m, b.y, b.h - 2), "Settings", tc, 31);
+        const char *t = i == 3 ? "Upload" : "Settings"; const ui_img_t *g = i == 3 ? &ui_up : &ui_gear;
+        int gx = b.x + (b.w - g->w - 7 - text_w(&ui_font_m, t)) / 2;
+        draw_tint(fb, g, gx, b.y + (b.h - 2 - g->h) / 2, ic, 31);
+        draw_text(fb, &ui_font_m, gx + g->w + 7, cap_y(&ui_font_m, b.y, b.h - 2), t, tc, 31);
     }
 }
 static u32 home_rdy;                    // the selected looks that are drawn (bits)
@@ -739,7 +741,7 @@ static void home_bot(int sel)
 {
     memcpy(bot_buf, bg_bot, sizeof(bg_bot));
     home_clock();
-    for (int i = 0; i < 4; i++) home_item(bot_buf, i, false);
+    for (int i = 0; i < HN; i++) home_item(bot_buf, i, false);
     home_rdy = 0; home_sel(sel);
     char v[24];
     snprintf(v, sizeof(v), "OpenDSi %s", ODSI_VERSION);                              // quiet, light gray
@@ -750,7 +752,7 @@ static void home_bot(int sel)
 static int home_touch(void)
 {
     touchPosition t; touchRead(&t);
-    for (int i = 0; i < 4; i++) { box_t b = home_box(i); if (t.px >= b.x && t.px < b.x + b.w && t.py >= b.y && t.py < b.y + b.h) return i; }
+    for (int i = 0; i < HN; i++) { box_t b = home_box(i); if (t.px >= b.x && t.px < b.x + b.w && t.py >= b.y && t.py < b.y + b.h) return i; }
     return -1;
 }
 
@@ -760,13 +762,14 @@ static int ui_setup(void);
 int ui_home(bool intro)
 {
     ui_open0 = tm_us();
+    if (intro) setBrightness(3, 16);   // white until the first picture is drawn
     ui_video();
     static fade_t fd = { 0, 0, FADE };
     polled = false;
     if (intro) {
-        setBrightness(2, 16);
         spans_of(&ui_logo_feather); spans_of(&ui_logo_open); spans_of(&ui_logo_dsi); spans_of(&ui_logo_spark);
         top_intro(top_fb(0), 0);
+        setBrightness(1, 0);
         home_bot(fd.sel);
         jingle();
         u32 dmax = 0, dmax_f = 0, nslow = 0;                  // slowest frame draw (ms): above 16 = a dropped frame
@@ -803,7 +806,6 @@ int ui_home(bool intro)
 #ifdef UI_SHOT                        // screenshot builds only: open one screen directly
     if (intro) return UI_SHOT;
 #endif
-    static bool sd_started;
     if (!sd_started) { sd_started = true; cothread_create(sd_thread, NULL, 8192, COTHREAD_DETACHED); }
     if (intro && setup_needed()) { ui_hints = 0; int r = ui_setup(); ui_hints = 1; if (r == UI_POLL) return UI_POLL; }
     clock_start();                     // internet clock: background, once per boot
@@ -818,17 +820,17 @@ int ui_home(bool intro)
         keys_read();
         u32 k = kd;
         int s = fd.sel, n = s;
-        if (k & KEY_LEFT) n = s == 3 ? 0 : (s + 2) % 3;
-        if (k & KEY_RIGHT) n = s == 3 ? 2 : (s + 1) % 3;
-        if (k & KEY_DOWN && s < 3) { was = s; n = 3; }
-        if (k & KEY_UP && s == 3) n = was;
+        if (k & KEY_LEFT) n = s > 2 ? 3 : (s + 2) % 3;
+        if (k & KEY_RIGHT) n = s > 2 ? 4 : (s + 1) % 3;
+        if (k & KEY_DOWN && s < 3) { was = s; n = s ? 4 : 3; }
+        if (k & KEY_UP && s > 2) n = (was ? 4 : 3) == s ? was : s == 3 ? 0 : 2;
         int hit = (k & KEY_TOUCH) ? home_touch() : -1;
         if (hit >= 0) n = hit;
         home_sel(n); sel_box = home_box(n);
         PT(7, fade_go(&fd, n, home_box));
-        if (hit >= 0 || (k & KEY_A)) { while (fd.t < FADE) { vb_wait(); fade_go(&fd, n, home_box); } return n; }   // one touch opens
+        if (hit >= 0 || (k & KEY_A)) { while (fd.t < FADE) { vb_wait(); fade_go(&fd, n, home_box); } return n == 3 ? UI_UPLOAD : n == 4 ? UI_SETTINGS : n; }   // one touch opens
         if (k & KEY_START) return UI_SETTINGS;
-        if (home_rdy != 15 && fd.t >= FADE) for (int i = 0; i < 4; i++) if (!(home_rdy >> i & 1)) { home_sel(i); break; }   // the others, one per picture
+        if (home_rdy != (1u << HN) - 1 && fd.t >= FADE) for (int i = 0; i < HN; i++) if (!(home_rdy >> i & 1)) { home_sel(i); break; }   // the others, one per picture
         if ((k & KEY_Y) && net_dev()) return UI_TOOLS;
         if (tick % 30 == 15) { char c[32]; clock_text(c, sizeof(c)); if (strcmp(c, clk)) PT(9, home_clock()); }   // the minute changed
         static int ns; static char nt[40];
@@ -1219,3 +1221,4 @@ int ui_browse(int what, char *out, int out_n)
 #define SD_SLOW_KBS 1500
 #define SD_SLOW_US 6000
 #include "ui_setup.h"
+#include "ui_upload.h"

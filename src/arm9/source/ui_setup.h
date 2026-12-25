@@ -1,5 +1,6 @@
 // OpenDSi UI, second part (included by ui.c): lists, questions, the keyboard, Settings, Wi-Fi, SD card test, first setup.
 #include <fcntl.h>
+#include "upload.h"
 #include <time.h>
 #include <unistd.h>
 
@@ -117,6 +118,29 @@ static int ask(const char *title, const char *const *ln, int n, const char *b0, 
         if ((kd & KEY_A) || hit >= 0) { while (f.t < FADE) { vb_wait(); fade_go(&f, n2, q_box); } return n2; }
         if (kd & KEY_B) return -1;
     }
+}
+
+// ------------------------------------------------- loading, errors ----
+void ui_loading(void)
+{
+    static const char *const l[] = { "To leave the game, hold", "L + R + START + SELECT." };
+    msg_page("Loading", l, 2);
+    for (int y = 170; y < 190; y++) memcpy(top_fb(page ^ 1) + y * 256, bg_top + y * 256, 512);     // no button hints
+    vb_wait();
+    BG_PALETTE[0] = BG_PALETTE_SUB[0] = 0x7FFF;     // the DS loader takes the picture memory: white, not dark
+    ui_close();
+}
+void ui_error(const char *title, const char *text, const char *cause)
+{
+    setBrightness(3, 16); ui_video(); polled = false; ui_hints = 0;
+    top_home();
+    char c[48]; snprintf(c, sizeof(c), "Cause: %.36s", cause);
+    const char *l[] = { text, c };
+    BOOTLOG("UI", "error=%s cause=%s", title, cause); tm_flush();
+    msg_page(title, l, 2); vb_wait(); vb_wait();
+    setBrightness(3, 0);
+    ask(title, l, 2, "OK", NULL);
+    ui_hints = 1;
 }
 
 // ---------------------------------------------------------- keyboard ----
@@ -346,7 +370,7 @@ static int ui_setup(void)
     mkdir("/roms", 0777); mkdir("/roms/gba", 0777); mkdir("/roms/nds", 0777);
     top_home();
     static const char *const hi[] = { "Welcome to OpenDSi!", "Three short steps: your region,", "an SD card test, and Wi-Fi." };
-    static const char *const wf[] = { "With Wi-Fi, OpenDSi sets the clock", "from the Internet. This is optional:", "games do not need it." };
+    static const char *const wf[] = { "With Wi-Fi you can add games from", "your computer or phone, and OpenDSi", "sets the clock. This is optional." };
     static const char *const end[] = { "OpenDSi is ready.", "Copy your games to the SD card:", "/roms/gba and /roms/nds" };
     int a = ask("First setup", hi, 3, "Start", "Skip");
     if (a == -2) return UI_POLL;
@@ -432,6 +456,7 @@ static void test_wifi(void)                                              // UITE
 }
 void ui_test(int n)
 {
+    if (n == 3) { int r = ui_upload(240); BOOTLOG("UITEST", "upload end=%d files=%d", r, up.files); tm_flush(); ui_close(); systemReboot(); for (;;) { crash_main_beat++; swiWaitForVBlank(); } }     // back to the installed version
     if (n == 2) { ui_restart_self(); BOOTLOG("UITEST", "restart self=%s", self_path); tm_flush(); systemReboot(); for (;;) { crash_main_beat++; swiWaitForVBlank(); } }
     if (!n) { test_t0 = tm_ms(); test_wifi(); BOOTLOG("UITEST", "restart"); tm_flush(); systemReboot(); }      // always back to the installed version
     char p[256];

@@ -193,7 +193,7 @@ static void arm9_exception_body(void)
     dump_stack(r[13], stack, sizeof(stack));
 
     // Screen first: the SD card may be busy or broken.
-    consoleDemoInit();
+    consoleDemoInit(); setBrightness(3, 0);
     BG_PALETTE_SUB[0] = RGB15(8, 0, 0);
     printf("\x1b[2J*** OpenDSi CRASH (ARM9) ***\n%s\n", kind);
     printf("PC  %08lx  mode %s %s\n", (unsigned long)fault_pc, mode_name(spsr),
@@ -439,7 +439,7 @@ void hang_report(uint32_t *saved, uint32_t sp)
         if (crash_hang_extra) crash_hang_extra();
         tm_capture_screen_state("arm9_hang");
     }
-    consoleDemoInit();
+    consoleDemoInit(); setBrightness(3, 0);
     BG_PALETTE_SUB[0] = RGB15(8, 4, 0);
     printf("\x1b[2J*** OpenDSi HANG (ARM9) ***\n");
     printf("The main loop stopped for %d s.\n", WD_HANG_TICKS / WD_HZ);

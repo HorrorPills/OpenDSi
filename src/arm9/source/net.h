@@ -31,6 +31,9 @@ void net_scan_sort(void);
 void net_scan_get(int i, char *ssid, bool *locked);
 void net_join(int i, const char *pass);
 bool net_join_failed(void);
+bool net_serve(bool on);                // upload mode: join the network, no link to a computer
+void net_ip(char *s);
+bool net_off_or_failed(void);
 int net_scan_new(void);                 // test: networks of the scan that runs now
 void net_test_cfg(char *ssid, char *pass);
 void net_scan_close(bool on, bool save);

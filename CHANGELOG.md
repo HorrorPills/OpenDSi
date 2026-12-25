@@ -15,6 +15,7 @@
 **Menu**
 - New, clearer look. It moves at 60 frames per second, also in long game lists.
 - First setup: makes the folders, asks for your region, tests the SD card and offers Wi-Fi.
+- Upload: add games and saves by Wi-Fi. The DSi shows an address, and you drop the files on a page in your browser.
 - Settings: volume, brightness, Wi-Fi with an on-screen keyboard, region with automatic summer time, SD card test.
 
 **System**

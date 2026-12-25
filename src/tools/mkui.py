@@ -131,6 +131,10 @@ def sdglyph(w, h):
     d.polygon([(0, 0), ((w - 3) * s, 0), (w * s - 1, 3 * s), (w * s - 1, h * s - 1), (0, h * s - 1)], fill=(255, 255, 255, 255))
     return im.resize((w, h), Image.LANCZOS)
 emit_mask('ui_sdg', sdglyph(9, 12).split()[3])
+def m_up():                                                          # Upload: an arrow out of a tray
+    s = Shape(16, 16); s.poly([(8, 0.5), (13.2, 5.9), (2.8, 5.9)]); s.rr(6.7, 4.5, 9.3, 11, 0.6)
+    s.rr(1, 9.4, 3.5, 15, 1); s.rr(12.5, 9.4, 15, 15, 1); s.rr(1, 12.6, 15, 15, 1); return s.out()
+emit_mask('ui_up', m_up())
 
 # ---- font: Nunito (OFL), two sizes, 5-bit alpha glyphs ----
 def sharp(v):

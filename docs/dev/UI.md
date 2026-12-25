@@ -1,6 +1,6 @@
 # User interface: notes for developers
 
-![Home, game browser, settings, first setup](../img/ui_screens.png)
+![Home, game browser, upload, settings](../img/ui_screens.png)
 
 ## Design
 
@@ -18,6 +18,8 @@
 |---|---|
 | `src/arm9/source/ui.c` | Drawing, start animation, home screen, game browser |
 | `src/arm9/source/ui_setup.h` | Lists, questions, keyboard, settings, Wi-Fi, SD card test, first setup |
+| `src/arm9/source/ui_upload.h` | The screen of the upload mode |
+| `src/arm9/source/upload.c`, `upload_page.c` | The web server of the upload mode and its page. `src/tools/mkupload.py` makes the page from `src/tools/ui_assets/upload.html` |
 | `src/arm9/source/ui_gfx.c`, `ui_gfx.h` | Logo, icons, fonts and jingle. Made by `src/tools/mkui.py` from `src/tools/ui_assets/`: do not edit |
 | `src/arm9/source/clock.c` | Internet clock (NTP), regions and summer time |
 | `src/arm9/source/net.c` | Wi-Fi: scan, join, and the developer link |
@@ -31,6 +33,7 @@
 | `volume.cfg`, `dsihw.cfg` | Game volume; DSi volume and brightness |
 | `clock.cfg` | Region: `tz=<minutes east of UTC> dst=<eu, us, au, nz or none>` |
 | `wifi.cfg` | `wifi=on` or `off`, `ssid=`, `pass=` (plain text) |
+| `upload.part` | A file that arrives in the upload mode. It moves to its folder when it is complete |
 | `logs/` | Text logs; `CRASH.LOG` helps with a problem report |
 
 ## Rules for speed

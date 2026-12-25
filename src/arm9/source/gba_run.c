@@ -1107,6 +1107,7 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
 
     // Top screen: the DS 2D engine shows the GBA picture. The console comes
     // back after the run (video_init).
+    { extern void run_screen(void); run_screen(); }
     gbav_start(g);
     gbaa_begin(g);
 

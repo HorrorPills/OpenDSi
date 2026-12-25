@@ -1,5 +1,5 @@
 diff --git a/source/arm9/lwip/include/lwipopts.h b/source/arm9/lwip/include/lwipopts.h
-index a2c4f7e..21f96b3 100644
+index a2c4f7e..d5e3d0c 100644
 --- a/source/arm9/lwip/include/lwipopts.h
 +++ b/source/arm9/lwip/include/lwipopts.h
 @@ -67,19 +67,21 @@
@@ -29,15 +29,18 @@ index a2c4f7e..21f96b3 100644
  #define IP_FRAG_USES_STATIC_BUF     0
  #define IP_DEFAULT_TTL              255
  #define IP_SOF_BROADCAST            1
-@@ -108,7 +110,7 @@
+@@ -108,9 +110,9 @@
  #define LWIP_UDP                    1
  #define LWIP_TCP                    1
  
 -#define LWIP_RAW                    1
 +#define LWIP_RAW                    0   // OpenDSi: no raw sockets
  
- #define TCP_WND                     (4 * TCP_MSS)
+-#define TCP_WND                     (4 * TCP_MSS)
++#define TCP_WND                     (7 * TCP_MSS)   // OpenDSi: uploads; 7 packets fit in the 12 KB buffer of the radio
  #define TCP_MSS                     1460
+ #define TCP_SND_BUF                 (8 * TCP_MSS)
+ #define TCP_LISTEN_BACKLOG          1
 @@ -120,7 +122,7 @@
  // DNS settings
  // ============

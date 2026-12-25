@@ -38,6 +38,7 @@ static bool init_failed;               // Wi-Fi hardware did not start (not: no 
 static char cfg_host[64] = "";
 static int cfg_port = 7777;
 static bool cfg_wifi_on;               // wifi.cfg wifi=on: the user wants Wi-Fi (internet clock). host.cfg: development link to a computer
+static bool serving;                   // upload mode (upload.c): no link to a computer
 static bool ui_busy;                   // the Wi-Fi screen scans or joins: no retries of our own
 static char cfg_ssid[33] = "";
 static char cfg_pass[65] = "";
@@ -663,7 +664,7 @@ void net_poll(void)
 {
     if (paused) return;
     if (radio_rst && (!*WifiData || tm_ms() - radio_t0 > 9000) && !--radio_rst) { Wifi_EnableWifi(); Wifi_ScanMode(); }
-    if (st == NS_LINKED) net_alive();
+    if (st == NS_LINKED || serving) net_alive();
     if (net_wd_ms && cfg_host[0] && st != NS_OFF && (st != NS_FAILED || init_failed) && !quiet && tm_ms() - alive_ms > net_wd_ms) {
         BOOTLOG("NET", "state=net_watchdog action=reboot dead_ms=%lu last_state=%d", (unsigned long)(tm_ms() - alive_ms), (int)st);
         net_reboot();                   // does not return
@@ -782,7 +783,7 @@ void net_poll(void)
             net_retry("ap_lost");   // the AP dropped us: join again
             break;
         }
-        if (cfg_host[0] && tm_ms() >= next_try_ms)   // no host.cfg: joined, nothing else to do (clock.c asks for the time)
+        if (cfg_host[0] && !serving && tm_ms() >= next_try_ms)   // no host.cfg: joined, nothing else to do (clock.c asks for the time)
             try_connect();
         break;
     case NS_CONNECTING:
@@ -976,6 +977,23 @@ void net_shutdown(void)
         if (!paused) for (int i = 0; i < 15; i++) { crash_main_beat++; swiWaitForVBlank(); }
         BOOTLOG("NET", "state=shutdown");
     }
+}
+// The upload mode starts / ends. The radio can be off (net_user_idle): then it joins the network again.
+bool net_serve(bool on)                 // false: the radio did not start
+{
+    serving = on;
+    net_alive();
+    if (!on) { next_try_ms = 0; return true; }
+    if (!radio_init()) return false;
+    net_close();
+    if (paused) { Wifi_EnableWifi(); paused = false; st = NS_OFF; }
+    if (net_off_or_failed()) { assoc_fails = scan_fails = 0; net_begin_scan(); }
+    return true;
+}
+void net_ip(char *s)                    // 16 bytes
+{
+    struct in_addr a = { .s_addr = Wifi_GetIP() };
+    snprintf(s, 16, "%s", inet_ntoa(a));
 }
 int net_scan_new(void) { return Wifi_GetNumAP(); }
 // UITEST 0: the network of wifi.cfg.

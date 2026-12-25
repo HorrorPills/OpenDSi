@@ -13,7 +13,7 @@
 **The open-source game loader made for the DSi.** GBA and DS games from your SD card, in one program with its own GBA engine, DS loader and menu.
 
 <p align="center">
-  <img src="docs/img/ui_screens.png" alt="Home screen, game list, settings, first setup" width="100%">
+  <img src="docs/img/ui_screens.png" alt="Home screen, game list, upload, settings" width="100%">
 </p>
 
 ## Install
@@ -22,7 +22,7 @@ You need a Nintendo DSi with [Unlaunch](https://dsi.cfw.guide/) and an SD card. 
 This is a beta: back up your saves.
 
 1. Unpack [OpenDSi.zip](https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip) to the top folder of the SD card.
-2. Copy games to `/roms/gba` and `/roms/nds`.
+2. Copy games to `/roms/gba` and `/roms/nds`, or add them later by Wi-Fi.
 3. Hold **A + B** while you turn on the DSi, and select **OpenDSi**.
 
 To leave a game, hold **L + R + START + SELECT**.
@@ -33,8 +33,8 @@ To leave a game, hold **L + R + START + SELECT**.
 - **All in one program.** The menu, the GBA engine and the DS loader are one file, smaller than 1 MB.
 - **Based on research.** The translator uses methods from papers on code translation: [fast jumps on ARM](https://doi.org/10.1145/2866573), [the busiest code in the fastest memory](https://doi.org/10.1145/2362336.2399178) and [a small code cache](https://doi.org/10.1145/1162690.1162692).
 - **Loads faster than a cartridge.** DS games typically load about 2× faster from the SD card.
-- **No GBA BIOS file.** OpenDSi has its own BIOS functions. You do not have to find or copy one.
-- **Your game files do not change.** OpenDSi patches DS games in memory. There is nothing to patch or set up for each game.
+- **Add games by Wi-Fi.** Open Upload on the DSi and drop your games on its page in your browser. The SD card stays in the console.
+- **Nothing to patch.** OpenDSi has its own GBA BIOS functions and prepares DS games in memory. You need no BIOS file, and your game files do not change.
 
 Written from public hardware documents, without code from other loaders or emulators.
 

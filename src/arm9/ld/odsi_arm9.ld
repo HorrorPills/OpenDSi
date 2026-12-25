@@ -218,7 +218,7 @@ SECTIONS
         *source/clock.c.o(.text.clock_zone .text.clock_set_zone .text.clock_start .text.clock_text .text.clock_state .text.days_from_civil .text.sunday)
         . = 0x16b30;    /* 0x0201b650 */
         *source/nds_loader.c.o(.text.*) *source/nds_patch.c.o(.text.*)
-        *source/main.c.o(.text.cp15_c1_rr .text.ui_hook .text.net_run_request .text.set_msg .text.volume_set .text.set_gv_apply .text.has_ext .text.launch_path_ok .text.entry_cmp .text.afterrun_restart .text.read_dir .text.tools_menu .text.draw_top .text.redraw .text.settings_ui .text.video_init .text.run_gba .text.run_file .text.autorun)
+        *source/main.c.o(.text.cp15_c1_rr .text.ui_hook .text.net_run_request .text.set_msg .text.volume_set .text.set_gv_apply .text.has_ext .text.launch_path_ok .text.entry_cmp .text.afterrun_restart .text.read_dir .text.draw_top .text.redraw .text.settings_ui .text.video_init .text.run_gba .text.run_file .text.autorun)
         . = 0x1af44;    /* 0x0201fa64 */
         *source/main.c.o(.text.set_hw_apply .text.bot_put .text.startup.main)
         *source/gba_run.c.o(.text.*) *source/nwcode.c.o(.text.*)
@@ -227,7 +227,7 @@ SECTIONS
         *source/main.c.o(.text.*)
         *source/ui.c.o(.text.ui_* .text.bro_* .text.home_*)
         . = 0x20914;    /* 0x02025434 */
-        *(EXCLUDE_FILE(*.itcm* *.twl* *source/ui.c.o) .text.*)
+        *(EXCLUDE_FILE(*.itcm* *.twl* *source/ui.c.o *source/upload.c.o) .text.*)
         /* .gnu.warning sections are handled specially by elf32.em.  */
         *(EXCLUDE_FILE(*.twl*) .gnu.warning)
         *(EXCLUDE_FILE(*.twl*) .gnu.linkonce.t*)
@@ -263,7 +263,7 @@ SECTIONS
         . = MAX(., __cold_start + 0x1918);
         *(.late9x .late9x.*)
         . = ALIGN(4);
-        *source/ui.c.o(.text.*)
+        *source/ui.c.o(.text.*) *source/upload.c.o(.text.*)
     } >ewram :main = 0xff
     ASSERT(__cold_end <= __cold_start + 0x1000, "OpenDSi: .coldtail is over 4 KB (raise the area by 4 KB)")
 
@@ -293,8 +293,8 @@ SECTIONS
         __ui_0_pad = (0x298 - ABSOLUTE(.)) & 0x7FF; . = . + __ui_0_pad;
         *source/psg.c.o(.rodata.*)
         __ui_1_pad = (0x3c0 - ABSOLUTE(.)) & 0x7FF; . = . + __ui_1_pad;
-        *(EXCLUDE_FILE(*.twl* *source/ui.c.o *source/ui_gfx.c.o *source/net.c.o *source/clock.c.o) .rodata.*)
-        *source/clock.c.o(.rodata.*) *source/net.c.o(.rodata.*) *source/ui.c.o(.rodata.*) *source/ui_gfx.c.o(.rodata.*)
+        *(EXCLUDE_FILE(*.twl* *source/ui.c.o *source/ui_gfx.c.o *source/net.c.o *source/clock.c.o *source/upload.c.o *source/upload_page.c.o) .rodata.*)
+        *source/clock.c.o(.rodata.*) *source/net.c.o(.rodata.*) *source/ui.c.o(.rodata.*) *source/ui_gfx.c.o(.rodata.*) *source/upload.c.o(.rodata.*) *source/upload_page.c.o(.rodata.*)
         *(EXCLUDE_FILE(*.twl*) .gnu.linkonce.r*)
         SORT(CONSTRUCTORS)
         . = ALIGN(4);   /* REQUIRED. LD is flaky without it. */

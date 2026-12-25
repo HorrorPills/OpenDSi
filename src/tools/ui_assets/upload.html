@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenDSi upload</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:image/svg+xml;base64,@ICON@">
+<style>
+@font-face{font-family:Nunito;src:url(data:font/woff2;base64,@FONT@);font-weight:400 900}
+:root{color-scheme:light;--cyan:#1c9cc9;--deep:#0c6f96;--ink:#24343b;--soft:#51666f;--line:#c9e8f0;--pale:#e9f7fb;--bad:#a93a1c}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;min-height:100vh;color:var(--ink);font:17px/1.5 Nunito,"Avenir Next","Segoe UI",sans-serif;background:linear-gradient(#a5e2f2,#e4f6fa 480px,#fff 760px) no-repeat #fff;overflow-x:clip}
+.sky{position:absolute;inset:0 0 auto;width:100%;height:620px;z-index:-1;-webkit-mask-image:linear-gradient(#000 60%,transparent);mask-image:linear-gradient(#000 60%,transparent)}
+main{max-width:760px;margin:auto;padding:22px 20px 60px}
+.logo{display:block;width:130px;height:auto}
+h1{font-size:clamp(32px,6vw,46px);line-height:1.08;font-weight:900;margin:34px 0 22px;text-wrap:balance}
+.drop{display:grid;justify-items:center;gap:6px;padding:44px 20px 38px;text-align:center;background:#fff;border:3px dashed #8fd3e6;border-radius:28px;transition:background .15s,border-color .15s}
+.drop svg{width:84px;height:84px;margin-bottom:8px;transition:transform .15s}
+.drop strong{font-size:23px;font-weight:900;line-height:1.2}
+.over .drop{background:var(--pale);border-color:var(--cyan);border-style:solid}.over .drop svg{transform:translateY(6px)}
+.btn{font:800 17px/1.2 Nunito,sans-serif;color:#fff;border:0;cursor:pointer;min-height:48px;padding:10px 26px;border-radius:24px;background:linear-gradient(#36b7dd,#1789b4);box-shadow:inset 0 1px 0 #8fe0f4,0 3px 0 #0f6789}
+.btn:hover{filter:brightness(1.07)}.btn.w{background:#fff;color:var(--deep);box-shadow:0 0 0 2px var(--line)}
+.btn:focus-visible{outline:3px solid #f2a900;outline-offset:3px}
+.drop .btn{margin:14px 0 10px}.soft{color:var(--soft);font-size:15px;margin:0}
+.note{display:flex;align-items:center;gap:14px;flex-wrap:wrap;background:#fff;border:2px solid #e5b9a9;border-radius:20px;padding:14px 18px;margin:18px 0 0}.note p{margin:0;flex:1 1 260px}
+ul{list-style:none;margin:22px 0 0;padding:0;background:#fff;border-radius:22px;box-shadow:0 0 0 2px var(--line);overflow:hidden}
+li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 16px;align-items:center;padding:14px 20px}li+li{border-top:2px solid var(--pale)}
+.name{font-weight:800;overflow-wrap:anywhere}.size{color:var(--soft);font-size:15px;white-space:nowrap}
+.msg{grid-column:1/-1;font-size:15px;color:var(--soft)}.ok .msg{color:var(--deep);font-weight:800}.bad .msg{color:var(--bad);font-weight:700}
+.bar{grid-column:1/-1;height:10px;border-radius:5px;background:var(--pale);overflow:hidden;margin:6px 0 3px}.bar i{display:block;height:100%;width:0;border-radius:5px;background:linear-gradient(#45c2e6,#1c9cc9)}
+.acts{grid-column:1/-1;display:flex;gap:10px;flex-wrap:wrap;margin-top:8px}.acts .btn{min-height:42px;font-size:16px;padding:8px 20px}
+@media(max-width:520px){main{padding:16px 16px 40px}h1{margin:24px 0 16px}.drop{padding:30px 14px 26px}li{padding:12px 16px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<svg class="sky" viewBox="0 0 1440 620" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><g fill="#fff"><circle cx="1180" cy="190" r="230" opacity=".28"/><circle cx="180" cy="430" r="170" opacity=".25"/><circle cx="330" cy="110" r="80" opacity=".3"/></g><path d="M0 430c240-90 420 80 720 10s480-120 720-30v210H0z" fill="#fff" opacity=".5"/><g fill="none" stroke="#fff" stroke-width="3"><circle cx="1290" cy="450" r="20"/><circle cx="1250" cy="505" r="9"/><circle cx="110" cy="190" r="13"/></g></svg>
+<main>
+<img class="logo" src="data:image/webp;base64,@LOGO@" alt="OpenDSi" width="260" height="101">
+<h1>Add games to your DSi</h1>
+<div class="drop">
+<svg viewBox="0 0 84 84" aria-hidden="true"><path d="M20 8h32l14 14v48a6 6 0 0 1-6 6H20a6 6 0 0 1-6-6V14a6 6 0 0 1 6-6z" fill="#1c9cc9"/><path d="M24 14v12M32 14v12M40 14v12M48 14v12" stroke="#fff" stroke-width="4" stroke-linecap="round"/><path d="M40 38v22M30 51l10 10 10-10" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+<strong id="head">Drop your games here</strong>
+<button class="btn" id="pick" type="button">Choose files</button>
+<input id="file" type="file" multiple hidden>
+<p class="soft">GBA and DS games and their saves: .gba, .nds, .sav</p>
+</div>
+<div class="note" id="note" role="alert" hidden><p>Your DSi does not answer. Open <strong>Upload</strong> on the DSi, then try again.</p><button class="btn" id="again" type="button">Try again</button></div>
+<ul id="list" aria-label="Files" hidden></ul>
+<p class="soft" id="live" role="status" style="margin-top:14px"></p>
+</main>
+<script>
+'use strict'
+const $=i=>document.getElementById(i),list=$('list'),items=[]
+let busy=false,down=false
+const ERR={type:'OpenDSi plays .gba and .nds files. This file is a different type.',zip:'Unpack this file first, then add the game inside.',name:'The DSi cannot store this file name. Rename the file.',game:'Add the game with the same name first.',space:'There is not enough free space on the SD card.',card:'The SD card did not accept the file.',stopped:'Stopped on the DSi.',damaged:'The copy had an error.',empty:'This file is empty.'}
+const mb=n=>n<1048576?Math.max(1,Math.round(n/1024))+' KB':(n/1048576).toFixed(n<104857600?1:0)+' MB'
+const left=s=>s<60?'less than a minute left':s<90?'1 minute left':Math.round(s/60)+' minutes left'
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x)e.textContent=x;return e}
+const table=new Uint32Array(256).map((_,n)=>{for(let k=0;k<8;k++)n=n&1?n>>>1^0xEDB88320:n>>>1;return n})
+async function crc(file){let c=-1;for(let p=0;p<file.size;p+=4194304)for(const b of new Uint8Array(await file.slice(p,p+4194304).arrayBuffer()))c=c>>>8^table[(c^b)&255];return(c^-1)>>>0}
+
+function show(it,cls,text,acts){
+  it.el.className=cls;it.msg.textContent=text;it.bar.hidden=cls!=='run'
+  it.acts.textContent='';it.acts.hidden=!acts
+  for(const[t,w,f]of acts||[]){const b=el('button','btn'+(w?' w':''),t);b.type='button';b.onclick=f;it.acts.append(b)}
+}
+function wait(it,replace){it.replace=replace;it.state='wait';show(it,'','Waiting');run()}
+function add(files){
+  for(const f of files){
+    const it={file:f,name:f.name.normalize('NFC').replace(/[\\/:*?"<>|\x00-\x1f]/g,'_'),el:el('li'),msg:el('div','msg'),bar:el('div','bar'),fill:el('i'),acts:el('div','acts')}
+    it.bar.append(it.fill);it.el.append(el('div','name',it.name),el('div','size',mb(f.size)),it.bar,it.msg,it.acts)
+    items.push(it);list.append(it.el);list.hidden=false
+    const x=it.name.split('.').pop().toLowerCase()
+    if(!/^(gba|nds|sav)$/.test(x)){it.state='bad';show(it,'bad',ERR[/^(zip|7z|rar)$/.test(x)?'zip':'type'])}
+    else if(!f.size){it.state='bad';show(it,'bad',ERR.empty)}
+    else{it.state='wait';it.save=x==='sav';show(it,'','Waiting')}
+  }
+  run()
+}
+async function run(){
+  if(busy||down)return
+  const it=items.find(i=>i.state==='wait'&&!i.save)||items.find(i=>i.state==='wait')
+  if(!it){const n=items.filter(i=>i.state==='ok').length;$('live').textContent=n?(n===1?'1 file is':n+' files are')+' on your DSi. You can close this page.':'';return}
+  busy=true;$('live').textContent='Keep this page open.'
+  try{await one(it)}catch(e){it.state='wait';show(it,'','Waiting');lost()}
+  busy=false;run()
+}
+function lost(){down=true;$('note').hidden=false}
+async function one(it){
+  const q='?name='+encodeURIComponent(it.name)
+  const c=await(await fetch('/check'+q+'&size='+it.file.size)).json()
+  if(c.error)return bad(it,c.error)
+  if(c.exists&&!it.replace){
+    it.state='ask'
+    return show(it,'',it.save?'There is already a save for this game on your DSi.':'This game is already on your DSi.',[['Replace',0,()=>wait(it,true)],['Keep',1,()=>{it.state='skip';show(it,'','Not changed')}]])
+  }
+  it.state='run';show(it,'run','Starting');it.fill.style.width='0'
+  const sum=crc(it.file).catch(()=>-1),r=await send(it,q)
+  if(r.error)return bad(it,r.error)
+  if(r.crc!==await sum)return bad(it,'damaged')
+  it.state='ok';show(it,'ok','On your DSi, in '+c.dir)
+}
+function bad(it,e){it.state='bad';show(it,'bad',ERR[e]||'The upload did not work.',/^(type|name)$/.test(e)?0:[['Try again',0,()=>wait(it,it.replace)]])}
+function send(it,q){return new Promise((ok,no)=>{
+  const x=new XMLHttpRequest,t0=performance.now()
+  x.open('PUT','/file'+q);x.setRequestHeader('X-OpenDSi','1')
+  x.upload.onprogress=e=>{
+    const s=(performance.now()-t0)/1000,v=e.loaded/s
+    it.fill.style.width=100*e.loaded/e.total+'%'
+    it.msg.textContent=e.loaded===e.total?'Finishing':mb(e.loaded)+(s>2?', '+left((e.total-e.loaded)/v):'')
+  }
+  x.onload=()=>{try{ok(JSON.parse(x.responseText))}catch(e){no(e)}}
+  x.onerror=no;x.send(it.file)
+})}
+// drag and drop: files and whole folders
+async function walk(e){
+  if(e.isFile)return[await new Promise((a,b)=>e.file(a,b))]
+  const r=e.createReader(),out=[]
+  for(;;){const l=await new Promise((a,b)=>r.readEntries(a,b));if(!l.length)return out;for(const x of l)if(!x.name.startsWith('.'))out.push(...await walk(x))}
+}
+let deep=0
+const over=on=>{document.body.classList.toggle('over',on);$('head').textContent=on?'Let go to add them':'Drop your games here'}
+addEventListener('dragenter',e=>{e.preventDefault();if(!deep++)over(true)})
+addEventListener('dragleave',()=>{if(!--deep)over(false)})
+addEventListener('dragover',e=>e.preventDefault())
+addEventListener('drop',async e=>{
+  e.preventDefault();deep=0;over(false)
+  const en=[...e.dataTransfer.items].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()),fl=[...e.dataTransfer.files]
+  if(!en.some(x=>x&&x.isDirectory))return add(fl)
+  for(const x of en)if(x){const f=await walk(x);add(x.isDirectory?f.filter(f=>/\.(gba|nds|sav)$/i.test(f.name)):f)}
+})
+$('pick').onclick=()=>$('file').click()
+$('file').onchange=e=>{add([...e.target.files]);e.target.value=''}
+$('again').onclick=()=>{down=false;$('note').hidden=true;run()}
+addEventListener('beforeunload',e=>{if(busy)e.preventDefault()})
+</script>
+</body>
+</html>
