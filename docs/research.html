@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Research behind OpenDSi</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="The research papers behind the methods in OpenDSi, with their authors.">
+<meta property="og:title" content="Research behind OpenDSi"><meta property="og:description" content="The research papers behind the methods in OpenDSi, with their authors."><meta property="og:image" content="https://horrorpills.github.io/OpenDSi/img/ui_screens.png">
+<link rel="icon" type="image/svg+xml" href="img/icon.svg"><link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="in"><a href="index.html"><img src="img/logo.png" alt="OpenDSi, home" width="640" height="248"></a><nav aria-label="Main"><a href="install.html">Installation</a><a href="manual.html">Manual</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/COMPATIBILITY.md">Game list</a><a href="https://github.com/HorrorPills/OpenDSi">GitHub</a></nav></div></header>
+<main>
+<div class="top band"><div class="in"><h1>Research</h1></div></div>
+<div class="band" style="padding-top:0"><div class="in doc"><nav class="toc" aria-label="On this page"><a href="#y2026">2026</a><a href="#y2024">2024</a><a href="#y2023">2023</a><a href="#y2022">2022</a><a href="#y2021">2021</a><a href="#y2018">2018</a><a href="#y2016">2016</a><a href="#y2012">2012</a><a href="#y2006">2006</a><a href="#y2003">2003</a></nav><div>
+<section id="papers"><p>Many things in OpenDSi would not be possible without published research. Each paper describes a method that OpenDSi uses. The code is our own, and a paper can use the method in another way or on other hardware. Thank you to all the authors.</p>
+</section>
+<section id="y2026"><h2>2026</h2>
+<p><strong>The condition flags of the GBA processor stay in the flags of the DSi processor, also from one block of code to the next.</strong><br><a href="https://doi.org/10.1109/tmc.2026.3718184">RISCing It All: Accelerating Binary Translation Using Software-Only Validated Flag Speculation</a><br>James Yen, Jiarui Wang, Zhixiang Wei, Zhibai Huang, Ziyang Zhang, Yicheng Gu, Senhao Yu, Chen Chen, Yun Wang, Xingzi Yu, Hao Wang, Zhengwei Qi</p>
+<p><strong>An interpreter runs new code. A fast translator takes over the code that runs often.</strong><br><a href="https://doi.org/10.1145/3798246">Deegen: A JIT-Capable VM Generator for Dynamic Languages</a><br>Haoran Xu, Fredrik Kjolstad</p>
+<p><strong>The sound mixer that many GBA games share runs as a native DSi version.</strong><br><a href="https://doi.org/10.1145/3767295.3803574">Practical and Efficient x86-64 Emulation on RISC-V</a><br>Xiongchuan Tan, Yang Liu, Sebastien Chevalier, Yangyu Chen, Xiaoyi Liu, Haohuan Fu</p></section>
+<section id="y2024"><h2>2024</h2>
+<p><strong>Translated code keeps its registers and flags in place and leaves for helper functions less often.</strong><br><a href="https://doi.org/10.1109/cgo57630.2024.10444850">A System-Level Dynamic Binary Translator Using Automatically-Learned Translation Rules</a><br>Jinhu Jiang, Chaoyi Liang, Rongchao Dong, Zhaohui Yang, Zhongjun Zhou, Wenwen Wang, Pen-Chung Yew, Weihua Zhang</p></section>
+<section id="y2023"><h2>2023</h2>
+<p><strong>Measurements show which functions of OpenDSi are busy. These get a place in fast memory when OpenDSi is built.</strong><br><a href="https://doi.org/10.1145/3575693.3575727">Propeller: A Profile Guided, Relinking Optimizer for Warehouse-Scale Applications</a><br>Han Shen, Krzysztof Pszeniczny, Rahman Lavaee, Snehasish Kumar, Sriraman Tallam, Xinliang David Li</p></section>
+<section id="y2022"><h2>2022</h2>
+<p><strong>A direct jump on this processor reaches only 32 MB. Busy code and its helper code are placed inside this range.</strong><br><a href="https://doi.org/10.1145/3546568">Just-In-Time Compilation on ARM—A Closer Look at Call-Site Code Consistency</a><br>Tim Hartley, Foivos S. Zakkak, Andy Nisbet, Christos Kotselidis, Mikel Luján</p>
+<p><strong>The interpreter is the reference. The translator must give the same result.</strong><br><a href="https://doi.org/10.1145/3519939.3523457">Interpreter-Guided Differential JIT Compiler Unit Testing</a><br>Guillermo Polito, Stéphane Ducasse, Pablo Tesone</p></section>
+<section id="y2021"><h2>2021</h2>
+<p><strong>OpenDSi saves a list of the code that a game used and translates it ahead of time at the next start.</strong><br><a href="https://doi.org/10.1109/cgo51591.2021.9370314">HHVM Jump-Start: Boosting Both Warmup and Steady-State Performance at Scale</a><br>Guilherme Ottoni, Bin Liu</p></section>
+<section id="y2018"><h2>2018</h2>
+<p><strong>Code moves to faster memory when it runs more often.</strong><br><a href="https://doi.org/10.1109/qrs-c.2018.00117">Research on CodeCache Management Strategy Based on Code Heat in Dynamic Binary Translator</a><br>Fei Deng, Feng Gao, Yuanqiang Yan, Wei Zou</p></section>
+<section id="y2016"><h2>2016</h2>
+<p><strong>A fast table finds the translated code for a jump that the game computes.</strong><br><a href="https://doi.org/10.1145/2866573">Optimizing Indirect Branches in Dynamic Binary Translators</a><br>Amanieu d'Antras, Cosmin Gorgovan, Jim Garside, Mikel Luján</p></section>
+<section id="y2012"><h2>2012</h2>
+<p><strong>Translated code runs from the small, fast memory inside the chip.</strong><br><a href="https://doi.org/10.1145/2362336.2399178">Enabling Dynamic Binary Translation in Embedded Systems with Scratchpad Memory</a><br>José A. Baiocchi, Bruce R. Childers, Jack W. Davidson, Jason D. Hiser</p></section>
+<section id="y2006"><h2>2006</h2>
+<p><strong>When the code memory is full, OpenDSi removes one large, old part at once.</strong><br><a href="https://doi.org/10.1145/1162690.1162692">Managing Bounded Code Caches in Dynamic Binary Optimization Systems</a><br>Kim Hazelwood, Michael D. Smith</p></section>
+<section id="y2003"><h2>2003</h2>
+<p><strong>Some games change their own code while they run. OpenDSi checks for this, and reads numbers that change often from the code of the game.</strong><br><a href="https://doi.org/10.1109/cgo.2003.1191529">The Transmeta Code Morphing Software: Using Speculation, Recovery, and Adaptive Retranslation to Address Real-Life Challenges</a><br>James C. Dehnert, Brian K. Grant, John P. Banning, Richard Johnson, Thomas Kistler, Alexander Klaiber, Jim Mattson</p></section>
+</div></div></div>
+</main>
+<footer><div class="in"><p>Free software, GPL-3.0. Not connected with Nintendo.</p>
+<a href="https://github.com/HorrorPills/OpenDSi">Source code</a><a href="https://github.com/HorrorPills/OpenDSi/issues/new/choose">Report a problem</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/CHANGELOG.md">Changes</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/THIRD_PARTY_LICENSES.txt">Licenses</a></div></footer>
+</body>
+</html>
