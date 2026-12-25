@@ -38,34 +38,16 @@
 <g font-family="Nunito,sans-serif" font-weight="800" font-size="24" fill="#7f97a0"><text x="1172" y="1278">START</text><text x="1172" y="1344">SELECT</text><text x="196" y="1344">POWER</text></g>
 </svg><div class="scr t"></div><div class="scr b"></div></div>
 </div></section>
-<section class="band"><div class="in two">
-<div><h2>What works</h2>
-<dl><dt>GBA games</dt><dd>365 of 400 tested games run at full speed. 34 have slow scenes, 1 does not start. <a href="https://github.com/HorrorPills/OpenDSi/blob/main/COMPATIBILITY.md">See your game</a></dd>
-<dt>Romhacks</dt><dd>Lazarus, Unbound, Seaglass, Monomyth, Radical Red and Gaia run.</dd>
-<dt>DS games</dt><dd>400 of 400 tested games start on a real DSi. You do not patch anything.</dd>
-<dt>Saves</dt><dd>Normal .sav files next to the game.</dd></dl></div>
-<div><h2>What does not</h2>
-<dl><dt>Not tested yet</dt><dd>DS games from start to end, multiplayer, online play, DSi XL, 3DS.</dd>
-<dt>Not included</dt><dd>Cheats, save states, themes, emulators for other consoles.</dd>
-<dt>Known problem</dt><dd>One freeze in our tests, cause not found. Back up your saves.</dd></dl></div>
-</div></section>
-<section class="band pics"><div class="in">
-<figure><img src="img/game_skyland.png" alt="Skyland" width="240" height="160" loading="lazy"><figcaption>Skyland, by Evan Bowman</figcaption></figure>
-<figure><img src="img/game_voxelburg.png" alt="Attack on Voxelburg" width="240" height="160" loading="lazy"><figcaption>Attack on Voxelburg, by Mutant Stargoat</figcaption></figure>
-<figure><img src="img/game_apotris.png" alt="Apotris" width="240" height="160" loading="lazy"><figcaption>Apotris, by akouzoukos</figcaption></figure>
-</div></section>
-<section class="band"><div class="in two">
-<div><h2>How it works</h2>
-<ul><li>GBA code is translated to native ARM9 code while the game runs.</li>
+<section class="band"><div class="in"><h2>Install</h2>
+<ol class="steps"><li>Unpack <a href="https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip">OpenDSi.zip</a> to the top folder of the SD card.</li><li>Copy games to <code>/roms/gba</code> and <code>/roms/nds</code>.</li><li>Hold A + B at power-on and select OpenDSi.</li></ol>
+<p><a href="install.html">Step by step</a> · <a href="manual.html">Manual</a></p></div></section>
+<section class="band cy"><div class="in"><h2>How it works</h2>
+<ul class="how"><li>GBA code is translated to native ARM9 code while the game runs.</li>
 <li>Each release is compared with an interpreter: 59 test games must end in exactly the same state.</li>
 <li>No patches for single games. No GBA BIOS file.</li>
 <li>DS games are patched in memory. The files on your card do not change.</li>
 <li>Written from public hardware documents, without code from other loaders or emulators.</li></ul>
-<p><a href="https://github.com/HorrorPills/OpenDSi/blob/main/docs/dev/ARCHITECTURE.md">Architecture</a> · <a href="https://github.com/HorrorPills/OpenDSi#build-it-yourself">Build it</a> · <a href="https://github.com/HorrorPills/OpenDSi/issues">Issues</a></p></div>
-<div><h2>Install</h2>
-<ol><li>Unpack <a href="https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip">OpenDSi.zip</a> to the top folder of the SD card.</li><li>Copy games to <code>/roms/gba</code> and <code>/roms/nds</code>.</li><li>Hold A + B at power-on and select OpenDSi.</li></ol>
-<p><a href="install.html">Step by step</a> · <a href="manual.html">Manual</a></p></div>
-</div></section>
+<p><a href="https://github.com/HorrorPills/OpenDSi/blob/main/docs/dev/ARCHITECTURE.md">Architecture</a> · <a href="https://github.com/HorrorPills/OpenDSi#build-it-yourself">Build it</a> · <a href="https://github.com/HorrorPills/OpenDSi/issues">Issues</a></p></div></section>
 </main>
 <footer><div class="in"><p>Free software, GPL-3.0. Not connected with Nintendo.</p>
 <a href="https://github.com/HorrorPills/OpenDSi">Source code</a><a href="https://github.com/HorrorPills/OpenDSi/issues/new/choose">Report a problem</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/CHANGELOG.md">Changes</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/THIRD_PARTY_LICENSES.txt">Licenses</a></div></footer>

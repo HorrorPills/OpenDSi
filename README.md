@@ -16,24 +16,10 @@ The DSi has no GBA slot. OpenDSi runs GBA games and romhacks from the SD card, a
   <img src="docs/img/ui_screens.png" alt="Home screen, game list, settings, first setup" width="100%">
 </p>
 
-## What works
-
-| | |
-|---|---|
-| **GBA games** | 365 of 400 tested games run at full speed. 34 have slow scenes, 1 does not start. [See your game](COMPATIBILITY.md) |
-| **Romhacks** | Lazarus, Unbound, Seaglass, Monomyth, Radical Red and Gaia run. |
-| **DS games** | 400 of 400 tested games start on a real DSi. You do not patch anything. |
-| **Saves** | Normal `.sav` files next to the game. |
-
-## What does not
-
-- **Not tested yet:** DS games from start to end, multiplayer, online play, DSi XL, 3DS.
-- **Not included:** cheats, save states, themes, emulators for other consoles.
-- **Known problem:** one freeze in our tests, cause not found. Back up your saves.
-
 ## Install
 
-You need a Nintendo DSi with [Unlaunch](https://dsi.cfw.guide/) and an SD card.
+You need a Nintendo DSi with [Unlaunch](https://dsi.cfw.guide/) and an SD card. The DSi XL and the 3DS are not tested.
+This is a beta: back up your saves.
 
 1. Unpack [OpenDSi.zip](https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip) to the top folder of the SD card.
 2. Copy games to `/roms/gba` and `/roms/nds`.
