@@ -2,10 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>OpenDSi: GBA and DS games on your DSi</title>
+<title>OpenDSi: GBA games, romhacks and DS games on the Nintendo DSi</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="Play Game Boy Advance and Nintendo DS games from the SD card of your Nintendo DSi.">
-<meta property="og:title" content="OpenDSi: GBA and DS games on your DSi"><meta property="og:description" content="Play Game Boy Advance and Nintendo DS games from the SD card of your Nintendo DSi."><meta property="og:image" content="https://horrorpills.github.io/OpenDSi/img/ui_screens.png">
+<meta name="description" content="An open-source loader for the Nintendo DSi. It runs GBA games, romhacks and DS games from the SD card.">
+<meta property="og:title" content="OpenDSi: GBA games, romhacks and DS games on the Nintendo DSi"><meta property="og:description" content="An open-source loader for the Nintendo DSi. It runs GBA games, romhacks and DS games from the SD card."><meta property="og:image" content="https://horrorpills.github.io/OpenDSi/img/ui_screens.png">
 <link rel="icon" type="image/svg+xml" href="img/icon.svg"><link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -15,10 +15,10 @@
 <g fill="#fff"><circle cx="1130" cy="210" r="250" opacity=".28"/><circle cx="260" cy="640" r="190" opacity=".25"/><circle cx="700" cy="120" r="90" opacity=".3"/></g>
 <path d="M0 560C240 470 420 640 720 570S1200 450 1440 540V800H0z" fill="#fff" opacity=".5"/><path d="M0 660C300 590 520 720 820 660s420-60 620-20V800H0z" fill="#fff" opacity=".8"/>
 <g fill="none" stroke="#fff" stroke-width="3"><circle cx="560" cy="250" r="16"/><circle cx="610" cy="200" r="8"/><circle cx="1380" cy="420" r="22"/><circle cx="1340" cy="480" r="9"/><circle cx="60" cy="300" r="14"/></g></svg><div class="in">
-<div><h1>Your DSi, modernized</h1>
-<p>Play GBA and DS games from the SD card.</p>
-<div class="acts"><a class="btn" href="https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip">Download</a><a class="btn w" href="install.html">How to install</a></div>
-<p class="small">0.5.0 beta. For the Nintendo DSi with Unlaunch. Games not included.</p></div>
+<div><h1>GBA games and romhacks on your DSi</h1>
+<p>The DSi has no GBA slot. OpenDSi runs GBA games from the SD card, and DS games too.</p>
+<div class="acts"><a class="btn" href="https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip">Download</a><a class="btn w" href="https://github.com/HorrorPills/OpenDSi">Source code</a></div>
+<p class="small">0.5.0 beta, GPL-3.0. You need <a href="install.html">Unlaunch</a>.</p></div>
 <div class="dsi" role="img" aria-label="A Nintendo DSi with the OpenDSi menu: start animation, game list and settings">
 <svg viewBox="0 0 1370 1540" aria-hidden="true">
 <defs><linearGradient id="s" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#d9e6eb"/></linearGradient><linearGradient id="k" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#33444c"/><stop offset="1" stop-color="#1b262b"/></linearGradient></defs>
@@ -38,20 +38,33 @@
 <g font-family="Nunito,sans-serif" font-weight="800" font-size="24" fill="#7f97a0"><text x="1172" y="1278">START</text><text x="1172" y="1344">SELECT</text><text x="196" y="1344">POWER</text></g>
 </svg><div class="scr t"></div><div class="scr b"></div></div>
 </div></section>
-<section class="band"><div class="in">
-<div class="trio" style="margin-top:0">
-<div><img src="img/screen_games.png" alt="The game list" width="256" height="384" loading="lazy"><h3>GBA games and romhacks</h3><p>No setup for each game. See the <a href="https://github.com/HorrorPills/OpenDSi/blob/main/COMPATIBILITY.md">game list</a>.</p></div>
-<div><img src="img/screen_home.png" alt="The home screen" width="256" height="384" loading="lazy"><h3>DS games</h3><p>Copy the file and play. No patching on a computer.</p></div>
-<div><img src="img/screen_setup.png" alt="The first setup" width="256" height="384" loading="lazy"><h3>First setup</h3><p>Makes the folders, sets your region and tests your SD card.</p></div>
-</div></div></section>
-<section class="band cy"><div class="in"><div class="facts">
-<div><b>0.4 s</b><p>to start a DS game</p></div><div><b>8×</b><p>less waiting for data than from a DS cartridge</p></div><div><b>91 %</b><p>of 400 tested GBA games run at full speed</p></div><div><b>&lt; 1 MB</b><p>for the whole program</p></div></div>
-<p class="src">Start time: middle value of 58 games on a Nintendo DSi. Cartridge: calculated from the data reads of 153 games.</p></div></section>
-<section class="band"><div class="in"><h2>Install</h2>
-<ol class="steps"><li><h3>Download</h3><p>Unpack OpenDSi.zip.</p></li><li><h3>Copy</h3><p>Copy everything to the top folder of the SD card.</p></li><li><h3>Add games</h3><p>GBA: <code>/roms/gba</code><br>DS: <code>/roms/nds</code></p></li><li><h3>Start</h3><p>Hold A + B at power-on and select OpenDSi.</p></li></ol>
-<a href="install.html">Installation guide</a></div></section>
-<section class="band" style="padding-top:0"><div class="in"><h2>Before you start</h2>
-<ul><li>Copy your save files to your computer first.</li><li>Tested on the Nintendo DSi only, not on the DSi XL or the 3DS family.</li><li>Multiplayer is not tested.</li><li>If the console freezes, hold the power button. Then <a href="https://github.com/HorrorPills/OpenDSi/issues/new/choose">report the problem</a>.</li></ul>
+<section class="band"><div class="in two">
+<div><h2>What works</h2>
+<dl><dt>GBA games</dt><dd>365 of 400 tested games run at full speed. 34 have slow scenes, 1 does not start. <a href="https://github.com/HorrorPills/OpenDSi/blob/main/COMPATIBILITY.md">See your game</a></dd>
+<dt>Romhacks</dt><dd>Lazarus, Unbound, Seaglass, Monomyth, Radical Red and Gaia run.</dd>
+<dt>DS games</dt><dd>400 of 400 tested games start on a real DSi. You do not patch anything.</dd>
+<dt>Saves</dt><dd>Normal .sav files next to the game.</dd></dl></div>
+<div><h2>What does not</h2>
+<dl><dt>Not tested yet</dt><dd>DS games from start to end, multiplayer, online play, DSi XL, 3DS.</dd>
+<dt>Not included</dt><dd>Cheats, save states, themes, emulators for other consoles.</dd>
+<dt>Known problem</dt><dd>One freeze in our tests, cause not found. Back up your saves.</dd></dl></div>
+</div></section>
+<section class="band pics"><div class="in">
+<figure><img src="img/game_skyland.png" alt="Skyland" width="240" height="160" loading="lazy"><figcaption>Skyland, by Evan Bowman</figcaption></figure>
+<figure><img src="img/game_voxelburg.png" alt="Attack on Voxelburg" width="240" height="160" loading="lazy"><figcaption>Attack on Voxelburg, by Mutant Stargoat</figcaption></figure>
+<figure><img src="img/game_apotris.png" alt="Apotris" width="240" height="160" loading="lazy"><figcaption>Apotris, by akouzoukos</figcaption></figure>
+</div></section>
+<section class="band"><div class="in two">
+<div><h2>How it works</h2>
+<ul><li>GBA code is translated to native ARM9 code while the game runs.</li>
+<li>Each release is compared with an interpreter: 59 test games must end in exactly the same state.</li>
+<li>No patches for single games. No GBA BIOS file.</li>
+<li>DS games are patched in memory. The files on your card do not change.</li>
+<li>Written from public hardware documents, without code from other loaders or emulators.</li></ul>
+<p><a href="https://github.com/HorrorPills/OpenDSi/blob/main/docs/dev/ARCHITECTURE.md">Architecture</a> · <a href="https://github.com/HorrorPills/OpenDSi#build-it-yourself">Build it</a> · <a href="https://github.com/HorrorPills/OpenDSi/issues">Issues</a></p></div>
+<div><h2>Install</h2>
+<ol><li>Unpack <a href="https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip">OpenDSi.zip</a> to the top folder of the SD card.</li><li>Copy games to <code>/roms/gba</code> and <code>/roms/nds</code>.</li><li>Hold A + B at power-on and select OpenDSi.</li></ol>
+<p><a href="install.html">Step by step</a> · <a href="manual.html">Manual</a></p></div>
 </div></section>
 </main>
 <footer><div class="in"><p>Free software, GPL-3.0. Not connected with Nintendo.</p>
