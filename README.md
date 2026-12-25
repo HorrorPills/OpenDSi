@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <b><a href="https://github.com/HorrorPills/OpenDSi/releases">Download</a></b> ·
+  <b><a href="https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip">Download</a></b> ·
   <a href="https://horrorpills.github.io/OpenDSi/">Website</a> ·
   <a href="https://horrorpills.github.io/OpenDSi/install.html">Installation</a> ·
   <a href="https://horrorpills.github.io/OpenDSi/manual.html">Manual</a> ·
@@ -21,7 +21,7 @@ GBA and DS games from your SD card, in one program with its own GBA engine, DS l
 You need a Nintendo DSi with [Unlaunch](https://dsi.cfw.guide/) and an SD card. The DSi XL and the 3DS are not tested.
 This is a beta: back up your saves.
 
-1. Unpack [OpenDSi.zip](https://github.com/HorrorPills/OpenDSi/releases) to the top folder of the SD card.
+1. Unpack [OpenDSi.zip](https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip) to the top folder of the SD card.
 2. Copy games to `/roms/gba` and `/roms/nds`, or add them later by Wi-Fi.
 3. Hold **A + B** while you turn on the DSi, and select **OpenDSi**.
 
