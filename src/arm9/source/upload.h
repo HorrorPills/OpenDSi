@@ -1,4 +1,4 @@
-// OpenDSi upload mode: a small web server for one page that puts games on the SD card (upload.c), its screen: ui_upload.h.
+// OpenDSi upload mode: a small web server for one page that adds and manages games on the SD card (upload.c), its screen: ui_upload.h.
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
@@ -6,7 +6,8 @@
 typedef struct {
     char name[100];             // the file that arrives now or arrived last
     uint32_t size, done, kbs;   // bytes, KB/s
-    bool busy, last;            // a file arrives; it is complete and gets its name
+    bool busy, last, out;       // a file arrives or (out) leaves; it is complete and gets its name
+    bool changed;               // files came, went or have new names
     int files, seen;            // files added; pages opened
 } up_state_t;
 extern up_state_t up;
@@ -15,5 +16,6 @@ extern up_state_t up;
 bool up_open(const char *ip, int port, bool (*tick)(void));
 void up_poll(void);             // one round, never waits (but a file is received to its end)
 void up_close(void);
+void up_moved(const char *from, const char *to);   // ui_upload.h: a file has a new name or (to: NULL) is gone: favorites and recent games follow
 extern const unsigned char up_page[];   // upload_page.c: the page, gzip
 extern const unsigned int up_page_n;

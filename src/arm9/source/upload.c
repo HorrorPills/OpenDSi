@@ -3,13 +3,17 @@
 // GET /                      the page (gzip, everything in one file: no internet needed)
 // GET /check?name=N&size=B   may this file come? {"dir":..,"exists":0/1,"free":B} or {"error":..}
 // PUT /file?name=N           the file. It goes to /OpenDSi/upload.part first and moves at the end: a broken upload changes nothing.
+// GET /list?dir=D            the games, saves and folders of D: {"free":B,"files":[["name",bytes],..]}, a folder has -1
+// GET /file?path=P           the file P, to keep a copy
+// POST /delete?path=P&save=1 P goes; save=1: the save of this game too
+// POST /rename?path=P&to=N   P gets the name N in the same folder; the save of a game gets the new name too
 //
 // A folder with some hundred games is slow: one search takes 0.5 s, a new name needs about 8 (gba_run.c, T133). So: one search for a check,
 // the new name only once at the end, and the watchdog waits (crash_wd_pause).
 //
-// Safety: the mode runs only while its screen is open. Files go to /roms/gba and /roms/nds only, by their type; a name can hold no
-// folder. Other websites cannot use it from the browser of the user: a file needs the header X-OpenDSi (a browser asks us first and
-// gets no permission), and the Host must be our own address (no DNS tricks).
+// Safety: the mode runs only while its screen is open. It works in /roms/gba and /roms/nds and their folders only, with .gba, .nds and
+// .sav files only (path_ok). Other websites cannot use it from the browser of the user: each change needs the header X-OpenDSi (a browser
+// asks us first and gets no permission), and the Host must be our own address (no DNS tricks).
 // Also builds on a computer for tests (UP_ROOT: the folder that stands for the card).
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,7 +21,9 @@
 #include <strings.h>
 #include <malloc.h>
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
@@ -44,7 +50,7 @@
 
 up_state_t up;
 #define NC 4                    // connections: a browser opens some more than it uses
-#define HDR 2048
+#define HDR 4096
 #define BLK 65536               // bytes for one write to the card
 typedef struct { int s, n; uint32_t t; bool end; char b[HDR + 1]; } conn_t;     // end: answered, the rest is read away until the browser closes
 static conn_t *cn;
@@ -61,7 +67,7 @@ static bool put_all(int s, const void *d, size_t n)
         int k = send(s, p, n, 0);
         if (k > 0) { p += k; n -= (size_t)k; t = tm_ms(); continue; }
         if (k == 0 || !again() || tm_ms() - t > 5000) return false;
-        if (up_tick) up_tick();
+        if (up_tick && !up_tick()) return false;
         up_yield();
     }
     return true;
@@ -131,7 +137,8 @@ static const char *place(const char *name, char *path, bool *old)               
 }
 static uint64_t card_free(void) { struct statvfs v; return statvfs(UP_ROOT "/", &v) ? 0 : (uint64_t)v.f_bfree * v.f_frsize; }
 #define SPARE (4u << 20)                                                          // stays free: saves and settings
-static void journal_drop(const char *path)                                        // an unfinished old save must not come back over the new one
+// An unfinished save of path (gba_run.c): it must not come back over a new or deleted one (to: NULL), and it follows a new name.
+static void journal_fix(const char *path, const char *to)
 {
     static struct { uint32_t magic, bytes, crc, pad; char path[496]; } h;           // the header of gba_run.c
     int f = open(UP_JNL, O_RDWR);
@@ -139,12 +146,154 @@ static void journal_drop(const char *path)                                      
     if (read(f, &h, sizeof(h)) == (int)sizeof(h) && h.magic) {
         h.path[sizeof(h.path) - 1] = 0;
         const char *a = strrchr(h.path, '/'), *b = strrchr(path, '/');
-        if (a && b && !strcasecmp(a, b)) { h.magic = 0; if (lseek(f, 0, SEEK_SET) == 0) (void)!write(f, &h, sizeof(h)); }
+        if (a && b && !strcasecmp(a, b)) { if (to) snprintf(h.path, sizeof(h.path), "%s", to + sizeof(UP_ROOT) - 1); else h.magic = 0; if (lseek(f, 0, SEEK_SET) == 0) (void)!write(f, &h, sizeof(h)); }
     }
     close(f);
 }
 
+static const char *type_of(const char *n)                                          // ".gba", ".nds", ".sav" or NULL
+{
+    static const char *const x[3] = { ".gba", ".nds", ".sav" };
+    size_t l = strlen(n);
+    for (int i = 0; i < 3; i++) if (l > 4 && !strcasecmp(n + l - 4, x[i])) return x[i];
+    return NULL;
+}
+#define LONGP 700
+// A path of the page: /roms/gba or /roms/nds, then plain names. dir: a folder, else one of our files. full: the path on the card.
+static bool path_ok(const char *q, bool dir, char *full)
+{
+    char p[LONGP - 40];
+    if (!arg_get(q, dir ? "dir" : "path", p, sizeof(p)) || (strncmp(p, "/roms/gba", 9) && strncmp(p, "/roms/nds", 9)) || (p[9] && p[9] != '/')) return false;
+    if (!p[9]) { if (!dir) return false; }
+    else for (char *s = p + 9; s; ) {
+        char *e = strchr(s + 1, '/');
+        size_t n = e ? (size_t)(e - s) - 1 : strlen(s + 1);
+        if (!n || s[1] == '.' || s[n] == '.' || s[n] == ' ') return false;                // "", ".", "..", hidden, names that FAT would cut
+        for (const unsigned char *c = (const unsigned char *)s + 1; c < (const unsigned char *)s + 1 + n; c++) if (*c < 32 || *c == 127 || strchr("\\:*?\"<>|", *c)) return false;
+        s = e;
+    }
+    if (!dir && !type_of(p)) return false;
+    snprintf(full, LONGP, UP_ROOT "%s", p);
+    return true;
+}
+static bool save_of(const char *game, char *s)                                      // the save's path of a game; false: it is no game
+{
+    size_t l = strlen(game);
+    memcpy(s, game, l + 1);
+    if (!strcasecmp(s + l - 4, ".sav")) return false;
+    memcpy(s + l - 4, ".sav", 4);
+    return true;
+}
+static bool is_file(const char *p) { struct stat s; return stat(p, &s) == 0 && !S_ISDIR(s.st_mode); }
+
+// One pass over a folder with the sizes. readdir gives no sizes, and stat searches the folder again for each file (minutes for some hundred
+// games). So we ask the file system below it (FatFs in BlocksDS 1.25); the first file is compared with stat, another layout gives no sizes.
+typedef struct { const char *name; uint32_t size; bool dir; } entry_t;
+#ifdef ARM9
+typedef struct { uint32_t size, cluster; uint16_t t[4]; uint8_t attr, drive; char alt[13], name[257]; } ffinfo_t;
+_Static_assert(offsetof(ffinfo_t, name) == 31 && sizeof(ffinfo_t) == 288, "FILINFO");
+extern int libnds_f_readdir(void *dir, ffinfo_t *fi);
+static bool next(DIR *d, entry_t *e)
+{
+    static ffinfo_t i;
+    if (libnds_f_readdir(d->dp, &i) || !i.name[0]) return false;
+    e->name = i.name; e->size = i.size; e->dir = (i.attr & 16) != 0;
+    return true;
+}
+#else
+static bool next(DIR *d, entry_t *e)
+{
+    struct dirent *x = readdir(d); struct stat s;
+    if (!x) return false;
+    e->name = x->d_name; e->dir = fstatat(dirfd(d), x->d_name, &s, 0) == 0 && S_ISDIR(s.st_mode); e->size = (uint32_t)s.st_size;
+    return true;
+}
+#endif
+
 // --------------------------------------------------------- requests ----
+static void do_list(conn_t *c, const char *q)
+{
+    char p[LONGP], full[LONGP + 260];
+    if (!path_ok(q, true, p)) { fail(c, "name"); return; }
+    DIR *d = opendir(p);
+    if (!d) { fail(c, "gone"); return; }
+    uint32_t t0 = tm_ms();
+    size_t cap = 32768, n = 0; char *b = malloc(cap); int files = 0; bool sizes = true, seen = false; entry_t e;
+    if (b) n = (size_t)snprintf(b, cap, "{\"free\":%llu,\"files\":[", (unsigned long long)card_free());
+    while (b && next(d, &e)) {
+        if (e.name[0] == '.' || (!e.dir && !type_of(e.name)) || strpbrk(e.name, "\"\\")) continue;
+        if (!e.dir && !seen) { struct stat s; seen = true; snprintf(full, sizeof(full), "%s/%s", p, e.name); sizes = stat(full, &s) == 0 && (uint32_t)s.st_size == e.size; }
+        if (cap - n < strlen(e.name) + 40) { char *x = realloc(b, cap *= 2); if (!x) break; b = x; }
+        n += (size_t)snprintf(b + n, cap - n, "%s[\"%s\",%lld]", files++ ? "," : "", e.name, e.dir ? -1ll : sizes ? (long long)e.size : 0ll);
+        if (!(files & 15)) up_yield();
+    }
+    closedir(d);
+    BOOTLOG("UPLOAD", "list files=%d bytes=%lu ms=%lu sizes=%d", files, (unsigned long)n, (unsigned long)(tm_ms() - t0), sizes);
+    if (!b) { fail(c, "card"); return; }
+    memcpy(b + n, "]}", 3);
+    answer(c, "200 OK", "application/json", b, n + 2);
+    free(b);
+}
+static void done(conn_t *c) { char s[48]; up.changed = true; snprintf(s, sizeof(s), "{\"ok\":1,\"free\":%llu}", (unsigned long long)card_free()); json(c, "200 OK", s); }
+static void do_delete(conn_t *c, const char *q)
+{
+    char p[LONGP], s[LONGP], v[4];
+    if (!path_ok(q, false, p)) { fail(c, "name"); return; }
+    if (!is_file(p)) { fail(c, "gone"); return; }
+    bool game = save_of(p, s);
+    if (!game) journal_fix(p, NULL);
+    if (remove(p)) { fail(c, "card"); return; }
+    up_moved(p + sizeof(UP_ROOT) - 1, NULL);
+    if (game && arg_get(q, "save", v, sizeof(v)) && v[0] == '1' && is_file(s)) { journal_fix(s, NULL); if (remove(s)) { up.changed = true; fail(c, "card"); return; } }
+    BOOTLOG("UPLOAD", "deleted game=%d", game);
+    done(c);
+}
+static void do_rename(conn_t *c, const char *q)
+{
+    char p[LONGP], s[LONGP], to[200], np[LONGP], ns[LONGP];
+    if (!path_ok(q, false, p) || !arg_get(q, "to", to, sizeof(to)) || !name_ok(to) || strcasecmp(to + strlen(to) - 4, type_of(p))) { fail(c, "name"); return; }
+    if (!is_file(p)) { fail(c, "gone"); return; }
+    int dir = (int)(strrchr(p, '/') - p) + 1;
+    if (snprintf(np, sizeof(np), "%.*s%s", dir, p, to) >= (int)sizeof(np)) { fail(c, "name"); return; }
+    bool same = !strcasecmp(p, np), save = save_of(p, s) && is_file(s);                // same: only other capital letters
+    save_of(np, ns);
+    if (!same && (there(np) || (save && there(ns)))) { fail(c, "exists"); return; }
+    if (rename(p, np)) { fail(c, "card"); return; }
+    if (save && rename(s, ns)) { rename(np, p); fail(c, "card"); return; }            // both or none
+    if (save || !strcasecmp(p + strlen(p) - 4, ".sav")) journal_fix(save ? s : p, save ? ns : np);
+    up_moved(p + sizeof(UP_ROOT) - 1, np + sizeof(UP_ROOT) - 1);
+    BOOTLOG("UPLOAD", "renamed save=%d", save);
+    done(c);
+}
+static void do_get(conn_t *c, const char *q)
+{
+    char p[LONGP], h[200];
+    struct stat st;
+    const bool lg = false;
+    if ((!lg && !path_ok(q, false, p)) || stat(p, &st) || S_ISDIR(st.st_mode)) { answer(c, "404 Not Found", "text/plain", "Not found", 9); return; }
+    char *buf = memalign(32, BLK);
+    int f = buf ? open(p, O_RDONLY) : -1;
+    if (f < 0) { free(buf); answer(c, "500 Internal Server Error", "text/plain", "SD card", 7); return; }
+    snprintf(up.name, sizeof(up.name), "%.99s", strrchr(p, '/') + 1);
+    up.size = (uint32_t)st.st_size; up.done = up.kbs = 0; up.last = false; up.busy = up.out = true;
+    uint32_t t0 = tm_ms();
+    int k = snprintf(h, sizeof(h), "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %lu\r\nContent-Disposition: attachment\r\n"
+        "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", (unsigned long)up.size);
+    bool ok = put_all(c->s, h, (size_t)k);
+    while (ok && up.done < up.size) {
+        uint32_t n = up.size - up.done > BLK ? BLK : up.size - up.done;
+        if (read(f, buf, n) != (int)n || !put_all(c->s, buf, n)) { ok = false; break; }   // a broken download: the browser sees too few bytes
+        up.done += n;
+        up.kbs = (uint32_t)((uint64_t)up.done * 1000 / 1024 / (tm_ms() - t0 + 1));
+        if (up_tick && !up_tick()) ok = false;
+    }
+    close(f); free(buf);
+    up.busy = up.out = false;
+    BOOTLOG("UPLOAD", "sent size=%lu ms=%lu ok=%d", (unsigned long)up.size, (unsigned long)(tm_ms() - t0), ok);
+    if (!ok) { close_socket(c->s); c->s = -1; c->n = 0; return; }                       // no clean end: the browser must not take it as complete
+    shutdown(c->s, SHUT_WR);
+    c->end = true; c->t = tm_ms();
+}
 static void do_check(conn_t *c, const char *q)
 {
     char name[200], path[PMAX], n[16], s[120];
@@ -196,7 +345,7 @@ static void do_file(conn_t *c, const char *q, int hn, uint64_t size, bool cont) 
     free(buf);
     if (!why) {
         size_t l = strlen(path);
-        if (!strcasecmp(path + l - 4, ".sav")) journal_drop(path);
+        if (!strcasecmp(path + l - 4, ".sav")) journal_fix(path, NULL);
         up.last = true; last = tm_ms();
         if (up_tick) up_tick();                                                     // the screen shows the end of the work: the next step can take some seconds
         if (old) remove(path);
@@ -206,7 +355,7 @@ static void do_file(conn_t *c, const char *q, int hn, uint64_t size, bool cont) 
     up.busy = false;
     BOOTLOG("UPLOAD", "size=%lu ms=%lu card_ms=%lu name_ms=%lu crc=%08lx result=%s", (unsigned long)up.size, (unsigned long)(tm_ms() - t0), (unsigned long)tw, (unsigned long)(why ? 0 : tm_ms() - last), (unsigned long)crc, why ? why : "ok");
     if (why) { fail(c, why); return; }
-    up.files++;
+    up.files++; up.changed = true;
     char s[64]; snprintf(s, sizeof(s), "{\"ok\":1,\"crc\":%lu}", (unsigned long)crc);
     json(c, "200 OK", s);
 }
@@ -240,6 +389,13 @@ static void serve(conn_t *c, int hn)
     bool get = !strcmp(b, "GET");
     if (get && !strcmp(u, "/")) { up.seen++; answer(c, "200 OK", "text/html; charset=utf-8", up_page, up_page_n); }
     else if (get && !strcmp(u, "/check")) do_check(c, q);
+    else if (get && !strcmp(u, "/list")) do_list(c, q);
+    else if (get && !strcmp(u, "/file")) do_get(c, q);
+    else if (!strcmp(b, "POST") && (!strcmp(u, "/delete") || !strcmp(u, "/rename"))) {
+        if (!own[0]) answer(c, "403 Forbidden", "text/plain", "Forbidden", 9);
+        else if (u[1] == 'd') do_delete(c, q);
+        else do_rename(c, q);
+    }
     else if (!strcmp(b, "PUT") && !strcmp(u, "/file")) {
         if (!own[0]) answer(c, "403 Forbidden", "text/plain", "Forbidden", 9);
         else if (host_len[0] < '0' || host_len[0] > '9') answer(c, "411 Length Required", "text/plain", "Length required", 15);
@@ -271,7 +427,8 @@ void up_poll(void)
     if (!cn) return;
     for (int r = 0; r < NC; r++) {                                                // a free place, or the oldest connection that says nothing
         int i = 0, k = -1;
-        while (i < NC && cn[i].s >= 0) { if ((!cn[i].n || cn[i].end) && (k < 0 || (int32_t)(cn[i].t - cn[k].t) < 0)) k = i; i++; }
+        // (it must have had its time: 0.3 s for a first byte, 1 s for the end of an answer; the others wait in the queue of the network stack)
+        while (i < NC && cn[i].s >= 0) { if ((!cn[i].n || cn[i].end) && tm_ms() - cn[i].t > (cn[i].end ? 1000 : 300) && (k < 0 || (int32_t)(cn[i].t - cn[k].t) < 0)) k = i; i++; }
         if (i == NC) i = k;
         int s = i < 0 ? -1 : accept(ls, NULL, NULL);
         if (s < 0) break;

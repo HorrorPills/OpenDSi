@@ -15,9 +15,10 @@
 **Menu**
 - New, clearer look. It moves at 60 frames per second, also in long game lists.
 - First setup: makes the folders, asks for your region, tests the SD card and offers Wi-Fi.
-- Upload: add games and saves by Wi-Fi. The DSi shows an address, and you drop the files on a page in your browser.
+- Upload: add, download, rename and delete games and saves by Wi-Fi. The DSi shows an address, and you open its page in your browser.
 - Settings: volume, brightness, Wi-Fi with an on-screen keyboard, region with automatic summer time, SD card test.
 
 **System**
 - The SD card driver repeats a failed read or write and never waits forever.
+- The Wi-Fi driver sends only what the Wi-Fi chip has room for, takes turns with the SD card and never waits forever. Wi-Fi together with SD card reads could freeze the console before.
 - Wi-Fi is off until you turn it on.

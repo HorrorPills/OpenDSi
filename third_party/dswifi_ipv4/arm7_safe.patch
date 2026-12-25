@@ -1,0 +1,494 @@
+diff --git a/source/arm7/twl/ath/htc.twl.c b/source/arm7/twl/ath/htc.twl.c
+index c990f43..e033ae2 100644
+--- a/source/arm7/twl/ath/htc.twl.c
++++ b/source/arm7/twl/ath/htc.twl.c
+@@ -28,6 +28,9 @@ void htc_handle_pkt(u16 pkt_cmd, u8 *pkt_data, u32 len, u32 ack_len)
+                         (unsigned int)ack_len);
+             WLOG_FLUSH();
+ 
++            if (len >= 4) // OpenDSi: how much the chip can take
++                wifi_card_credits_init(pkt_data[0] | pkt_data[1] << 8, pkt_data[2] | pkt_data[3] << 8);
++
+             const u8 wmi_handshake_1[6] = { 0x0, 0x1, 0x0, 0, 0, 0 };
+             const u8 wmi_handshake_2[6] = { 0x1, 0x1, 0x5, 0, 0, 0 };
+             const u8 wmi_handshake_3[6] = { 0x2, 0x1, 0x5, 0, 0, 0 };
+diff --git a/source/arm7/twl/ath/wmi.twl.c b/source/arm7/twl/ath/wmi.twl.c
+index b6b8abf..82f5b32 100644
+--- a/source/arm7/twl/ath/wmi.twl.c
++++ b/source/arm7/twl/ath/wmi.twl.c
+@@ -84,13 +84,16 @@ bool wmi_is_ap_connected(void)
+ {
+     // WPA2 needs to complete its handshake before doing anything else
+     if (WifiData->curAp.security_type == AP_SECURITY_WPA2)
+-        return ap_connected && wmi_handshake_done();
++        return ap_connected && wmi_handshake_done() && !wifi_sdio_dead;
+ 
+-    return ap_connected;
++    return ap_connected && !wifi_sdio_dead;
+ }
+ 
+ bool wmi_is_ap_connecting(void)
+ {
++    if (wifi_sdio_dead)
++        return false;
++
+     // If the WPA2 handshake isn't complete we are still connecting
+     if (WifiData->curAp.security_type == AP_SECURITY_WPA2)
+     {
+diff --git a/source/arm7/twl/card.h b/source/arm7/twl/card.h
+index 67ebf31..14f8900 100644
+--- a/source/arm7/twl/card.h
++++ b/source/arm7/twl/card.h
+@@ -10,6 +10,10 @@
+ 
+ #include "arm7/twl/sdio.h"
+ 
++// OpenDSi: room in the chip for our packets ("credits": the chip reports them, HTC_MSG_READY and the trailers of its messages).
++void wifi_card_credits_init(u16 count, u16 size);
++bool wifi_card_tx_ready(u32 len);
++
+ typedef struct
+ {
+     wifi_sdio_ctx tmio;
+diff --git a/source/arm7/twl/card.twl.c b/source/arm7/twl/card.twl.c
+index 864cf14..db242ff 100644
+--- a/source/arm7/twl/card.twl.c
++++ b/source/arm7/twl/card.twl.c
+@@ -41,11 +41,12 @@ static int wifi_card_wlan_init(void);
+ 
+ #define SDIO_TICK_INTERVAL_MS (1)
+ #define MBOX_TMPBUF_SIZE (0x600)
++#define MBOX_RXBUF_SIZE (0x2080) // OpenDSi: the longest message that readpkt() accepts (a full packet with a trailer needs 0x680)
+ #define DATA_BUF_LEN (0x600)
+ 
+ // TODO: Allocate from wifi_card_init()?
+ static u8 mbox_out_buffer[MBOX_TMPBUF_SIZE] ALIGN(16);
+-static u8 mbox_buffer[MBOX_TMPBUF_SIZE] ALIGN(16);
++static u8 mbox_buffer[MBOX_RXBUF_SIZE] ALIGN(16);
+ 
+ // Uncomment to send all data bytewise, helpful for debugging.
+ //#define SDIO_NO_BLOCKRW // MelonDS needs this uncommented... hangs on wifi_ndma_wait after write
+@@ -194,6 +195,8 @@ static int wifi_card_read_func1_32bit(u32 addr, void* buf, u32 len)
+     return 0;
+ }
+ 
++static bool block_ok = false; // a block write has worked: this is a real chip, not an emulator without them
++
+ static int wifi_card_read_func1_block(u32 addr, void* buf, u32 len)
+ {
+     wifi_ndma_wait();
+@@ -208,7 +211,8 @@ static int wifi_card_read_func1_block(u32 addr, void* buf, u32 len)
+             (funcnum << 28) | (1 << 27) | (1 << 26) | (addr & 0x1FFFF) << 9 | (blkcnt));
+ 
+     wifi_sdio_stop();
+-    wifi_ndma_wait();
++    if (!wifi_ndma_wait() && block_ok)
++        wifi_sdio_die(5);
+ 
+     if (wlan_ctx.tmio.status & 4)
+         return -1;
+@@ -235,8 +239,13 @@ static int wifi_card_write_func1_block(u32 addr, void* buf, u32 len)
+     {
+         WLOG_PUTS("T: NDMA t/o, fallbck to nrml wr\n");
+         WLOG_FLUSH();
+-        wlan_ctx.is_melonds = true;
++        if (block_ok)
++            wifi_sdio_die(2); // the chip did not take the packet: the bus is stuck
++        else
++            wlan_ctx.is_melonds = true;
+     }
++    else if (!wifi_sdio_dead)
++        block_ok = true;
+     wifi_sdio_stop();
+ 
+     if (wlan_ctx.tmio.status & 4)
+@@ -425,7 +434,7 @@ void wifi_card_mbox_clear(void)
+ // block transfers
+ static void wifi_card_bmi_wait_count4(void)
+ {
+-    while (wifi_card_read_func1_u8(F1_COUNT4) == 0)
++    while (wifi_card_read_func1_u8(F1_COUNT4) == 0 && !wifi_sdio_dead)
+     {
+         ioDelay(0x100);
+     }
+@@ -456,7 +465,7 @@ static void wifi_card_write_mbox0_u32(u32 val, bool send_irq)
+ 
+ static u32 wifi_card_read_mbox0_u32(void)
+ {
+-    while (!(wifi_card_read_func1_u8(F1_RX_LOOKAHEAD_VALID) & 1));
++    while (!(wifi_card_read_func1_u8(F1_RX_LOOKAHEAD_VALID) & 1) && !wifi_sdio_dead);
+ 
+     u32 val = 0;
+     for (int i = 0; i < 4; i++)
+@@ -516,6 +525,7 @@ static void wifi_card_mbox0_sendbytes(const u8 *data, u32 len)
+     u32 intval = wifi_card_read_func1_u32(F1_HOST_INT_STATUS);
+     if (intval & 0x00010000) // tx overflow
+     {
++        WIFI_DIAG_ADD(4, 0x10000);
+         WLOG_PRINTF("T: mbox full 0x%x 0x%x\n",
+                     (unsigned int)wifi_card_read_func1_u32(F1_HOST_INT_STATUS),
+                     (unsigned int)wifi_card_read_func1_u8(F1_RX_LOOKAHEAD_VALID));
+@@ -603,6 +613,81 @@ static void data_handle_pkt(u8 *pkt_data, u32 len)
+     }
+ }
+ 
++// OpenDSi: credits
++// ----------------
++// The chip has a fixed number of buffers for messages of the host. It takes a message only when it has room: a packet too many stalls the bus,
++// with the interrupts off, and a chip that waits for us to read its own messages never ends that stall. So a data packet waits in the queue
++// until there is room. Each message takes ceil(length / size) credits, the chip gives them back in the trailers.
++static u16 cred_count, cred_size, cred_out[8];
++static u32 cred_wait;
++static bool cred_seen; // this chip reports them
++
++void wifi_card_credits_init(u16 count, u16 size)
++{
++    cred_count = count;
++    cred_size = size;
++    memset(cred_out, 0, sizeof(cred_out));
++    cred_wait = 0;
++    cred_seen = false;
++    if (wifi_twl_diag)
++        wifi_twl_diag[1] = (u32)count << 16 | size;
++}
++
++static u32 cred_used(void)
++{
++    u32 n = 0;
++    for (int i = 1; i < 8; i++)
++        n += cred_out[i];
++    return n;
++}
++
++static u32 cred_need(u32 len)
++{
++    return cred_size ? (len + 6 + cred_size - 1) / cred_size : 0;
++}
++
++static void cred_take(u32 endpoint, u32 len)
++{
++    if (endpoint == 0 || endpoint > 7)
++        return;
++    cred_out[endpoint] += cred_need(len);
++    WIFI_DIAG_MAX(2, cred_used());
++}
++
++static void cred_give(const u8 *p, u32 len)
++{
++    for (; len >= 2; len -= 2, p += 2)
++    {
++        if (p[0] == 0 || p[0] > 7)
++            continue;
++        cred_out[p[0]] -= p[1] < cred_out[p[0]] ? p[1] : cred_out[p[0]];
++        cred_seen = true;
++        WIFI_DIAG_ADD(5, 1);
++    }
++}
++
++static void wifi_card_process_pkts(void);
++
++// False: no room now, ask again at the next tick (1 ms). One credit stays free for commands.
++bool wifi_card_tx_ready(u32 len)
++{
++    u32 used = cred_used();
++    if (wifi_sdio_dead || !cred_seen || used == 0 || used + cred_need(len) + 1 <= cred_count)
++    {
++        cred_wait = 0;
++        return true;
++    }
++    WIFI_DIAG_ADD(3, 1);
++    cred_wait++;
++    if ((cred_wait & 15) == 0 && (wifi_card_read_func1_u8(F1_HOST_INT_STATUS) & 1)) // a message without its interrupt
++        wifi_card_process_pkts();
++    if (cred_wait < 1000)
++        return false;
++    WIFI_DIAG_ADD(4, 1); // no report for a second: count from zero again
++    wifi_card_credits_init(cred_count, cred_size);
++    return true;
++}
++
+ void data_send_pkt(const u8 *pkt_data, u32 len)
+ {
+     int lock = enterCriticalSection();
+@@ -615,7 +700,10 @@ void data_send_pkt_idk(const u8 *pkt_data, u32 len)
+ {
+     int lock = enterCriticalSection();
+     // 0x2008 causes broadcast packets? and might be faster?
+-    wifi_card_mbox0_send_packet(0x02, MBOXPKT_NOACK, pkt_data, len, 0x2008);
++    cred_take(2, len);
++    // Ask for a credit report when half of the room is in use (or none has come yet).
++    bool ask = cred_count && (!cred_seen || cred_used() * 2 > cred_count);
++    wifi_card_mbox0_send_packet(0x02, ask ? MBOXPKT_REQACK : MBOXPKT_NOACK, pkt_data, len, 0x2008);
+     leaveCriticalSection(lock);
+ }
+ 
+@@ -639,6 +727,8 @@ void wmi_send_pkt(u16 wmi_type, u8 ack_type, const void *data, u16 len)
+     if (len > (MBOX_TMPBUF_SIZE - 0x8))
+         len = (MBOX_TMPBUF_SIZE - 0x8);
+ 
++    cred_take(1, len + 2);
++
+     if (data)
+         memcpy(&mbox_out_buffer[6 + 2], data, len);
+ 
+@@ -751,9 +841,10 @@ u16 wifi_card_mbox0_readpkt(void)
+         return 0;
+     }
+ 
+-    u16 actual_len = wifi_card_mbox0_readbytes(read_buffer, MBOX_TMPBUF_SIZE, full_len);
++    WIFI_DIAG_MAX(6, full_len);
++    u16 actual_len = wifi_card_mbox0_readbytes(read_buffer, MBOX_RXBUF_SIZE, full_len);
+ 
+-    if (!actual_len)
++    if (!actual_len || wifi_sdio_dead)
+         return 0;
+ 
+     // Short packet? Shouldn't happen.
+@@ -816,6 +907,9 @@ u16 wifi_card_mbox0_readpkt(void)
+         //     WLOG_FLUSH();
+         // }
+ 
++        if (type == 1 && ack_idx + len_ <= ack_len) // credits that came back
++            cred_give(&ack_data[ack_idx], len_);
++
+         // Lookahead item
+         if (type == 2 && len_ == 6 && !mbox_has_lookahead)
+         {
+@@ -1086,11 +1180,22 @@ static void wifi_card_process_pkts(void)
+     u32 int_sts = wifi_card_read_func1_u32(F1_HOST_INT_STATUS);
+     wifi_card_write_func1_u32(F1_HOST_INT_STATUS, int_sts);
+ 
+-    while (wifi_card_mbox0_readpkt());
++    for (int n = 0; n < 256 && wifi_card_mbox0_readpkt(); n++)
++        WIFI_MARK(11, 0x80000000 | n);
++    WIFI_MARK(11, 0);
+ }
+ 
++static volatile bool irq_held = false; // the card's interrupt came while the bus was held: it is off until wifi_twl_resume()
++
+ static void wifi_card_irq(void)
+ {
++    if (wifi_twl_hold())
++    {
++        irqDisableAUX(IRQ_WIFI_SDIO_CARDIRQ);
++        irq_held = true;
++        return;
++    }
++
+     Wifi_RandomAddEntropy(REG_VCOUNT);
+ 
+     wifi_card_process_pkts();
+@@ -1290,6 +1395,8 @@ skip_opcond:
+         // Read register 0x02 (function enable) hibyte until it's ready
+         if (wifi_card_read_func0_u8(0x3) == 0x02)
+             break;
++        if (wifi_sdio_dead)
++            return -1;
+     }
+ 
+     //WLOG_PRINTF("Int status: %x %x",
+@@ -1443,8 +1550,13 @@ static int wifi_card_wlan_init_bmifinish(void)
+     WLOG_FLUSH();
+     wifi_card_bmi_start_firmware();
+ 
+-    while (1)
++    for (int n = 0; ; n++)
+     {
++        if (wifi_sdio_dead || n > 8000)
++        {
++            wifi_sdio_die(6);
++            return -1;
++        }
+         u32 is_ready = wifi_card_read_intern_word(device_host_interest_addr + 0x58);
+         if (is_ready == 1)
+             break;
+@@ -1481,6 +1593,23 @@ static int wifi_card_wlan_init_bmifinish(void)
+     return 0;
+ }
+ 
++void wifi_twl_resume(void)
++{
++    if (!irq_held)
++        return;
++
++    int lock = enterCriticalSection();
++    irq_held = false;
++    if (wifi_card_bInitted)
++    {
++        wifi_card_process_pkts();
++        irqEnableAUX(IRQ_WIFI_SDIO_CARDIRQ);
++        if (wifi_card_read_func1_u8(F1_HOST_INT_STATUS) & 1) // one more came before the interrupt was on
++            wifi_card_process_pkts();
++    }
++    leaveCriticalSection(lock);
++}
++
+ static int wifi_card_wlan_init(void)
+ {
+     int r = wifi_card_wlan_init_bmi();
+diff --git a/source/arm7/twl/ndma.twl.c b/source/arm7/twl/ndma.twl.c
+index 1981325..6673719 100644
+--- a/source/arm7/twl/ndma.twl.c
++++ b/source/arm7/twl/ndma.twl.c
+@@ -15,12 +15,19 @@ void wifi_ndma_init(void)
+ 
+ bool wifi_ndma_wait(void)
+ {
++    WIFI_MARK(10, 1);
+     //while (ndmaBusy(WIFI_NDMA_CHAN));
+     //return true;
+     for (size_t i = 0; i < 1000*1000; ++i)
+     {
+-        if (!ndmaBusy(WIFI_NDMA_CHAN)) return true;
++        if (!ndmaBusy(WIFI_NDMA_CHAN))
++        {
++            WIFI_DIAG_MAX(7, i);
++            WIFI_MARK(10, 0);
++            return true;
++        }
+     }
++    REG_NDMA_CR(WIFI_NDMA_CHAN) = 0;
+     return false;
+ }
+ 
+diff --git a/source/arm7/twl/sdio.h b/source/arm7/twl/sdio.h
+index 174a228..7913b8b 100644
+--- a/source/arm7/twl/sdio.h
++++ b/source/arm7/twl/sdio.h
+@@ -202,6 +202,20 @@ typedef enum
+ wifi_sdio_response_type;
+ 
+ void wifi_sdio_controller_init(void);
++
++// OpenDSi: the bus stopped (a transfer without an end). All commands return at once until the next start of the card, so the ARM7 never
++// waits for ever. diag (optional, 8 words): 0 stops << 16 | last reason, 1 credits << 16 | credit size, 2 most credits in use, 3 ticks that a
++// packet waited for room, 4 "mailbox full" << 16 | credits lost, 5 credit reports, 6 longest message received, 7 longest DMA wait (loops)
++extern bool wifi_sdio_dead;
++extern volatile u32 *wifi_twl_diag;
++void wifi_sdio_die(u32 reason);
++// OpenDSi: the program can keep the bus still for a moment (its own SD card transfer): then nothing is sent or read. It calls
++// wifi_twl_resume() after it. The default never holds.
++bool wifi_twl_hold(void);
++void wifi_twl_resume(void);
++#define WIFI_MARK(i, n) do { if (wifi_twl_diag) wifi_twl_diag[i] = (n); } while (0) // 9 command, 10 DMA wait, 11 card interrupt, 12 tick
++#define WIFI_DIAG_ADD(i, n) do { if (wifi_twl_diag) wifi_twl_diag[i] += (n); } while (0)
++#define WIFI_DIAG_MAX(i, n) do { u32 n_ = (n); if (wifi_twl_diag && n_ > wifi_twl_diag[i]) wifi_twl_diag[i] = n_; } while (0)
+ void wifi_sdio_switch_device(wifi_sdio_ctx *ctx);
+ void wifi_sdio_send_command(wifi_sdio_ctx *ctx, wifi_sdio_command cmd, u32 args);
+ void wifi_sdio_send_command_alt(wifi_sdio_ctx* ctx, wifi_sdio_command cmd, u32 args);
+diff --git a/source/arm7/twl/sdio.twl.c b/source/arm7/twl/sdio.twl.c
+index 88d5dd6..ecbcf7d 100644
+--- a/source/arm7/twl/sdio.twl.c
++++ b/source/arm7/twl/sdio.twl.c
+@@ -2,6 +2,8 @@
+ //
+ // Copyright (C) 2021 Max Thomas
+ 
++#include <string.h>
++
+ #include "arm7/twl/ndma.h"
+ #include "arm7/twl/sdio.h"
+ 
+@@ -43,8 +45,24 @@ static inline void wifi_sdio_mask32(u32 reg, u32 clear, u32 set)
+     wifi_sdio_write32(reg, val);
+ }
+ 
++bool wifi_sdio_dead = false;
++volatile u32 *wifi_twl_diag = NULL;
++static u32 wifi_sdio_timeouts = 0; // one after the other
++__attribute__((weak)) bool wifi_twl_hold(void) { return false; }
++
++void wifi_sdio_die(u32 reason)
++{
++    REG_NDMA_CR(WIFI_NDMA_CHAN) = 0;
++    if (!wifi_sdio_dead && wifi_twl_diag)
++        wifi_twl_diag[0] = ((wifi_twl_diag[0] & 0xFFFF0000) + 0x10000) | reason;
++    wifi_sdio_dead = true;
++}
++
+ void wifi_sdio_controller_init(void)
+ {
++    wifi_sdio_dead = false;
++    wifi_sdio_timeouts = 0;
++
+     wifi_sdio_mask16(WIFI_SDIO_OFFS_IRQ32, 0x0800, 0x0000);
+     wifi_sdio_mask16(WIFI_SDIO_OFFS_IRQ32, 0x1000, 0x0000);
+     wifi_sdio_mask16(WIFI_SDIO_OFFS_IRQ32, 0x0000, 0x0402);
+@@ -126,8 +144,25 @@ void wifi_sdio_send_command(wifi_sdio_ctx *ctx, wifi_sdio_command cmd, u32 args)
+         return;
+     }
+ 
+-    // Wait until the SDIO controller is not busy.
+-    while (wifi_sdio_read16(WIFI_SDIO_OFFS_IRQ_STAT1) & WIFI_SDIO_STAT1_CMD_BUSY);
++    WIFI_MARK(9, 0x80000000 | cmd.raw);
++    // Wait until the SDIO controller is not busy. A transfer that the chip does not take stays busy for ever.
++    if (!wifi_sdio_dead)
++    {
++        size_t left = 1000 * 1000;
++        while ((wifi_sdio_read16(WIFI_SDIO_OFFS_IRQ_STAT1) & WIFI_SDIO_STAT1_CMD_BUSY) && --left);
++        if (left == 0)
++            wifi_sdio_die(1);
++    }
++
++    if (wifi_sdio_dead)
++    {
++        ctx->status |= 4;
++        ctx->stat0 = ctx->stat1 = ctx->err0 = ctx->err1 = 0;
++        ctx->resp[0] = ctx->resp[1] = ctx->resp[2] = ctx->resp[3] = 0; // reads as "no data"
++        if (buffer && cmd.data_direction == wifi_sdio_data_read)
++            memset(buffer, 0, size);
++        return;
++    }
+ 
+     // ACK all interrupts and halt
+     wifi_sdio_write16(WIFI_SDIO_OFFS_IRQ_STAT0, 0);
+@@ -187,6 +222,9 @@ void wifi_sdio_send_command(wifi_sdio_ctx *ctx, wifi_sdio_command cmd, u32 args)
+             }
+ #endif
+             ctx->status |= 4;
++            ctx->resp[0] = ctx->resp[1] = ctx->resp[2] = ctx->resp[3] = 0; // not the answer of an older command
++            if (++wifi_sdio_timeouts >= 6)
++                wifi_sdio_die(3);
+             return;
+         }
+ 
+@@ -303,6 +341,9 @@ void wifi_sdio_send_command(wifi_sdio_ctx *ctx, wifi_sdio_command cmd, u32 args)
+             break;
+     }
+ 
++    wifi_sdio_timeouts = 0;
++    WIFI_MARK(9, cmd.raw);
++
+     ctx->stat0 = wifi_sdio_read16(WIFI_SDIO_OFFS_IRQ_STAT0);
+     ctx->stat1 = wifi_sdio_read16(WIFI_SDIO_OFFS_IRQ_STAT1);
+ 
+diff --git a/source/arm7/twl/tx_queue.twl.c b/source/arm7/twl/tx_queue.twl.c
+index ba8fcb3..b82b3f4 100644
+--- a/source/arm7/twl/tx_queue.twl.c
++++ b/source/arm7/twl/tx_queue.twl.c
+@@ -32,6 +32,11 @@ void Wifi_TWL_TxArm9QueueFlush(void)
+             if (size == 0)
+                 break;
+         }
++
++        // OpenDSi: no room in the chip: the packet stays in the queue until the next tick
++        if (!wifi_card_tx_ready(size))
++            break;
++
+         read_idx += sizeof(uint32_t);
+ 
+         // Read packet data
+diff --git a/source/arm7/twl/update.twl.c b/source/arm7/twl/update.twl.c
+index ca720cf..3fb3077 100644
+--- a/source/arm7/twl/update.twl.c
++++ b/source/arm7/twl/update.twl.c
+@@ -26,6 +26,9 @@ void Wifi_TWL_Update(void)
+     if ((WifiData->flags7 & WFLAG_ARM7_ACTIVE) == 0)
+         return;
+ 
++    if (wifi_twl_hold())
++        return;
++
+     // check flags, to see if we need to change anything
+     switch (WifiData->curMode)
+     {

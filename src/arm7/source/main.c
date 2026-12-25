@@ -38,6 +38,10 @@ static void power_button_cb(void)
 // ARM7 stop inside an SD command shows there).
 extern void storageMsgHandler(int bytes, void *userdata);
 extern void storageValueHandler(u32 value, void *userdata);
+// The SD card and the Wi-Fi chip take turns. A Wi-Fi transfer inside an SD transfer stopped the ARM7 (DSi 2026-11-25, 2026-12-05, and
+// 2026-12-25 twice in the upload mode: a game sent by Wi-Fi while the next block was read). DSWiFi asks before each step.
+bool wifi_twl_hold(void) { return ODSI_A7DIAG->sd_in != ODSI_A7DIAG->sd_out; }
+extern void wifi_twl_resume(void);
 static void sd_msg_wrap(int bytes, void *userdata)
 {
     odsi_a7diag_t *d = ODSI_A7DIAG;
@@ -45,6 +49,7 @@ static void sd_msg_wrap(int bytes, void *userdata)
     d->sd_in++;
     storageMsgHandler(bytes, userdata);
     d->sd_out++;
+    if (isDSiMode()) wifi_twl_resume();
 }
 static void sd_value_wrap(u32 value, void *userdata)
 {
@@ -53,6 +58,7 @@ static void sd_value_wrap(u32 value, void *userdata)
     d->sd_in++;
     storageValueHandler(value, userdata);
     d->sd_out++;
+    if (isDSiMode()) wifi_twl_resume();
 }
 
 // T209: the black box goes to its own sector (odsi_shared.h), from the main loop, just before the restart.
@@ -302,6 +308,8 @@ int main(void)
     irqInit();
     fifoInit();
 
+    extern volatile u32 *wifi_twl_diag;                 // our DSWiFi (third_party/dswifi_ipv4/arm7_safe.patch): its counters go to the ARM9
+    if (isDSiMode()) wifi_twl_diag = ODSI_BOX + ODSI_WIFI_DIAG;
     installWifiFIFO();
     installSystemFIFO();
 

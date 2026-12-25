@@ -51,10 +51,12 @@ typedef struct {
 // handler uses the same code). The ARM9 fills it (exceptions, 4 Hz tick), the ARM7 watchdog writes it to ONE sector of the card, that
 // of /OpenDSi/logs/BLACKBOX.BIN (512 bytes, made by the ARM9), and only when that sector already holds the marker and its own number.
 // Words: 0 magic, 1 sector, 2 ~sector, 3 written (ARM7) | 8 beat, 9 pc, 10 spsr of the last tick, 11 stage, 12 rom (pointers), 13 SD busy,
+// 112-119 Wi-Fi driver of the ARM7 (own cache line; the words: third_party/dswifi_ipv4/arm7_safe.patch, sdio.h)
 // 14 exceptions | 16-33 first fault r0-r15 cpsr spsr | 34-51 second | 52-75 stack | 80-95 stage, rom text (ARM7) | 96-103 ARM7 markers
 #define ODSI_BOX_OFFSET     0x800u
 #define ODSI_BOX_MAGIC      0x584F424Fu  // "OBOX"
 #define ODSI_BOX ((volatile uint32_t *)(ODSI_MBOX_ADDR + ODSI_BOX_OFFSET))
+#define ODSI_WIFI_DIAG      112
 #define ODSI_WD7_DEAD       0x44414544u  // odsi_wd7_t.pad[0]: the ARM9 gave up (fault in its fault handler): restart now
 #define ODSI_MBOX_MAGIC     0x4953444Fu  // "ODSI"
 // ARM7 stage markers (own 32-byte cache line; the ARM7 writes, the ARM9 only

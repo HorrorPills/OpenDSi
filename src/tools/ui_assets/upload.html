@@ -30,7 +30,21 @@ li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 16px;align-item
 .msg{grid-column:1/-1;font-size:15px;color:var(--soft)}.ok .msg{color:var(--deep);font-weight:800}.bad .msg{color:var(--bad);font-weight:700}
 .bar{grid-column:1/-1;height:10px;border-radius:5px;background:var(--pale);overflow:hidden;margin:6px 0 3px}.bar i{display:block;height:100%;width:0;border-radius:5px;background:linear-gradient(#45c2e6,#1c9cc9)}
 .acts{grid-column:1/-1;display:flex;gap:10px;flex-wrap:wrap;margin-top:8px}.acts .btn{min-height:42px;font-size:16px;padding:8px 20px}
-@media(max-width:520px){main{padding:16px 16px 40px}h1{margin:24px 0 16px}.drop{padding:30px 14px 26px}li{padding:12px 16px}}
+h2{font-size:28px;line-height:1.15;font-weight:900;margin:0}
+.head{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:baseline;justify-content:space-between;margin:46px 0 14px}
+.tools{display:flex;flex-wrap:wrap;gap:12px}
+.tabs{display:flex;background:#fff;border-radius:24px;box-shadow:0 0 0 2px var(--line);padding:4px}
+.tabs button{font:800 16px/1 Nunito,sans-serif;color:var(--deep);background:none;border:0;border-radius:20px;min-height:40px;padding:0 20px;cursor:pointer}
+.tabs button[aria-pressed=true]{color:#fff;background:linear-gradient(#36b7dd,#1789b4)}
+input[type=search],input[type=text]{flex:1 1 200px;font:600 17px/1.2 Nunito,sans-serif;color:var(--ink);background:#fff;border:2px solid var(--line);border-radius:24px;min-height:48px;padding:0 20px;-webkit-appearance:none;appearance:none}
+input::placeholder{color:var(--soft);opacity:1}input:focus-visible,.row:focus-visible,.tabs button:focus-visible{outline:3px solid #f2a900;outline-offset:2px}
+#files{margin-top:14px}#files li{display:block;padding:0}
+.row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 16px;align-items:center;width:100%;min-height:52px;padding:11px 20px;font:inherit;color:inherit;text-align:left;background:none;border:0;cursor:pointer}
+.row:hover{background:var(--pale)}.row .soft{grid-column:1}.row .size{grid-row:1;grid-column:2}
+.open{padding:2px 20px 16px}.open .acts{margin:0 0 4px}.open p{margin:12px 0 8px;font-size:15px}.open p:first-child{margin-top:0}.why{color:var(--bad);font-weight:700}
+.btn.red{background:linear-gradient(#d96a4a,#b04424);box-shadow:inset 0 1px 0 #f3b19d,0 3px 0 #7f2d14}
+.more{padding:12px 20px;text-align:center}
+@media(max-width:520px){.head{margin-top:36px}.row{padding:11px 16px}.open{padding:2px 16px 14px}.tabs{flex:1 1 100%}.tabs button{flex:1}main{padding:16px 16px 40px}h1{margin:24px 0 16px}.drop{padding:30px 14px 26px}li{padding:12px 16px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -49,13 +63,18 @@ li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 16px;align-item
 <div class="note" id="note" role="alert" hidden><p>Your DSi does not answer. Open <strong>Upload</strong> on the DSi, then try again.</p><button class="btn" id="again" type="button">Try again</button></div>
 <ul id="list" aria-label="Files" hidden></ul>
 <p class="soft" id="live" role="status" style="margin-top:14px"></p>
+<section aria-labelledby="on">
+<div class="head"><h2 id="on">On your DSi</h2><p class="soft" id="free"></p></div>
+<div class="tools"><div class="tabs"><button id="gba" type="button" aria-pressed="true">GBA</button><button id="nds" type="button" aria-pressed="false">DS</button></div><input type="search" id="find" placeholder="Search" aria-label="Search" autocomplete="off"></div>
+<ul id="files"><li class="more soft">Reading the SD card</li></ul>
+</section>
 </main>
 <script>
 'use strict'
 const $=i=>document.getElementById(i),list=$('list'),items=[]
 let busy=false,down=false
-const ERR={type:'OpenDSi plays .gba and .nds files. This file is a different type.',zip:'Unpack this file first, then add the game inside.',name:'The DSi cannot store this file name. Rename the file.',game:'Add the game with the same name first.',space:'There is not enough free space on the SD card.',card:'The SD card did not accept the file.',stopped:'Stopped on the DSi.',damaged:'The copy had an error.',empty:'This file is empty.'}
-const mb=n=>n<1048576?Math.max(1,Math.round(n/1024))+' KB':(n/1048576).toFixed(n<104857600?1:0)+' MB'
+const ERR={type:'OpenDSi plays .gba and .nds files. This file is a different type.',zip:'Unpack this file first, then add the game inside.',name:'The DSi cannot store this file name. Rename the file.',game:'Add the game with the same name first.',space:'There is not enough free space on the SD card.',card:'The SD card did not accept the file.',stopped:'Stopped on the DSi.',damaged:'The copy had an error.',empty:'This file is empty.',gone:'This file is not on the SD card any more.',exists:'There is already a file with this name.'}
+const mb=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GB':n<1048576?Math.max(1,Math.round(n/1024))+' KB':(n/1048576).toFixed(n<104857600?1:0)+' MB'
 const left=s=>s<60?'less than a minute left':s<90?'1 minute left':Math.round(s/60)+' minutes left'
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x)e.textContent=x;return e}
 const table=new Uint32Array(256).map((_,n)=>{for(let k=0;k<8;k++)n=n&1?n>>>1^0xEDB88320:n>>>1;return n})
@@ -84,10 +103,14 @@ async function run(){
   const it=items.find(i=>i.state==='wait'&&!i.save)||items.find(i=>i.state==='wait')
   if(!it){const n=items.filter(i=>i.state==='ok').length;$('live').textContent=n?(n===1?'1 file is':n+' files are')+' on your DSi. You can close this page.':'';return}
   busy=true;$('live').textContent='Keep this page open.'
-  try{await one(it)}catch(e){it.state='wait';show(it,'','Waiting');lost()}
+  try{await turn(()=>one(it))}catch(e){it.state='wait';show(it,'','Waiting');lost()}
   busy=false;run()
+  if(!busy)load()
 }
 function lost(){down=true;$('note').hidden=false}
+// The DSi does one thing at a time: all requests wait for their turn
+let line=Promise.resolve()
+const turn=f=>{const p=line.then(f);line=p.catch(()=>{});return p}
 async function one(it){
   const q='?name='+encodeURIComponent(it.name)
   const c=await(await fetch('/check'+q+'&size='+it.file.size)).json()
@@ -114,6 +137,81 @@ function send(it,q){return new Promise((ok,no)=>{
   x.onload=()=>{try{ok(JSON.parse(x.responseText))}catch(e){no(e)}}
   x.onerror=no;x.send(it.file)
 })}
+// the files on the DSi
+const R='/roms/',games=/\.(gba|nds)$/i,stem=n=>n.slice(0,-4)
+let dir=R+'gba',all=[],sel='',full=false,work=false
+const args=o=>Object.entries(o).map(([k,v])=>k+'='+encodeURIComponent(v)).join('&')   // not URLSearchParams: it writes a space as +
+const by=new Intl.Collator('en',{numeric:true,sensitivity:'base'}).compare
+const get=async(u,o)=>{const j=await(await fetch(u,o)).json();if(j.error)throw Error(ERR[j.error]?j.error:'card');return j}
+const post=(u,o)=>get(u+'?'+args(o),{method:'POST',headers:{'X-OpenDSi':'1'}})
+async function load(){
+  const d=dir
+  try{const j=await turn(()=>get('/list?'+args({dir:d})));if(d!==dir)return;all=j.files;space(j.free);draw()}
+  catch(e){if(d===dir&&e.message!=='gone')lost();else if(d!==R+d.slice(6,9))go(R+d.slice(6,9))}
+}
+const space=n=>$('free').textContent=mb(n)+' free'
+function go(d){dir=d;sel='';full=false;all=[];$('find').value='';for(const k of['gba','nds'])$(k).setAttribute('aria-pressed',d.slice(6,9)===k);$('files').replaceChildren(el('li','more soft','Reading the SD card'));load()}
+function rows(){                                    // a game and its save are one row
+  const save=new Map(all.filter(f=>/\.sav$/i.test(f[0])).map(f=>[stem(f[0]).toLowerCase(),f])),out=[]
+  for(const f of all)if(f[1]<0)out.push({name:f[0],folder:true});else if(games.test(f[0])){const s=save.get(stem(f[0]).toLowerCase());if(s)save.delete(stem(f[0]).toLowerCase());out.push({name:f[0],size:f[1],save:s})}
+  for(const f of save.values())out.push({name:f[0],size:f[1],alone:true})
+  return out.sort((a,b)=>!!b.folder-!!a.folder||by(a.name,b.name))
+}
+function draw(){
+  const q=$('find').value.trim().toLowerCase(),a=rows(),b=q?a.filter(f=>f.name.toLowerCase().includes(q)):a,ul=$('files'),n=a.filter(f=>!f.folder&&!f.alone).length
+  $('find').placeholder='Search '+n+(n===1?' game':' games');ul.textContent=''
+  if(dir.length>9)ul.append(line1('Back',dir.slice(10),()=>go(dir.slice(0,dir.lastIndexOf('/')))))
+  for(const f of full||b.length<60?b:b.slice(0,50))ul.append(entry(f))
+  if(!b.length)ul.append(el('li','more soft',q?'No game has this name.':'No games here yet.'))
+  else if(!full&&b.length>=60){const l=el('li','more'),k=el('button','btn w','Show all '+b.length);k.type='button';k.onclick=()=>{full=true;draw()};l.append(k);ul.append(l)}
+}
+function line1(name,sub,f,size){const l=el('li'),b=el('button','row');b.type='button';b.onclick=f;b.append(el('span','name',name));if(size)b.append(el('span','size',size));if(sub)b.append(el('span','soft',sub));l.append(b);return l}
+function entry(f){
+  if(f.folder)return line1(f.name,'Folder',()=>go(dir+'/'+f.name))
+  const on=sel===f.name,l=line1(stem(f.name),f.save?'Save: '+mb(f.save[1]):f.alone?'Save without its game':'',()=>{if(work)return;sel=on?'':f.name;draw()},mb(f.size)),o=el('div','open')
+  l.firstChild.setAttribute('aria-expanded',on)
+  if(on){l.append(o);menu(f,o)}
+  return l
+}
+const acts=(o,a)=>{const d=el('div','acts');for(const[t,c,f]of a){const b=el('button','btn '+c,t);b.type='button';b.onclick=f;d.append(b)}o.append(d);return d}
+function menu(f,o,why){
+  o.textContent=''
+  if(why)o.append(el('p','why',why))
+  acts(o,[['Download','w',()=>fetchFile(f.name,f.size,f,o)],['Rename','w',()=>rename(f,o)],['Delete','w',()=>del(f,o)]])
+  if(f.save){o.append(el('p','soft','Save of this game'));acts(o,[['Download save','w',()=>fetchFile(f.save[0],f.save[1],f,o)],['Delete save','w',()=>del({name:f.save[0],alone:true},o,f)]])}
+}
+function del(f,o,game){
+  o.textContent='';o.append(el('p','',(f.alone?'Delete the save of ':'Delete ')+stem(f.name)+'? You cannot undo this.'))
+  const b=f.save?[['Delete game and save','red',()=>act(o,f,()=>post('/delete',{path:dir+'/'+f.name,save:1}),[f.name,f.save[0]])],['Delete only the game','red',()=>act(o,f,()=>post('/delete',{path:dir+'/'+f.name}),[f.name])]]:[['Delete','red',()=>act(o,game||f,()=>post('/delete',{path:dir+'/'+f.name}),[f.name])]]
+  acts(o,[...b,['Cancel','w',()=>menu(game||f,o)]]).lastChild.focus()
+}
+function rename(f,o){
+  o.textContent='';const i=el('input'),x=f.name.slice(-4);i.type='text';i.value=stem(f.name);i.setAttribute('aria-label','New name');i.maxLength=120
+  const ok=()=>{const n=i.value.trim().normalize('NFC');if(!n||n+x===f.name)return menu(f,o)
+    act(o,f,()=>post('/rename',{path:dir+'/'+f.name,to:n+x}),[],()=>{for(const a of all)if(a[0]===f.name||f.save&&a[0]===f.save[0])a[0]=n+(a[0]===f.name?x:'.sav');sel=n+x})}
+  i.onkeydown=e=>{if(e.key==='Enter')ok();if(e.key==='Escape')menu(f,o)}
+  const d=el('div','tools');d.append(i);o.append(d);if(f.save)o.append(el('p','soft','The save gets the new name too.'))
+  acts(o,[['Rename','',ok],['Cancel','w',()=>menu(f,o)]]).style.marginTop='10px';i.focus();i.select()
+}
+async function act(o,f,job,gone,then){              // one change on the DSi, then the list without a new reading
+  work=true;o.textContent='';o.append(el('p','soft',busy?'Waiting for the upload':'Working'))
+  try{
+    const j=await turn(job);work=false
+    all=all.filter(a=>!gone.includes(a[0]));if(gone.includes(sel))sel='';if(then)then()
+    space(j.free);draw()
+  }catch(e){work=false;menu(f,o,ERR[e.message]||'Your DSi does not answer.');if(!ERR[e.message])lost()}
+}
+async function fetchFile(n,size,f,o){
+  work=true;o.textContent='';const p=el('p','soft',busy?'Waiting for the upload':'Starting'),b=el('div','bar'),i=el('i');b.append(i);o.append(b,p)
+  try{
+    const d=await turn(()=>new Promise((ok,no)=>{const x=new XMLHttpRequest;x.open('GET','/file?'+args({path:dir+'/'+n}));x.responseType='blob'
+      x.onprogress=e=>{i.style.width=100*e.loaded/(size||1)+'%';p.textContent=mb(e.loaded)+' of '+mb(size)}
+      x.onload=()=>x.status===200&&x.response.size===size?ok(x.response):no();x.onerror=no;x.send()}))
+    const a=el('a');a.href=URL.createObjectURL(d);a.download=n;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);work=false;menu(f,o)
+  }catch(e){work=false;menu(f,o,'The download stopped. Try again.')}
+}
+$('gba').onclick=()=>go(R+'gba');$('nds').onclick=()=>go(R+'nds');$('find').oninput=()=>{full=false;draw()}
+load()
 // drag and drop: files and whole folders
 async function walk(e){
   if(e.isFile)return[await new Promise((a,b)=>e.file(a,b))]
@@ -133,8 +231,8 @@ addEventListener('drop',async e=>{
 })
 $('pick').onclick=()=>$('file').click()
 $('file').onchange=e=>{add([...e.target.files]);e.target.value=''}
-$('again').onclick=()=>{down=false;$('note').hidden=true;run()}
-addEventListener('beforeunload',e=>{if(busy)e.preventDefault()})
+$('again').onclick=()=>{down=false;$('note').hidden=true;run();if(!busy)load()}
+addEventListener('beforeunload',e=>{if(busy||work)e.preventDefault()})
 </script>
 </body>
 </html>

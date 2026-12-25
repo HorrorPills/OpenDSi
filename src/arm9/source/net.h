@@ -31,6 +31,7 @@ void net_scan_sort(void);
 void net_scan_get(int i, char *ssid, bool *locked);
 void net_join(int i, const char *pass);
 bool net_join_failed(void);
+void net_radio_note(const char *why);   // log: the counters of the Wi-Fi driver
 bool net_serve(bool on);                // upload mode: join the network, no link to a computer
 void net_ip(char *s);
 bool net_off_or_failed(void);

@@ -388,8 +388,12 @@ static void draw_batt(u16 *fb, int x, int y, u32 ga)   // 22 x 11 body, a cap, 4
 
 // --------------------------------------------------------------- top ----
 static int ui_hints = 1;                // 0: no button hints (questions: the buttons are on the bottom screen)
+static char st_net[40];                 // what the last draw_status showed for Wi-Fi
+static bool st_browse;
+static void net_look(char *s) { snprintf(s, sizeof(st_net), "%d%.36s", net_ui_state(), net_ui_text()); }
 static void draw_status(u16 *fb, u32 ga, bool browse)   // the four corners
 {
+    net_look(st_net); st_browse = browse;
     draw_batt(fb, 8, 5, ga);
     int w = text_w(&ui_font_s, sd_txt);
     if (w) draw_tint(fb, &ui_sdg, 256 - 8 - w - 13, 4, C_CYAN, ga);
@@ -616,6 +620,14 @@ static void top_status(bool browse)     // the corners only
     draw_status(top_buf, 31, browse);
     top_rows(0, 192);
 }
+static u8 tt_n;
+static void top_tick(void)              // once per picture: battery, SD card or Wi-Fi: the corners again, only on a change
+{
+    char s[sizeof(st_net)];
+    bool n = batt_poll();
+    if (!(++tt_n & 15)) { net_look(s); n |= strcmp(s, st_net) != 0; }
+    if (n || sd_new) { sd_new = false; PT(8, top_status(st_browse)); }
+}
 #define NAME_Y 116                      // the name: rows 116-159
 static void top_item(const char *folder, const char *name, int kind, bool fav)     // rows 22-167
 {
@@ -833,12 +845,7 @@ int ui_home(bool intro)
         if (home_rdy != (1u << HN) - 1 && fd.t >= FADE) for (int i = 0; i < HN; i++) if (!(home_rdy >> i & 1)) { home_sel(i); break; }   // the others, one per picture
         if ((k & KEY_Y) && net_dev()) return UI_TOOLS;
         if (tick % 30 == 15) { char c[32]; clock_text(c, sizeof(c)); if (strcmp(c, clk)) PT(9, home_clock()); }   // the minute changed
-        static int ns; static char nt[40];
-        bool bc = batt_poll();
-        if (sd_new || bc || (tick % 30 == 0 && (ns != net_ui_state() || strcmp(nt, net_ui_text())))) {     // SD size, battery, Wi-Fi: only on a change
-            sd_new = false; ns = net_ui_state(); snprintf(nt, sizeof(nt), "%.39s", net_ui_text());
-            PT(8, top_status(false));
-        }
+        top_tick();
         static int still; still = keysHeld() ? 0 : still + 1;
         if (still == 90) net_user_idle();
         if (still > 200) still = 0;
@@ -1159,7 +1166,7 @@ int ui_browse(int what, char *out, int out_n)
             }
             PT(3, top_item(star ? "Recent and favorites" : bdir, nm, k, fav));
             redraw_top = false;
-        } else if (batt_poll() || sd_new) { sd_new = false; top_status(true); }
+        } else top_tick();
         ui_idle();
         vb_wait();
         keys_read();

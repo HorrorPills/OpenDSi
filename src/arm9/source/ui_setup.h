@@ -53,7 +53,7 @@ static int list_run(const char *title, const char *help, row_t *rows, int *pn, i
     fade_t f = { sel, sel, FADE };
     l_all(title, help, sel);
     for (;;) {
-        ui_idle(); vb_wait(); keys_read();
+        ui_idle(); vb_wait(); top_tick(); keys_read();
         if (polled) return -2;
         int s = f.sel, n = s;
         if (tick && tick()) { l_n = *pn; l_draw(s, true); }
@@ -109,7 +109,7 @@ static int ask(const char *title, const char *const *ln, int n, const char *b0, 
     }
     fade_t f = { 0, 0, FADE }; sel_box = q_box(0);
     for (;;) {
-        ui_idle(); vb_wait(); keys_read();
+        ui_idle(); vb_wait(); top_tick(); keys_read();
         if (polled) return -2;
         int n2 = f.sel, hit = -1;
         if (b1 && (kd & (KEY_LEFT | KEY_RIGHT))) n2 = !n2;
@@ -199,7 +199,7 @@ static int keyboard(const char *title, char *s, int max)                 // 1: O
     fade_t f = { 10, 10, FADE };
     kb_text(s); kb_all(f.sel);
     for (;;) {
-        ui_idle(); vb_wait(); keys_read();
+        ui_idle(); vb_wait(); top_tick(); keys_read();
         if (polled) return -2;
         int n = f.sel, hit = -1, len = (int)strlen(s);
         if (kr & KEY_LEFT) n = kb_go(n, -1, 0);
@@ -262,7 +262,7 @@ static int wifi_run(void)                                                // -2: 
         msg_page("Wi-Fi", con, 2);
         net_join(i >= w_fix ? i - w_fix : -1, pass);
         u32 t0 = tm_ms();
-        while (!net_online() && !net_join_failed() && tm_ms() - t0 < 25000) { ui_idle(); vb_wait(); }
+        while (!net_online() && !net_join_failed() && tm_ms() - t0 < 25000) { ui_idle(); vb_wait(); top_tick(); }
         if (net_online()) {
             net_scan_close(true, true); clock_start();
             static const char *const ok[] = { "Connected.", "OpenDSi sets the clock from the", "Internet at each start." };
@@ -327,7 +327,7 @@ static int sdtest_run(void)
     static const char *const l0[] = { "Testing the speed of your SD card...", "" };
     u32 rd = 0, wr = 0, ac = 0;
     msg_page("SD card", l0, 2); vb_wait();
-    for (u32 t = tm_ms(); net_joining() && tm_ms() - t < 30000;) { ui_idle(); vb_wait(); }
+    for (u32 t = tm_ms(); net_joining() && tm_ms() - t < 30000;) { ui_idle(); vb_wait(); top_tick(); }
     bool ok = sd_test(&rd, &wr, &ac);
     char a[48], b[48]; const char *l[4] = { a, b, "", "" };
     if (!ok) { l[0] = "The test failed."; l[1] = "Check the card and its free space."; }

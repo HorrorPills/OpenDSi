@@ -463,6 +463,7 @@ static void net_reinit(void);
 // So: ask for the stop, wait until the ARM7 is idle, then start the join and take the access point outside VBlank.
 extern volatile u8 *WifiData;
 #define WIFI_IDLE 2                      // WIFIMODE_NORMAL
+#define WIFI_LOST 7                      // WIFIMODE_CANNOTCONNECT
 static bool join_wait, join_saved, radio_used;
 static int radio_rst;                    // frames until the radio goes on again (counted from the moment the ARM7 has it off)
 static uint32_t radio_t0;
@@ -637,8 +638,37 @@ static bool quiet;                      // see net_set_quiet
 // Never give up: wait (5 s, 10 s, ... max 60 s), then scan again.
 static int assoc_fails;
 static uint32_t retry_at;
+// The Wi-Fi driver of the ARM7 has stopped its bus (a transfer without an end; before our change to DSWiFi the ARM7 waited for ever there):
+// the radio goes off and on, then a new scan and join.
+static bool radio_dead;
+static bool radio_stopped(void)
+{
+    static uint32_t last;
+    if (!isDSiMode()) return false;
+    if (radio_dead) return true;
+    volatile uint32_t *b = ODSI_BOX + ODSI_WIFI_DIAG;
+    DC_InvalidateRange((void *)b, 32);
+    uint32_t n = b[0];
+    if (n == last) return false;
+    last = n; radio_dead = true;
+    BOOTLOG("NET", "state=radio_stopped count=%lu reason=%lu", (unsigned long)(n >> 16), (unsigned long)(n & 0xFFFF));
+    return true;
+}
+void net_radio_note(const char *why)
+{
+    volatile uint32_t *b = ODSI_BOX + ODSI_WIFI_DIAG;
+    if (!isDSiMode()) return;
+    DC_InvalidateRange((void *)b, 32);
+    BOOTLOG("NET", "radio at=%s stops=%lx credits=%lx used=%lu waits=%lu full_lost=%lx reports=%lu longest=%lu dma=%lu", why, (unsigned long)b[0], (unsigned long)b[1],
+            (unsigned long)b[2], (unsigned long)b[3], (unsigned long)b[4], (unsigned long)b[5], (unsigned long)b[6], (unsigned long)b[7]);
+}
 static void net_retry(const char *why)
 {
+    if (radio_stopped()) {
+        join_wait = have_ap = radio_dead = false; radio_used = true;
+        retry_at = tm_ms() + 200; st = NS_RETRY; set_status("wifi restart");
+        return;
+    }
     assoc_fails++;
     if (!cfg_host[0] && (ui_busy || assoc_fails >= 3)) { st = NS_FAILED; set_status("No connection"); BOOTLOG("NET", "state=failed reason=%s", why); return; }
     uint32_t wait = 5000u * (assoc_fails < 12 ? assoc_fails : 12);
@@ -779,7 +809,9 @@ void net_poll(void)
         break;
     }
     case NS_CONNECT:
-        if (Wifi_AssocStatus() != ASSOCSTATUS_ASSOCIATED) {
+        // (DSWiFi says "associated" for ever once it was; the mode of the ARM7 shows that the network has gone)
+        if (radio_stopped() || *WifiData == WIFI_LOST || Wifi_AssocStatus() != ASSOCSTATUS_ASSOCIATED) {
+            net_radio_note("lost");
             net_retry("ap_lost");   // the AP dropped us: join again
             break;
         }

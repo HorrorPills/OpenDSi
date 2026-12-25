@@ -33,7 +33,7 @@ To leave a game, hold **L + R + START + SELECT**.
 - **All in one program.** The menu, the GBA engine and the DS loader are one file, smaller than 1 MB.
 - **Based on research.** The translator uses methods from papers on code translation: [fast jumps on ARM](https://doi.org/10.1145/2866573), [the busiest code in the fastest memory](https://doi.org/10.1145/2362336.2399178) and [a small code cache](https://doi.org/10.1145/1162690.1162692).
 - **Loads faster than a cartridge.** DS games typically load about 2× faster from the SD card.
-- **Add games by Wi-Fi.** Open Upload on the DSi and drop your games on its page in your browser. The SD card stays in the console.
+- **Your games by Wi-Fi.** Open Upload on the DSi to add, rename, delete and back up games and saves in your browser. The SD card stays in the console.
 - **Nothing to patch.** OpenDSi has its own GBA BIOS functions and prepares DS games in memory. You need no BIOS file, and your game files do not change.
 
 Written from public hardware documents, without code from other loaders or emulators.

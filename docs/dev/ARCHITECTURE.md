@@ -7,7 +7,7 @@ Target: Nintendo DSi and DSi XL (ARM9 133 MHz, ARM7 33 MHz, 16 MB RAM).
 | Part | Origin |
 |---|---|
 | Loader, GBA core and translator, DS card engine, user interface, crash handler, watchdog, developer link | OpenDSi |
-| SD card driver (changed), file system, interrupts, Wi-Fi driver (DSWiFi + lwIP), start code, ndstool | [BlocksDS](https://blocksds.skylyrac.net/) |
+| SD card driver (changed), file system, interrupts, Wi-Fi driver (DSWiFi, changed, + lwIP), start code, ndstool | [BlocksDS](https://blocksds.skylyrac.net/) |
 
 OpenDSi is written from public hardware documents (GBATEK, ARM manuals). It has no code from other loaders or emulators.
 There are no rules for single games: functions are found by what they do, never by the title.
@@ -161,8 +161,15 @@ checked against reference runs of many games before it is used.
 | Stack | the run uses a 32 KB main-RAM stack (DMA -> I/O -> event recursion needs 9.2 KB; the DTCM stack has 8.6 KB) |
 | Logging | deferred during runs, flushed once per frame (no SD writes from deep core callbacks) |
 
-**Wi-Fi rule.** Long SD card reads together with Wi-Fi traffic stopped the ARM7 in our tests. The radio is off while a game runs, and
-long SD work waits until a Wi-Fi join has ended.
+**Wi-Fi rule.** A Wi-Fi transfer inside an SD card transfer stopped the ARM7 in our tests. So they take turns: the changed DSWiFi
+(`third_party/dswifi_ipv4/arm7_safe.patch`) asks `wifi_twl_hold()` before each step, and `wifi_twl_resume()` handles what came in the
+meantime. The driver also:
+
+- sends a packet only when the Wi-Fi chip has room for it (it has 10 buffers and reports the free ones; DSWiFi does not look at them)
+- ends every wait. After a stopped transfer it ignores the chip, `net.c` sees this, switches the radio off and on and joins again
+- has a receive buffer for the longest message (a full packet with a status block was longer than the buffer)
+
+The radio is off while a game runs, and long SD work waits until a Wi-Fi join has ended.
 
 ## 7. Telemetry Format
 
@@ -216,13 +223,19 @@ start code. Use it only in a network that you trust.
 | `GET /` | The page: one gzip file with its font and pictures, no internet needed |
 | `GET /check?name=N&size=B` | The folder, if the file exists, and the free space; or an error |
 | `PUT /file?name=N` | Stores the file and returns its CRC-32. The page compares it |
+| `GET /list?dir=D` | The games, saves and folders of `D` with their sizes |
+| `GET /file?path=P` | The file, to keep a copy |
+| `POST /delete?path=P&save=1` | Deletes a file; `save=1`: also the save of this game |
+| `POST /rename?path=P&to=N` | New name in the same folder. The save of a game gets it too |
 
-- **Names:** the type of the file selects the folder (`/roms/gba`, `/roms/nds`; a save goes next to its game). A name cannot hold a folder.
+- **Names:** the type of the file selects the folder (`/roms/gba`, `/roms/nds`; a save goes next to its game).
+- **Limits:** all requests work only in these two folders and their subfolders, with `.gba`, `.nds` and `.sav` files.
+- **List:** one pass over the folder reads the names and the sizes. `stat` for each file would search the folder again each time.
 - **Broken uploads:** the file goes to `/OpenDSi/upload.part` and moves at the end. The old file stays until then.
 - **Large folders:** one search in a folder with some hundred games takes 0.5 s, a new name needs about eight. So the name is made once.
-- **Other websites** cannot send files: a file needs the header `X-OpenDSi`, and the `Host` must be the address of the DSi.
-- **No password:** everyone in the network can add files while the screen is open.
-- **Speed:** about 480 KB/s. The TCP window is seven packets, as many as the 12 KB receive buffer of the Wi-Fi driver holds.
+- **Other websites** cannot change anything: each change needs the header `X-OpenDSi`, and the `Host` must be the address of the DSi.
+- **No password:** everyone in the network can add and delete files while the screen is open.
+- **Speed:** about 480 KB/s to the DSi, 510 KB/s from it. The TCP window is seven packets, as many as the 12 KB receive buffer of the Wi-Fi driver holds.
 
 ## 11. Source files
 
@@ -233,7 +246,7 @@ src/gbacore/        GBA core: interpreter, memory, timers, sound
 src/cardeng/        the two engines for commercial DS games
 src/common/         shared definitions of ARM9 and ARM7
 src/tools/          graphics of the menu, release package, developer link
-third_party/        build script and patch for the Wi-Fi library
+third_party/        build script and patches for the Wi-Fi library
 ```
 
 The menu has its own document: [UI.md](UI.md).
