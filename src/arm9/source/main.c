@@ -183,7 +183,7 @@ static void redraw(void)
 
 // ------------------------------------------------------------- actions --
 
-// Video: two text consoles. Dark background, light text.
+// Video: two text consoles. Black background, light text.
 static void video_init(void)
 {
     ui_close();                     // the text screen or a game comes: the menu gives its memory back
@@ -193,8 +193,7 @@ static void video_init(void)
     vramSetBankC(VRAM_C_SUB_BG);
     consoleInit(&top, 3, BgType_Text4bpp, BgSize_T_256x256, 31, 0, true, true);
     consoleInit(&bot, 3, BgType_Text4bpp, BgSize_T_256x256, 31, 0, false, true);
-    BG_PALETTE[0] = RGB15(2, 2, 3);
-    BG_PALETTE_SUB[0] = RGB15(2, 2, 3);
+    BG_PALETTE[0] = BG_PALETTE_SUB[0] = 0;      // black: the second screen while a GBA game plays
 }
 
 
@@ -1519,7 +1518,7 @@ int main(int argc, char **argv)
         heap_rc = reduceHeapSize(heap_lim0 - ODSI_MBOX_ADDR);
 
     tm_timer_start();               // T=0 here: the SD init is timed too
-    // Video: two text consoles. Dark background, light text.
+    // Video: two text consoles. Black background, light text.
     video_init();
 
     consoleSelect(&top);
