@@ -29,10 +29,10 @@ To leave a game, hold **L + R + START + SELECT**.
 
 ## What makes it different
 
-- **GBA games run as DSi code.** [GBARunner2](https://github.com/Gericom/GBARunner2) is a hypervisor that runs in DS mode. OpenDSi translates the game to native DSi code while you play, and uses the full 133 MHz of the DSi.
-- **All in one program.** [TWiLight Menu++](https://github.com/DS-Homebrew/TWiLightMenu) starts separate programs for DS and GBA games. In OpenDSi the menu and both engines are one file, smaller than 1 MB.
+- **GBA games run as DSi code.** OpenDSi translates the game to native DSi code while you play, and uses the full 133 MHz of the DSi.
+- **All in one program.** The menu, the GBA engine and the DS loader are one file, smaller than 1 MB.
 - **Based on research.** The translator uses methods from papers on code translation: [fast jumps on ARM](https://doi.org/10.1145/2866573), [the busiest code in the fastest memory](https://doi.org/10.1145/2362336.2399178) and [a small code cache](https://doi.org/10.1145/1162690.1162692).
-- **Loads faster than a cartridge.** A typical loading in a DS game takes about half the time from the SD card. [How we calculated it](docs/dev/ARCHITECTURE.md#loading-time)
+- **Loads faster than a cartridge.** DS games typically load about 2× faster from the SD card.
 - **No GBA BIOS file.** OpenDSi has its own BIOS functions. You do not have to find or copy one.
 - **Your game files do not change.** OpenDSi patches DS games in memory. There is nothing to patch or set up for each game.
 

@@ -92,7 +92,7 @@ The game keeps its 4 MB of RAM. The extra memory of the DSi holds the engines an
 
 ### Loading time
 
-"About half the time of a cartridge" is a calculation, not a stopwatch test. We recorded all reads at the start of 153 DS games.
+"About 2× faster than a cartridge" is a calculation, not a stopwatch test. We recorded all reads at the start of 153 DS games.
 For each loading (at least 200 KB, with short pauses between the reads) we added the work of the game and the time of the reads:
 
 - SD card: timing measured on a DSi. A read starts after 0.39 ms and needs 0.062 ms for each 512 bytes.
