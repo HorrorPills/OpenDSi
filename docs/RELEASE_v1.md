@@ -13,8 +13,8 @@ on every game stays the long-term goal; it is not a v1.0 gate.
 | No secrets, no home network address, no game data in the source | PASS (scan of all files) |
 | Package: program, licences, empty game folders only | script `src/tools/package.sh` |
 | README, CHANGELOG, known issues, issue form, third-party licences | written |
-| License | open: owner decision |
-| UI improvements | open: owner input |
+| License | GPL-3.0 (owner decision 2026-12-25) |
+| UI improvements | open: last step, owner input |
 | First start with a new SD card | open: hand test |
 | Publish | open: owner decision |
 
@@ -30,7 +30,7 @@ on every game stays the long-term goal; it is not a v1.0 gate.
 | 6 | DS homebrew | a homebrew `.nds` starts from the menu | open |
 | 7 | Package | `dist/sd`: release `OpenDSi.nds` 1.0.0, `wifi.cfg` template only, no `host.cfg`, no test apps | open |
 | 8 | Docs | README speeds from the gameplay bench, CHANGELOG, known issues | open |
-| 9 | License | a LICENSE file (the owner chooses the license) | open: owner decision |
+| 9 | License | a LICENSE file (the owner chooses the license) | **PASS** GPL-3.0 |
 | 10 | Branch | `main` fast-forwarded to the verified commit, tag `v1.0.0` | open |
 
 ## Not in v1.0

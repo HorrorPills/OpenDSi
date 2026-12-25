@@ -35,16 +35,16 @@ The test has 59 games, each played from the same saved moment. The speed limit i
 | 59-game test | 16 Dec 2026 | Beta |
 |---|---|---|
 | Exact | 59 / 59 | **59 / 59** |
-| Median speed | 45.5 fps | **85.9 fps** |
-| Games at 60 fps or more | 16 | **54** |
+| Median speed | 45.5 fps | **84.7 fps** |
+| Games at 60 fps or more | 16 | **56** |
 
 | Game | 16 Dec 2026 | Beta | |
 |---|---|---|---|
-| Mega Man Zero 4 | 45.6 fps | **81.5 fps** | ✅ Full speed |
-| Mario Kart: Super Circuit | 41.1 fps | **68.4 fps** | ✅ Full speed |
-| Donkey Kong Country 2 | 40.8 fps | **83.2 fps** | ✅ Full speed |
-| Super Mario World (SMA2) | 32.2 fps | **68.5 fps** | ✅ Full speed |
-| Doom II | 18.2 fps | **45.4 fps** | 🛠️ Slow in large rooms |
+| Mega Man Zero 4 | 45.6 fps | **81.6 fps** | ✅ Full speed |
+| Mario Kart: Super Circuit | 41.1 fps | **68.3 fps** | ✅ Full speed |
+| Donkey Kong Country 2 | 40.8 fps | **83.4 fps** | ✅ Full speed |
+| Super Mario World (SMA2) | 32.2 fps | **66.8 fps** | ✅ Full speed |
+| Doom II | 18.2 fps | **44.8 fps** | 🛠️ Slow in large rooms |
 
 In a cycle model of the DSi, 372 of 410 GBA files ran at full speed in all measured scenes. The others have slower scenes.
 All games: [COMPATIBILITY.md](COMPATIBILITY.md).
@@ -104,3 +104,9 @@ cd src && make                      # makes OpenDSi.nds
 
 **Clean-room:** our own code, no code from GBARunner2/3, TWiLight Menu++, nds-bootstrap, hiyaCFW, mGBA or other emulators.
 BlocksDS provides the SD, FAT and Wi-Fi drivers. UI font: [Nunito](src/tools/ui_assets/Nunito-OFL.txt) (SIL Open Font License 1.1). Design: [ARCHITECTURE.md](ARCHITECTURE.md) · UI: [docs/UI.md](docs/UI.md) · Plan: [PLAN_MAGIC.md](PLAN_MAGIC.md) · Measurements: [TEST_LOG.md](TEST_LOG.md)
+
+## License
+
+Copyright (C) 2026 HorrorPills and the OpenDSi contributors. OpenDSi is free software under the [GNU General Public License, version 3](LICENSE):
+you may use, change and share it. If you share a changed version, you must share its source code under the same license.
+There is no warranty. The parts from other projects keep their own licenses: [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
