@@ -10,8 +10,7 @@
   <a href="COMPATIBILITY.md">Game list</a>
 </p>
 
-OpenDSi is a small, fast loader for the Nintendo DSi with one job: play Game Boy Advance and Nintendo DS games from the
-SD card. Copy your games to the card, pick one, and play.
+OpenDSi plays Game Boy Advance and Nintendo DS games from the SD card of your Nintendo DSi.
 
 <p align="center">
   <img src="docs/img/opendsi_cards4.svg" alt="GBA and DS games and romhacks; fast native ARM translator; light, no bloat; free and open; plug and play" width="100%">
@@ -23,13 +22,11 @@ SD card. Copy your games to the card, pick one, and play.
 
 ## Features
 
-- **Game Boy Advance:** a translator turns the game's code into native code for the DSi processor. Romhacks work too.
-- **Nintendo DS:** commercial games and homebrew start from the SD card. OpenDSi prepares each game on the console.
-  You do not patch games on a computer.
-- **Saves:** progress is stored next to the game as a `.sav` file.
-- **First setup:** at the first start, OpenDSi makes its folders, asks for your region and tests the speed of your SD card.
-- **Game browser:** letters, favorites and recently played games.
-- **Optional Wi-Fi:** only to set the clock from the Internet. It is off until you turn it on.
+- **GBA games and romhacks:** most tested games run at full speed. See the [game list](COMPATIBILITY.md).
+- **DS games:** copy the file and play. No patching on a computer.
+- **Saves:** normal `.sav` files next to the game.
+- **First setup:** makes the folders, sets your region and tests your SD card.
+- **Wi-Fi:** optional, only sets the clock.
 
 ## Quick start
 
@@ -40,22 +37,17 @@ You need a Nintendo DSi with [Unlaunch](https://dsi.cfw.guide/) and an SD card.
 3. Copy your games to `/roms/gba` and `/roms/nds`. Subfolders are fine.
 4. Hold **A + B** while you turn on the DSi. Select **OpenDSi**.
 
-To leave a GBA game, press **L + R + START + SELECT**. The [installation guide](https://horrorpills.github.io/OpenDSi/install.html)
-shows each step, and how to start OpenDSi automatically.
+To leave a game, hold **L + R + START + SELECT**. More: [installation guide](https://horrorpills.github.io/OpenDSi/install.html) · [manual](https://horrorpills.github.io/OpenDSi/manual.html)
 
-> OpenDSi does not include any games. Use copies of games that you own.
+Games are not included.
 
-## This is a beta
+## Before you start
 
-Most tested GBA games run at full speed. Some have slow scenes: see the [game list](COMPATIBILITY.md). Please know before you start:
-
-- OpenDSi was tested on one Nintendo DSi. The DSi XL and the 3DS family are not tested.
-- We saw one freeze in our tests and did not find the cause. If it happens, hold the power button to turn the DSi off.
-- In DS games, film scenes, long play and multiplayer are not fully tested.
-- Make a copy of your `.sav` files before you use the beta.
-
-**Found a problem?** Open an [issue](https://github.com/HorrorPills/OpenDSi/issues/new/choose). Tell us the game, what you did and what you saw.
-Do not add game files.
+- This is a beta. Copy your save files to your computer first.
+- Tested on the Nintendo DSi only, not on the DSi XL or the 3DS family.
+- Multiplayer is not tested.
+- If the console freezes, hold the power button. Then [report the problem](https://github.com/HorrorPills/OpenDSi/issues/new/choose).
+  Do not add game files.
 
 ## Build it yourself
 

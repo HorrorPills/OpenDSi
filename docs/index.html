@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <title>OpenDSi: GBA and DS games on your DSi</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="A small, fast and free loader for the Nintendo DSi. It plays Game Boy Advance and Nintendo DS games from the SD card.">
-<meta property="og:title" content="OpenDSi: GBA and DS games on your DSi"><meta property="og:description" content="A small, fast and free loader for the Nintendo DSi. It plays Game Boy Advance and Nintendo DS games from the SD card."><meta property="og:image" content="https://horrorpills.github.io/OpenDSi/img/ui_screens.png">
+<meta name="description" content="Play Game Boy Advance and Nintendo DS games from the SD card of your Nintendo DSi.">
+<meta property="og:title" content="OpenDSi: GBA and DS games on your DSi"><meta property="og:description" content="Play Game Boy Advance and Nintendo DS games from the SD card of your Nintendo DSi."><meta property="og:image" content="https://horrorpills.github.io/OpenDSi/img/ui_screens.png">
 <link rel="icon" type="image/svg+xml" href="img/icon.svg"><link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -16,9 +16,9 @@
 <path d="M0 560C240 470 420 640 720 570S1200 450 1440 540V800H0z" fill="#fff" opacity=".5"/><path d="M0 660C300 590 520 720 820 660s420-60 620-20V800H0z" fill="#fff" opacity=".8"/>
 <g fill="none" stroke="#fff" stroke-width="3"><circle cx="560" cy="250" r="16"/><circle cx="610" cy="200" r="8"/><circle cx="1380" cy="420" r="22"/><circle cx="1340" cy="480" r="9"/><circle cx="60" cy="300" r="14"/></g></svg><div class="in">
 <div><h1>Your DSi, modernized</h1>
-<p>OpenDSi plays Game Boy Advance and Nintendo DS games from the SD card. It is small, fast, free and open source.</p>
-<div class="acts"><a class="btn" href="https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip">Download the beta</a><a class="btn w" href="install.html">How to install</a></div>
-<p class="small">Version 0.5.0 beta for the Nintendo DSi with Unlaunch. OpenDSi includes no games.</p></div>
+<p>Play GBA and DS games from the SD card.</p>
+<div class="acts"><a class="btn" href="https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip">Download</a><a class="btn w" href="install.html">How to install</a></div>
+<p class="small">0.5.0 beta. For the Nintendo DSi with Unlaunch. Games not included.</p></div>
 <div class="dsi" role="img" aria-label="A Nintendo DSi with the OpenDSi menu: start animation, game list and settings">
 <svg viewBox="0 0 1370 1540" aria-hidden="true">
 <defs><linearGradient id="s" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#d9e6eb"/></linearGradient><linearGradient id="k" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#33444c"/><stop offset="1" stop-color="#1b262b"/></linearGradient></defs>
@@ -38,28 +38,20 @@
 <g font-family="Nunito,sans-serif" font-weight="800" font-size="24" fill="#7f97a0"><text x="1172" y="1278">START</text><text x="1172" y="1344">SELECT</text><text x="196" y="1344">POWER</text></g>
 </svg><div class="scr t"></div><div class="scr b"></div></div>
 </div></section>
-<section class="band"><div class="in"><h2>Copy your games, pick one, play</h2>
-<div class="trio">
-<div><img src="img/screen_games.png" alt="The game list with letter tabs, a favorite and the selected game" width="256" height="384" loading="lazy"><h3>Every game in one list</h3><p>Jump by letter, mark favorites, and find the games you played last at the top.</p></div>
-<div><img src="img/screen_setup.png" alt="First setup: Welcome to OpenDSi" width="256" height="384" loading="lazy"><h3>Ready after one minute</h3><p>The first start makes the folders, asks for your region and checks the speed of your SD card.</p></div>
-<div><img src="img/screen_settings.png" alt="Settings: volume, brightness, Wi-Fi, region and SD card test" width="256" height="384" loading="lazy"><h3>Only the settings you need</h3><p>Volume, brightness, Wi-Fi, region. The menu runs at 60 frames per second.</p></div>
+<section class="band"><div class="in">
+<div class="trio" style="margin-top:0">
+<div><img src="img/screen_games.png" alt="The game list" width="256" height="384" loading="lazy"><h3>GBA games and romhacks</h3><p>Most tested games run at full speed. See the <a href="https://github.com/HorrorPills/OpenDSi/blob/main/COMPATIBILITY.md">game list</a>.</p></div>
+<div><img src="img/screen_home.png" alt="The home screen" width="256" height="384" loading="lazy"><h3>DS games</h3><p>Copy the file and play. No patching on a computer.</p></div>
+<div><img src="img/screen_setup.png" alt="The first setup" width="256" height="384" loading="lazy"><h3>First setup</h3><p>Makes the folders, sets your region and tests your SD card.</p></div>
 </div></div></section>
-<section class="band cy"><div class="in facts">
-<div><h3>GBA games at full speed</h3><p>A translator turns the game's code into native code for the DSi. Most tested games run at full speed, romhacks too.</p></div>
-<div><h3>DS games from the card</h3><p>OpenDSi prepares each game on the console. You never patch a game on a computer.</p></div>
-<div><h3>Saves are normal files</h3><p>Each game has a .sav file next to it. Copy your progress whenever you want.</p></div>
-<div><h3>Private by default</h3><p>Wi-Fi is off until you turn it on, and then it only sets the clock.</p></div>
+<section class="band cy"><div class="in"><h2>Install</h2>
+<ol class="steps"><li><h3>Download</h3><p>Unpack OpenDSi.zip.</p></li><li><h3>Copy</h3><p>Copy everything to the top folder of the SD card.</p></li><li><h3>Add games</h3><p>GBA: <code>/roms/gba</code><br>DS: <code>/roms/nds</code></p></li><li><h3>Start</h3><p>Hold A + B at power-on and select OpenDSi.</p></li></ol>
+<a href="install.html">Installation guide</a></div></section>
+<section class="band"><div class="in"><h2>Before you start</h2>
+<ul><li>Copy your save files to your computer first.</li><li>Tested on the Nintendo DSi only, not on the DSi XL or the 3DS family.</li><li>Multiplayer is not tested.</li><li>If the console freezes, hold the power button. Then <a href="https://github.com/HorrorPills/OpenDSi/issues/new/choose">report the problem</a>.</li></ul>
 </div></section>
-<section class="band"><div class="in"><h2>Install it in four steps</h2>
-<ol class="steps"><li><h3>Download</h3><p>Get OpenDSi.zip and unpack it.</p></li><li><h3>Copy</h3><p>Put everything on the SD card, in the top folder.</p></li><li><h3>Add games</h3><p>GBA games go to <code>/roms/gba</code>, DS games to <code>/roms/nds</code>.</p></li><li><h3>Start</h3><p>Hold A + B at power-on and select OpenDSi.</p></li></ol>
-<a href="install.html">Full installation guide</a></div></section>
-<section class="band" style="padding-top:0"><div class="in two">
-<div><h2>This is a beta</h2><p>OpenDSi was tested on one Nintendo DSi, with 400 GBA games and 400 DS games. The DSi XL and the 3DS family are not tested.</p><p>Make a copy of your save files before you start.</p></div>
-<div><h2>Good to know</h2><ul><li>Some GBA games have slow scenes. The <a href="https://github.com/HorrorPills/OpenDSi/blob/main/COMPATIBILITY.md">game list</a> shows which.</li><li>In DS games, film scenes, long play and multiplayer are not fully tested.</li><li>We saw one freeze and did not find the cause. Hold the power button to turn the DSi off.</li></ul></div>
-</div></section>
-<section class="band cy"><div class="in end"><div><h2>Try it and tell us</h2><p>Your report makes the next version better.</p></div><div class="acts"><a class="btn w" href="https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip">Download the beta</a><a class="btn w" href="https://github.com/HorrorPills/OpenDSi/issues/new/choose">Report a problem</a></div></div></section>
 </main>
-<footer><div class="in"><p>OpenDSi is free software under the GNU General Public License, version 3. It includes no games. Nintendo DSi, Nintendo DS and Game Boy Advance are trademarks of Nintendo. OpenDSi is not connected with Nintendo.</p>
+<footer><div class="in"><p>Free software, GPL-3.0. Not connected with Nintendo.</p>
 <a href="https://github.com/HorrorPills/OpenDSi">Source code</a><a href="https://github.com/HorrorPills/OpenDSi/issues/new/choose">Report a problem</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/CHANGELOG.md">Changes</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/THIRD_PARTY_LICENSES.txt">Licenses</a></div></footer>
 </body>
 </html>

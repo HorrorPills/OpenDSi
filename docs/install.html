@@ -11,30 +11,29 @@
 <body>
 <header><div class="in"><a href="index.html"><img src="img/logo.png" alt="OpenDSi, home" width="640" height="248"></a><nav aria-label="Main"><a href="install.html" aria-current="page">Installation</a><a href="manual.html">Manual</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/COMPATIBILITY.md">Game list</a><a href="https://github.com/HorrorPills/OpenDSi">GitHub</a></nav></div></header>
 <main>
-<div class="top band"><div class="in"><h1>Installation</h1><p>You need about five minutes, a Nintendo DSi with Unlaunch, and an SD card.</p></div></div>
+<div class="top band"><div class="in"><h1>Installation</h1></div></div>
 <div class="band" style="padding-top:0"><div class="in doc"><nav class="toc" aria-label="On this page"><a href="#need">What you need</a><a href="#copy">Copy OpenDSi to the card</a><a href="#start">Start it</a><a href="#setup">First setup</a><a href="#auto">Start OpenDSi automatically</a><a href="#update">Update or remove</a></nav><div>
 <section id="need"><h2>What you need</h2>
-<ul><li>A <strong>Nintendo DSi</strong>. The DSi XL and the 3DS family are not tested yet.</li>
-<li><strong>Unlaunch</strong> on the console. It starts homebrew from the SD card. If you do not have it, follow the <a href="https://dsi.cfw.guide/">DSi guide</a>. It also shows how to make a backup of your console first.</li>
-<li>An <strong>SD card</strong> with the FAT32 file system. A good card makes games load faster. OpenDSi can test yours.</li><li>Copies of <strong>games that you own</strong>. OpenDSi includes no games.</li></ul></section>
+<ul><li>A <strong>Nintendo DSi</strong></li>
+<li><strong>Unlaunch</strong> on the console. The <a href="https://dsi.cfw.guide/">DSi guide</a> shows how to install it.</li>
+<li>An <strong>SD card</strong>, formatted as FAT32</li><li><strong>Your games</strong> as .gba and .nds files</li></ul></section>
 <section id="copy"><h2>Copy OpenDSi to the card</h2>
 <ol><li><a href="https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip">Download OpenDSi.zip</a> and unpack it on your computer.</li><li>Turn the DSi off and put its SD card in your computer.</li>
-<li>Copy everything from the ZIP file to the top folder of the card. Your other files stay as they are.</li>
-<li>Copy your games: <code>.gba</code> files to <code>/roms/gba</code> and <code>.nds</code> files to <code>/roms/nds</code>. You can make subfolders.</li><li>Put the card back in the DSi.</li></ol>
-<div class="note"><p>The card then has <code>OpenDSi.nds</code>, <code>/OpenDSi</code> and <code>/roms</code> in its top folder.</p></div></section>
+<li>Copy everything from the ZIP file to the top folder of the card.</li>
+<li>Copy <code>.gba</code> files to <code>/roms/gba</code> and <code>.nds</code> files to <code>/roms/nds</code>. Subfolders work too.</li><li>Put the card back in the DSi.</li></ol></section>
 <section id="start"><h2>Start it</h2>
 <ol><li>Hold <strong>A + B</strong> and turn on the DSi. The Unlaunch menu opens.</li><li>Select <strong>OpenDSi</strong> and press A.</li></ol></section>
 <section id="setup"><h2>First setup</h2>
 <img class="pic" src="img/screen_region.png" alt="First setup: the list of regions" width="256" height="384">
-<p>At the first start, OpenDSi helps you with three steps. You can skip them and change everything later in Settings.</p>
-<ol><li><strong>Region.</strong> Select the city with your time. Summer time is automatic.</li><li><strong>SD card test.</strong> It writes and reads a small file and tells you if the card is fast enough.</li><li><strong>Wi-Fi.</strong> Optional. OpenDSi uses it only to set the clock.</li></ol></section>
+<p>It opens at the first start. You can change everything later in Settings.</p>
+<ol><li><strong>Region.</strong> Select the city with your time. Summer time is automatic.</li><li><strong>SD card test.</strong> Tells you if the card is fast enough.</li><li><strong>Wi-Fi.</strong> Optional, only sets the clock.</li></ol></section>
 <section id="auto"><h2>Start OpenDSi automatically</h2>
-<p>You can make the DSi start OpenDSi each time you turn it on:</p><ol><li>Open the Unlaunch menu with A + B at power-on.</li><li>Select <strong>OPTIONS</strong>.</li><li>Select the entry for no button and choose <strong>OpenDSi</strong>.</li><li>Save and leave.</li></ol><p>A + B at power-on still opens the Unlaunch menu.</p></section>
+<ol><li>Open the Unlaunch menu with A + B at power-on.</li><li>Select <strong>OPTIONS</strong>.</li><li>Select the entry for no button and choose <strong>OpenDSi</strong>.</li><li>Save and leave.</li></ol></section>
 <section id="update"><h2>Update or remove</h2>
-<p><strong>Update:</strong> copy the new <code>OpenDSi.nds</code> over the old one. Your settings, games and saves stay.</p><p><strong>Remove:</strong> delete <code>OpenDSi.nds</code> and the folder <code>/OpenDSi</code>. Your games and saves in <code>/roms</code> stay. OpenDSi changes nothing in the memory of the console.</p></section>
+<p><strong>Update:</strong> copy the new <code>OpenDSi.nds</code> over the old one.</p><p><strong>Remove:</strong> delete <code>OpenDSi.nds</code> and the folder <code>/OpenDSi</code>. Your games and saves are in <code>/roms</code>.</p></section>
 </div></div></div>
 </main>
-<footer><div class="in"><p>OpenDSi is free software under the GNU General Public License, version 3. It includes no games. Nintendo DSi, Nintendo DS and Game Boy Advance are trademarks of Nintendo. OpenDSi is not connected with Nintendo.</p>
+<footer><div class="in"><p>Free software, GPL-3.0. Not connected with Nintendo.</p>
 <a href="https://github.com/HorrorPills/OpenDSi">Source code</a><a href="https://github.com/HorrorPills/OpenDSi/issues/new/choose">Report a problem</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/CHANGELOG.md">Changes</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/THIRD_PARTY_LICENSES.txt">Licenses</a></div></footer>
 </body>
 </html>
