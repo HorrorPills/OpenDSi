@@ -90,6 +90,17 @@ A game expects its cartridge. OpenDSi changes the copy in RAM; the file on the S
 
 The game keeps its 4 MB of RAM. The extra memory of the DSi holds the engines and the cache.
 
+### Loading time
+
+"About half the time of a cartridge" is a calculation, not a stopwatch test. We recorded all reads at the start of 153 DS games.
+For each loading (at least 200 KB, with short pauses between the reads) we added the work of the game and the time of the reads:
+
+- SD card: timing measured on a DSi. A read starts after 0.39 ms and needs 0.062 ms for each 512 bytes.
+- Cartridge: 0.32 ms for each 512 bytes, the speed that one game sets. Other games can set a different speed.
+
+In the middle case a loading takes 33 to 52 % of the cartridge time. The value depends on the pause that ends a loading (20 to 100 ms).
+Long loadings with much work for the processor gain less: all loadings together take 73 to 83 % of the cartridge time. A slow SD card gains less too.
+
 ## 6. GBA Module
 
 ```
@@ -130,6 +141,14 @@ checked against reference runs of many games before it is used.
 
 **Code layout.** The DSi has very small caches, so the place of hot code in memory changes the speed. The linker script
 `src/arm9/ld/odsi_arm9.ld` gives hot functions fixed places. Large changes can need new places.
+
+**Research.** Methods from these papers are in the translator:
+
+| Method in OpenDSi | Paper |
+|---|---|
+| Hash tables from the target of a computed jump to its translated code | d'Antras, Gorgovan, Garside, Luján: [Optimizing Indirect Branches in Dynamic Binary Translators](https://doi.org/10.1145/2866573), 2016 |
+| The most used blocks move to the small fast memories (ITCM, NWRAM) | Baiocchi, Childers, Davidson, Hiser: [Enabling dynamic binary translation in embedded systems with scratchpad memory](https://doi.org/10.1145/2362336.2399178), 2012 |
+| Code memory with a fixed size; the oldest part is removed in one large piece | Hazelwood, Smith: [Managing bounded code caches in dynamic binary optimization systems](https://doi.org/10.1145/1162690.1162692), 2006 |
 
 ### 6.3 Frontend (src/arm9/source: gba_run.c, gba_video.c, gba_audio.c)
 

@@ -27,7 +27,7 @@ a:focus-visible{outline:3px solid #f2a900;outline-offset:3px;border-radius:8px}.
 .t{top:7.95%}.b{top:56.4%}
 .band ol:not(.x)>li::marker{font-weight:900;color:var(--cyan)}
 .cy{background:linear-gradient(160deg,#1c9cc9,#0c6f96);color:#fff}.cy a{color:#fff}
-.steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 48px;padding-left:1.3em;margin:26px 0;font-size:19px}.how{columns:2;column-gap:clamp(24px,5vw,70px);margin:22px 0 26px}.how li{break-inside:avoid;margin:0 0 .8em}
+.steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 48px;padding-left:1.3em;margin:26px 0;font-size:19px}.why{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:34px clamp(28px,4vw,56px);margin:30px 0 36px}.why h3{margin:0 0 .3em;font-size:21px;line-height:1.25;color:#fff}.why p{margin:0}
 .two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(24px,5vw,70px)}
 ul{padding-left:1.2em}li{margin:.45em 0}
 footer{padding:28px max(5vw,16px) 40px;font-size:15px;color:var(--soft)}footer .in{display:flex;gap:8px 24px;flex-wrap:wrap}footer p{flex-basis:100%;margin:0 0 4px}
@@ -41,5 +41,5 @@ table{border-collapse:collapse;width:100%;margin:14px 0}td,th{text-align:left;ve
 .note{background:var(--pale);border-radius:16px;padding:14px 20px;margin:18px 0}.note p{margin:.2em 0}
 .pic{float:right;width:min(42%,256px);margin:0 0 16px 30px;border-radius:12px;border:1px solid var(--line)}
 @media(max-width:860px){.hero .in,.two{grid-template-columns:minmax(0,1fr)}.doc{grid-template-columns:minmax(0,1fr)}.toc{position:static;display:flex;flex-wrap:wrap;gap:0 18px;border-bottom:1px solid var(--line);padding-bottom:12px}.dsi{width:min(100%,440px)}}
-@media(max-width:520px){.steps{grid-template-columns:minmax(0,1fr)}.how{columns:1}header img{height:40px}nav{gap:2px 16px;margin-left:0}.hero{padding-top:128px}.top{padding-top:140px}td:first-child{white-space:normal}}
+@media(max-width:520px){.steps{grid-template-columns:minmax(0,1fr)}.why{grid-template-columns:minmax(0,1fr);gap:24px}header img{height:40px}nav{gap:2px 16px;margin-left:0}.hero{padding-top:128px}.top{padding-top:140px}td:first-child{white-space:normal}}
 @media(prefers-reduced-motion:reduce){.scr{background-image:url(img/screen_home.png)}}

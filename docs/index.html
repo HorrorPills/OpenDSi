@@ -2,10 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>OpenDSi: GBA games, romhacks and DS games on the Nintendo DSi</title>
+<title>OpenDSi: the open-source game loader made for the DSi</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="An open-source loader for the Nintendo DSi. It runs GBA games, romhacks and DS games from the SD card.">
-<meta property="og:title" content="OpenDSi: GBA games, romhacks and DS games on the Nintendo DSi"><meta property="og:description" content="An open-source loader for the Nintendo DSi. It runs GBA games, romhacks and DS games from the SD card."><meta property="og:image" content="https://horrorpills.github.io/OpenDSi/img/ui_screens.png">
+<meta name="description" content="GBA and DS games from the SD card of a Nintendo DSi, in one open-source program with its own GBA engine, DS loader and menu.">
+<meta property="og:title" content="OpenDSi: the open-source game loader made for the DSi"><meta property="og:description" content="GBA and DS games from the SD card of a Nintendo DSi, in one open-source program with its own GBA engine, DS loader and menu."><meta property="og:image" content="https://horrorpills.github.io/OpenDSi/img/ui_screens.png">
 <link rel="icon" type="image/svg+xml" href="img/icon.svg"><link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,9 +14,9 @@
 <section class="hero band"><svg class="sky" viewBox="0 0 1440 800" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
 <g fill="#fff"><circle cx="1130" cy="210" r="250" opacity=".28"/><circle cx="260" cy="640" r="190" opacity=".25"/><circle cx="700" cy="120" r="90" opacity=".3"/></g>
 <path d="M0 560C240 470 420 640 720 570S1200 450 1440 540V800H0z" fill="#fff" opacity=".5"/><path d="M0 660C300 590 520 720 820 660s420-60 620-20V800H0z" fill="#fff" opacity=".8"/>
-<g fill="none" stroke="#fff" stroke-width="3"><circle cx="560" cy="250" r="16"/><circle cx="610" cy="200" r="8"/><circle cx="1380" cy="420" r="22"/><circle cx="1340" cy="480" r="9"/><circle cx="60" cy="300" r="14"/></g></svg><div class="in">
-<div><h1>GBA games and romhacks on your DSi</h1>
-<p>The DSi has no GBA slot. OpenDSi runs GBA games from the SD card, and DS games too.</p>
+<g fill="none" stroke="#fff" stroke-width="3"><circle cx="1380" cy="420" r="22"/><circle cx="1340" cy="480" r="9"/></g></svg><div class="in">
+<div><h1>The open-source game loader made for the DSi</h1>
+<p>GBA and DS games from your SD card, in one program with its own GBA engine, DS loader and menu.</p>
 <div class="acts"><a class="btn" href="https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip">Download</a><a class="btn w" href="https://github.com/HorrorPills/OpenDSi">Source code</a></div>
 <p class="small">0.5.0 beta, GPL-3.0. You need <a href="install.html">Unlaunch</a>.</p></div>
 <div class="dsi" role="img" aria-label="A Nintendo DSi with the OpenDSi menu: start animation, game list and settings">
@@ -38,16 +38,19 @@
 <g font-family="Nunito,sans-serif" font-weight="800" font-size="24" fill="#7f97a0"><text x="1172" y="1278">START</text><text x="1172" y="1344">SELECT</text><text x="196" y="1344">POWER</text></g>
 </svg><div class="scr t"></div><div class="scr b"></div></div>
 </div></section>
+<section class="band cy"><div class="in"><h2>What makes it different</h2>
+<div class="why">
+<div><h3>GBA games run as DSi code</h3><p><a href="https://github.com/Gericom/GBARunner2">GBARunner2</a> is a hypervisor that runs in DS mode. OpenDSi translates the game to native DSi code while you play, and uses the full 133&nbsp;MHz of the DSi.</p></div>
+<div><h3>All in one program</h3><p><a href="https://github.com/DS-Homebrew/TWiLightMenu">TWiLight Menu++</a> starts separate programs for DS and GBA games. In OpenDSi the menu and both engines are one file, smaller than 1&nbsp;MB.</p></div>
+<div><h3>Based on research</h3><p>The translator uses methods from papers on code translation: <a href="https://doi.org/10.1145/2866573">fast jumps on ARM</a>, <a href="https://doi.org/10.1145/2362336.2399178">the busiest code in the fastest memory</a> and <a href="https://doi.org/10.1145/1162690.1162692">a small code cache</a>.</p></div>
+<div><h3>Loads faster than a cartridge</h3><p>A typical loading in a DS game takes about half the time from the SD card. <a href="https://github.com/HorrorPills/OpenDSi/blob/main/docs/dev/ARCHITECTURE.md#loading-time">How we calculated it</a></p></div>
+<div><h3>No GBA BIOS file</h3><p>OpenDSi has its own BIOS functions. You do not have to find or copy one.</p></div>
+<div><h3>Your game files do not change</h3><p>OpenDSi patches DS games in memory. There is nothing to patch or set up for each game.</p></div>
+</div>
+<p>Written from public hardware documents, without code from other loaders or emulators.<br><a href="https://github.com/HorrorPills/OpenDSi/blob/main/docs/dev/ARCHITECTURE.md">Architecture</a> · <a href="https://github.com/HorrorPills/OpenDSi#build-it-yourself">Build it</a> · <a href="https://github.com/HorrorPills/OpenDSi/issues">Issues</a></p></div></section>
 <section class="band"><div class="in"><h2>Install</h2>
 <ol class="steps"><li>Unpack <a href="https://github.com/HorrorPills/OpenDSi/releases/latest/download/OpenDSi.zip">OpenDSi.zip</a> to the top folder of the SD card.</li><li>Copy games to <code>/roms/gba</code> and <code>/roms/nds</code>.</li><li>Hold A + B at power-on and select OpenDSi.</li></ol>
 <p><a href="install.html">Step by step</a> · <a href="manual.html">Manual</a></p></div></section>
-<section class="band cy"><div class="in"><h2>How it works</h2>
-<ul class="how"><li>GBA code is translated to native ARM9 code while the game runs.</li>
-<li>Each release is compared with an interpreter: 59 test games must end in exactly the same state.</li>
-<li>No patches for single games. No GBA BIOS file.</li>
-<li>DS games are patched in memory. The files on your card do not change.</li>
-<li>Written from public hardware documents, without code from other loaders or emulators.</li></ul>
-<p><a href="https://github.com/HorrorPills/OpenDSi/blob/main/docs/dev/ARCHITECTURE.md">Architecture</a> · <a href="https://github.com/HorrorPills/OpenDSi#build-it-yourself">Build it</a> · <a href="https://github.com/HorrorPills/OpenDSi/issues">Issues</a></p></div></section>
 </main>
 <footer><div class="in"><p>Free software, GPL-3.0. Not connected with Nintendo.</p>
 <a href="https://github.com/HorrorPills/OpenDSi">Source code</a><a href="https://github.com/HorrorPills/OpenDSi/issues/new/choose">Report a problem</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/CHANGELOG.md">Changes</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/THIRD_PARTY_LICENSES.txt">Licenses</a></div></footer>
