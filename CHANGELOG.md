@@ -8,6 +8,7 @@
 - Smoother play in large Game Boy Advance games, with shorter pauses in new scenes.
 - Improved DS saves, with support for 1 MB saves.
 - Existing saves in a "saves" folder are found automatically.
+- Fixed homebrew programs that did not start because of their game code.
 
 ## 0.5.5
 

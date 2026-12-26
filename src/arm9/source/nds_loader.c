@@ -603,6 +603,22 @@ static bool card_stage(FILE *f, const char *path, uint32_t fsize, const ndsinfo_
     return true;
 }
 
+// T272: a homebrew file with a game code of its own. true: the ARM9 program does not hold the module parameters of the SDK: two marker words, and
+// 28 bytes before them the start and end of a list in the program (607 of 608 card games; the other one never comes here). OpenDSi has the words alone. Asked only when the card way has failed (why: its reason) or cannot be taken.
+static bool nds_hb __attribute__((section(".bzz,\"aw\",%nobits@")));
+__attribute__((noinline, section(".latez"))) static bool nds_no_sdk(const char *path, const ndsinfo_t *h, const char *why)
+{
+    if (nds_hb || (strncmp(why, "arm", 3) && strcmp(why, "card_read_function_not_found"))) return false;
+    FILE *f = fopen(path, "rb"); uint32_t *b = malloc(0x2000); bool none = f && b;
+    for (uint32_t o = 0; none && o + 36 <= h->arm9_size; o += 0x2000 - 36) {
+        uint32_t n = h->arm9_size - o < 0x2000 ? h->arm9_size - o : 0x2000;
+        if (!read_at(f, h->arm9_off + o, b, n)) { none = false; break; }
+        for (uint32_t i = 7; i + 2 <= n / 4; i++) if (b[i] == 0xDEC00621u && b[i + 1] == 0x2106C0DEu && b[i - 7] >= h->arm9_ram && b[i - 7] <= b[i - 6] && b[i - 6] < 0x02400000u) { none = false; break; }
+    }
+    free(b); if (f) fclose(f);
+    BOOTLOG("NDS_HB", "sdk_marker=%d why=%s", !none, why);
+    return none;
+}
 static bool nds_boot_run(const char *path, bool dry_run, nds_result_t *r)
 {
     memset(r, 0, sizeof(*r));
@@ -620,7 +636,7 @@ static bool nds_boot_run(const char *path, bool dry_run, nds_result_t *r)
     uint8_t unit = 0, off9[4] = { 0 }, code[4] = { 0 };
     // T207: not homebrew ("####"): the current tools give it the offset and unit code of a card game, and T203 sent it through card_stage.
     bool card = isDSiMode() && read_at(f, 0x12, &unit, 1) && (unit == 0 || unit == 2) && read_at(f, 0x20, off9, 4) && rd32(off9) >= 0x4000
-                && read_at(f, 0x0C, code, 4) && memcmp(code, "####", 4);
+                && read_at(f, 0x0C, code, 4) && memcmp(code, "####", 4) && !nds_hb;
     if (card) { slo = CARD_HDR; shi = CARD_HDR + 0x2000; }       // header and argv above the ARM7 binary's place
     uint32_t heap_top = (uint32_t)sbrk(0);
     if (heap_top >= slo) {
@@ -651,7 +667,7 @@ static bool nds_boot_run(const char *path, bool dry_run, nds_result_t *r)
 
     bool ok_card = false;
     // Classify.
-    bool homebrew = !memcmp(h.gamecode, "####", 4) || h.arm9_off < 0x4000;
+    bool homebrew = !memcmp(h.gamecode, "####", 4) || h.arm9_off < 0x4000 || nds_hb;
     bool secure_encrypted = false;
     if (!homebrew) {
         uint8_t sa[8];
@@ -667,7 +683,9 @@ static bool nds_boot_run(const char *path, bool dry_run, nds_result_t *r)
 
     card_enc = secure_encrypted;
     if (secure_encrypted && (h.arm9_off != 0x4000 || h.arm9_size < 0x800 || (h.unitcode & 1))) {
-        fclose(f); fail(r, "classify", "secure_area_encrypted_not_supported"); return false;
+        fclose(f);
+        if (nds_no_sdk(path, &h, "arm9_not_a_card_program")) goto again;
+        fail(r, "classify", "secure_area_encrypted_not_supported"); return false;
     }
     bool twl = (h.unitcode & 0x02) && isDSiMode() && !card;      // a DSi-enhanced card game (Pokemon Black) runs as on a DS: without its DSi parts
     if (twl && (h.flags_1c & 0x02)) {
@@ -695,7 +713,12 @@ static bool nds_boot_run(const char *path, bool dry_run, nds_result_t *r)
     if (card && !dry_run) {
         ok_card = card_stage(f, path, fsize, &h, r);
         fclose(f);
-        if (!ok_card) return false;
+        if (!ok_card) {
+            if (!nds_no_sdk(path, &h, r->reason)) return false;
+        again:;
+            nds_hb = true; bool ok = nds_boot_run(path, dry_run, r); nds_hb = false;
+            return ok;
+        }
     }
     // Lay out the staging window.
     uint32_t p = slo + 0x1000;
