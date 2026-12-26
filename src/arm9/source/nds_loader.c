@@ -406,22 +406,77 @@ __attribute__((noinline, section(".late9"))) uint32_t file_sector0(FILE *f)
     struct stat st;                                              // (not card_extents: a second caller would change nds_boot_run's layout)
     return !fstat(fileno(f), &st) && st.st_ino >= 2 && fat_open() ? fat_data + ((uint32_t)st.st_ino - 2) * fat_spc : 0;
 }
-// <rom>.sav: the content of the save chip. A missing file is made (512 KB, FFh = an empty chip); one that is there keeps its size.
-static bool card_save(const char *path, nds_result_t *r)
+// T255: other loaders keep the save in the folder "saves" next to the game. If the game has no save of its own here (no file, or an empty
+// chip), it starts with a copy of that one. The original is never changed.
+__attribute__((noinline, section(".latez"))) static bool sav_empty(FILE *f, uint8_t *b, uint32_t bs)
 {
-    static char sp[300]; uint8_t *s = (uint8_t *)CARD_SAVE; const char *dot = strrchr(path, '.'), *sl = strrchr(path, '/');
+    size_t n;
+    while ((n = fread(b, 1, bs, f)) != 0) for (size_t i = 0; i < n; i++) if (b[i] != 0xFF) return false;
+    return !ferror(f);
+}
+__attribute__((noinline, section(".latez"))) bool save_adopt(const char *sav)
+{
+    enum { BS = 16384, PN = 400 };
+    const char *sl = strrchr(sav, '/');
+    uint8_t *b = sl && strlen(sav) + 8 < PN ? malloc(BS + 2 * PN) : NULL;
+    if (!b) return false;
+    char *src = (char *)b + BS, *tmp = src + PN; bool ok = false; struct stat st; FILE *f = NULL, *o = NULL;
+    snprintf(src, PN, "%.*s/saves%s", (int)(sl - sav), sav, sl); snprintf(tmp, PN, "%s.imp", sav);
+    if (stat(src, &st) || !S_ISREG(st.st_mode) || st.st_size < 512 || st.st_size > 0x100000) goto out;
+    if ((f = fopen(sav, "rb"))) { ok = sav_empty(f, b, BS); fclose(f); f = NULL; if (!ok) goto out; ok = false; }   // its own save wins
+    if (!(f = fopen(src, "rb")) || sav_empty(f, b, BS) || ferror(f) || fseek(f, 0, SEEK_SET) || !(o = fopen(tmp, "wb"))) goto out;
+    uint32_t done = 0; size_t n;
+    while ((n = fread(b, 1, BS, f)) != 0 && fwrite(b, 1, n, o) == n) done += n;
+    ok = !ferror(f) && done == (uint32_t)st.st_size;
+    if (fclose(o)) ok = false;
+    o = NULL;
+    if (ok) { remove(sav); ok = rename(tmp, sav) == 0; }                 // (stopped in between: the next start copies again)
+    if (!ok) remove(tmp);
+    BOOTLOG("SAVE_ADOPT", "ok=%d bytes=%lu", ok, (unsigned long)done);
+out:
+    if (f) fclose(f);
+    if (o) fclose(o);
+    free(b);
+    return ok;
+}
+// T269: the size of the chip. A game gives the SDK the type of its chip (device | log2 of the size << 8), so this number is a constant in its
+// program: in 591 of 602 games with a known chip. With the one of the 1 MB chip, or without any of them, the image gets 1 MB.
+__attribute__((noinline, section(".latez"))) static bool chip_1mb(void)
+{
+    static const uint16_t type[] = { 0x901, 0xD01, 0x1001, 0x1101, 0x1202, 0x1302, 0xF03 };
+    bool any = false;
+    for (const uint32_t *w = (const uint32_t *)CARD_S9, *e = w + card_n9 / 4; w < e; w++) {
+        uint32_t v = *w;
+        if (v - 0x901u > 0x1402u - 0x901u) continue;
+        if (v == 0x1402) return true;
+        for (uint32_t i = 0; i < sizeof type / sizeof *type; i++) if (v == type[i]) any = true;
+    }
+    return !any;
+}
+// <rom>.sav: the content of the save chip. A missing file is made (512 KB or 1 MB, FFh = an empty chip); one that is there keeps its size, but
+// one of 512 KB of a game with a 1 MB chip (made by an earlier version) gets its second half.
+__attribute__((noinline, long_call, section(".latez"))) static bool card_save(const char *path, nds_result_t *r)
+{
+    static char sp[300]; const char *dot = strrchr(path, '.'), *sl = strrchr(path, '/');
     int stem = dot && (!sl || dot > sl) ? (int)(dot - path) : (int)strlen(path);
     snprintf(sp, sizeof sp, "%.*s.sav", stem, path);
-    memset(s, 0xFF, 0x80000);
     tm_fs_busy = true;
+    save_adopt(sp);
     FILE *f = fopen(sp, "rb"); uint32_t n = 0; bool made = false;
     if (f) { fseek(f, 0, SEEK_END); n = (uint32_t)ftell(f); if (!n) { fclose(f); f = NULL; } }
-    if (!f) {
-        made = true; f = fopen(sp, "wb"); bool ok = f && fwrite(s, 1, 0x80000, f) == 0x80000;
+    bool big = n > 0x80000 || ((!n || n == 0x80000) && chip_1mb());
+    uint32_t room = big ? 0x100000 : 0x80000; uint8_t *s = (uint8_t *)(big ? CARD_SAVE_1M : CARD_SAVE);
+    memset(s, 0xFF, room);
+    if (!f || (big && n == 0x80000)) {
+        made = !f;
+        if (f) fclose(f);
+        f = fopen(sp, made ? "wb" : "ab"); bool ok = f && fwrite(s, 1, room - n, f) == room - n;
         if (f && fclose(f)) ok = false;
-        f = ok ? fopen(sp, "rb") : NULL; n = 0x80000;
+        f = ok || !made ? fopen(sp, "rb") : NULL;                         // (no room for the second half: the first one is still good)
+        if (ok) n = room;
     }
-    if (n > 0x80000) n = 0x80000;
+    if (n > room) n = room;
+    if (big) { SH->sv_at = CARD_SAVE_1M; SH->sv_mask = 0xFFFFF; SH->slots = CARD_SLOTS_1M; }
     bool ok = f && fseek(f, 0, SEEK_SET) == 0 && fread(s, 1, n, f) == n && card_extents(f, n, SH->sav, 64, (uint32_t *)&SH->sav_exts);
     if (f) fclose(f);
     tm_fs_busy = false;
@@ -529,6 +584,7 @@ static bool card_stage(FILE *f, const char *path, uint32_t fsize, const ndsinfo_
     if (!(np.found & NP_IDLE)) { fail(r, "card", "arm7_idle_not_found"); return false; }
     t0 = tm_ms();
     memset(SH, 0, sizeof *SH); memset((void *)CARD_MAP, 0, 2 * CARD_BLKS); memset((void *)CARD_W9, 0, 0x8000);
+    SH->sv_at = CARD_SAVE; SH->sv_mask = 0x7FFFF; SH->slots = CARD_SLOTS;
     card_box(path, np.found);
     if (!fat_open()) { fail(r, "card", "sd_format_not_known"); return false; }
     if (nds_test_frames ? !card_test_file(r) : !card_save(path, r)) return false;

@@ -110,6 +110,25 @@ void gba_mem_free(gba_t *g)
 extern u32 gba_irq_count;
 
 static void irq_raise(gba_t *g, int bit) { IO16(g, 0x202) |= (u16)(1u << bit); g->epoch++; }
+// T267: once per frame: the frontend (it sets the buttons), then the keypad interrupt (KEYCNT). IRQ 12 comes when the condition
+// becomes true. In Stop mode (io 0x302 = IE of the game, see swi_stop) the keys count without the enable bit 14: Yoshi's Island
+// sleeps with KEYCNT = 8304h. io 0x304: the condition at the last frame. (Both offsets are unused on the GBA; so they are in the saved states.)
+#ifdef ARM9
+__attribute__((section(".latez"), noinline, long_call, optimize("Os"), target("thumb")))
+#endif
+void gba_frame_cb(gba_t *g)
+{
+    if (g->on_frame) g->on_frame(g->ctx, g->frames);
+    u32 cnt = IO16(g, 0x132), old = IO16(g, 0x304), ie = IO16(g, 0x302);
+    if (!(cnt | old | ie)) return;
+    u32 m = cnt & 0x3FF, p = ~(u32)g->keys & m, c = m && (cnt & 0x8000 ? p == m : p != 0) && (cnt & 0x4000 || ie);
+    IO16(g, 0x304) = (u16)c;
+    if (c && !old) irq_raise(g, 12);
+    if (ie && (IO16(g, 0x202) & ie & 0x3000)) {   // the end of Stop
+        for (u32 n = 0; n < 4; n++) if (IO16(g, 0x306) >> n & 1) IO16(g, 0xBA + 12 * n) |= 0x8000;
+        IO16(g, 0x200) = (u16)ie; IO16(g, 0x302) = IO16(g, 0x306) = 0; g->epoch++;
+    }
+}
 
 // Restart ("Initial", write-only bit 15) writes to the four PSG channels:
 // counted for the frontend (the register value alone cannot show a restart).
@@ -831,11 +850,24 @@ GBA_LATE static void ps_step(gba_t *g, u32 cyc)
     if (!ps_n || v > ps_last + 3u) { if (ps_n == 2) { ps_full = 1; for (u32 k = 0; k < 4; k++) ps_cur[k] = p[ps_w[k]]; return; } gba_ps_at[++ps_n] = (u8)(v + 1); }
     ps_last = (u8)v; ps_take(p, ps_n);
 }
+// T268: a change after line 159 is not in the picture: its last palette is the one before it (The Lord of the Rings: the palette of the text
+// box comes at the end of line 159 when the box is closed; the whole picture had its colours).
+#ifdef ARM9
+__attribute__((section(".latez"), noinline, long_call, optimize("Os"), target("thumb")))
+#endif
+static u32 ps_tail(gba_t *g, u32 n)
+{
+    if (gba_ps_at[n] <= 159) { if (!ps_full) memcpy(gba_ps_pal[n], g->pal, 1024); return n; }   // the palette at the end of the picture
+    if (--n) return n;
+    gba_ps_at[1] = 159; memcpy(gba_ps_pal[1], gba_ps_pal[0], 1024); return 1;
+}
 GBA_LATE u32 gba_ps_end(gba_t *g)                           // frame callback (line 160): number of changes in this frame
 {
     u32 n = ps_ok ? ps_n : 0;
-    if (n && gba_ps_at[n] > 159) n--;
-    if (n && !ps_full) memcpy(gba_ps_pal[n], g->pal, 1024);  // the palette at the end of the picture
+    if (n) n = ps_tail(g, n);
+#if defined(ARM9)
+    __asm__ volatile("b 1f\n .space 16\n1:");          // T268: the size it had
+#endif
     ps_ok = 0; ps_age = n ? 0 : ps_age + 1;
     if (ps_age > 3600) gba_pw &= ~PS_ON;                    // a minute: the next battle has its colors from the first picture on (T220: ps_look)
     return n;
@@ -934,7 +966,7 @@ GBA_COLD void gba_pw_poll(gba_t *g)                         // on_poll: every 32
 #endif
     // T158: a look costs 2 KB of the 4 KB data cache. Colors per line come with an HBlank or VCount interrupt or an HBlank DMA: every 5th
     // frame; else (Super Mario Advance 1, Dexter: the main program waits for the line) once per 61 frames until found
-    if (v >= 160 || g->frames % ((IO16(g, 4) & 0x30) | gba_hbpal | gba_pw ? 5 : 61)) return;                  // T155: every 5th frame; odd: Digimon Battle Spirit 2 has its effect on every second frame
+    if (v > 160 || g->frames % ((IO16(g, 4) & 0x30) | gba_hbpal | gba_pw ? 5 : 61)) return;                  // T268: line 160 too (changes in lines 129-159). T155: every 5th frame; odd: Digimon Battle Spirit 2 has its effect on every second frame
     const u32a *p = (const u32a *)g->pal;
     if (!v) { turn++; memcpy(ref, g->pal, 1024); return; }  // line 0: the start values
     if ((gba_pw & 0xFF) && v != at[turn & 3] && v != 128) return;                // T156: entries are watched already: one line per checked frame, in turns
@@ -996,8 +1028,10 @@ GBA_HOT static void line_tick(gba_t *g, u32 cyc)              // T126: the part 
                 irq_raise(g, 0);
             dma_trigger(g, 1);
             g->frames++;
-            if (g->on_frame)
-                g->on_frame(g->ctx, g->frames);
+            gba_frame_cb(g);
+#ifdef ARM9
+            __asm__ volatile(".rept 1\n nop\n .endr");             // T267: the size of T266
+#endif
         } else if (g->vcount == 227) {
             *stat &= ~1;
         }
@@ -1997,19 +2031,47 @@ static inline u32 vram_off(u32 a)
 }
 
 // ROM page not in memory (main RAM: rare; rom_at is inlined into ITCM code).
-GBA_WARM static u8 *rom_load(gba_t *g, u32 page)
+// T270: the page can be there in part (DSi: 64 KB from the SD card take 9.7 ms, half a picture and more; 4 KB 1 ms): then it has no
+// entry in rom_pages, and every read of it comes here. Result: the start of the page; valid are the n bytes from o on.
+#ifdef __NDS__
+#define RP_BSS __attribute__((section(".bzz,\"aw\",%nobits@")))
+#define RP_LATE __attribute__((noinline, long_call, section(".latez"), target("thumb"), optimize("Os")))
+#define RP_PAD(f, n) __asm__ volatile(".pushsection .text." #f ",1,\"ax\",%progbits\n .space " #n "\n .popsection");  // the function keeps its size (cache layout)
+#else
+#define RP_BSS
+#define RP_LATE
+#define RP_PAD(f, n)
+#endif
+RP_BSS gba_rpart_t gba_rpart[8]; RP_BSS u32 gba_rom_n;
+RP_LATE static u8 *rom_span(gba_t *g, u32 o, u32 n)
 {
+    u32 page = o >> 16;
     g->rom_gen++; g->brk = 1;                   // brk: refresh fetch window
-    u8 *p = g->rom_miss(g->ctx, page);
+    gba_rom_n = n;
+    u8 *p = g->rom_miss(g->ctx, o);
     if (g->rtc && !page) gba_rtc_patch(g, p);   // cartridge port values live in page 0
     return p;
+}
+GBA_WARM static u8 *rom_load(gba_t *g, u32 o)   // one byte or halfword
+{
+    RP_PAD(rom_load, 16)
+    gba_rpart_t *r = &gba_rpart[o >> 16 & 7];
+    if (r->page == o >> 16 && r->left && (r->have >> (o >> 12 & 15) & 1)) { r->left--; return r->p; }
+    return rom_span(g, o, 1);
 }
 
 static inline const u8 *rom_at(gba_t *g, u32 o)
 {
     if (g->rom) return g->rom + o;
     u8 *p = g->rom_pages[o >> 16];
-    if (!p) p = rom_load(g, o >> 16);
+    if (!p) p = rom_load(g, o);
+    return p + (o & 0xFFFF);
+}
+RP_LATE static const u8 *rom_at_n(gba_t *g, u32 o, u32 n)       // T270: n bytes in one page
+{
+    if (g->rom) return g->rom + o;
+    u8 *p = g->rom_pages[o >> 16];
+    if (!p) p = rom_span(g, o, n);
     return p + (o & 0xFFFF);
 }
 
@@ -2034,6 +2096,31 @@ void gba_out_done(gba_t *g, u32 a, u32 bytes, u32 writes)
         for (u32 b = o >> 10; b <= (o + bytes - 1) >> 10; b++) g->vram_dirty[b >> 5] |= 1u << (b & 31);
     } else for (u32 p = 0, n = ((a & 0xFF) + bytes - 1) >> 8; p <= n; p++) gba_rmark(a + (p << 8));
 }
+RP_LATE static const u8 *rom_seg(gba_t *g, u32 o, u32 *left)
+{
+    u32 n = 0x10000 - (o & 0xFFFF);
+    if (!g->rom && !g->rom_pages[o >> 16]) n = 0x1000 - (o & 0xFFF);    // T270: a page read in part: to the end of the piece
+    *left = n < g->rom_size - o ? n : g->rom_size - o;
+    return rom_at(g, o);
+}
+RP_LATE const u8 *gba_rom_give(gba_t *g, u32 a, u32 n)                // (translated code: xlate.c rp_help): the page of a, n bytes from a on are there
+{
+    u32 o = a & 0x01FFFFFF;
+    if (n == 1) { const u8 *p = g->rom_pages[o >> 16]; return p ? p : rom_load(g, o); }
+    return rom_at_n(g, o, n) - (o & 0xFFFF);
+}
+RP_LATE const u8 *gba_rom_part(gba_t *g, u32 a, u32 *end)      // (the sound mixer: gba_m4a_fast)
+{
+    u32 o = a & 0x01FFFFFF, k = o >> 12 & 15, m = 1u << k | 1u << ((o + 1023) >> 12 & 15);
+    if ((o & 0xFFFF) > 0x10000 - 1024) return NULL;
+    gba_rpart_t *r = &gba_rpart[o >> 16 & 7];
+    const u8 *p = r->p;
+    if (!p || r->page != o >> 16 || (m & ~r->have)) p = rom_at_n(g, o, 1024) - (o & 0xFFFF);
+    if (g->rom_pages[o >> 16]) return p;
+    while (k < 16 && (r->have >> k & 1)) k++;
+    *end = (a & ~0xFFFFu) + k * 4096;
+    return p;
+}
 const u8 *gba_in_seg(gba_t *g, u32 a, u32 *left)
 {
     u32 r = a >> 24, o;
@@ -2043,9 +2130,8 @@ const u8 *gba_in_seg(gba_t *g, u32 a, u32 *left)
     if (r < 8 || r > 0xC) return NULL;
     o = a & 0x01FFFFFF;
     if (o >= g->rom_size) return NULL;
-    u32 n = 0x10000 - (o & 0xFFFF);
-    *left = n < g->rom_size - o ? n : g->rom_size - o;
-    return rom_at(g, o);
+    RP_PAD(gba_in_seg, 60) RP_PAD(rom_at, 4)
+    return rom_seg(g, o, left);
 }
 
 u8 *gba_rom_page0(gba_t *g) { return (u8 *)rom_at(g, 0); }
@@ -2064,7 +2150,7 @@ static inline bool dma_plain(u32 a, bool src)
 // region (no mirror wrap, VRAM below 0x18000, ROM inside one 64 KB page and
 // inside the ROM). rom: may be Game Pak. Checks first, then rom_at (page miss
 // side effects only for a span that is used). *vo: VRAM offset.
-static u8 *plain_span(gba_t *g, u32 a, u32 bytes, bool rom, u32 *vo)
+static __attribute__((noinline)) u8 *plain_span(gba_t *g, u32 a, u32 bytes, bool rom, u32 *vo)
 {
     u32 o;
     switch (a >> 24) {
@@ -2077,7 +2163,8 @@ static u8 *plain_span(gba_t *g, u32 a, u32 bytes, bool rom, u32 *vo)
         if (!rom || (a >> 24) < 0x08 || (a >> 24) > 0x0D) return NULL;
         o = a & 0x01FFFFFF;
         if (o + bytes > g->rom_size || (o & 0xFFFF) + bytes > 0x10000) return NULL;
-        return (u8 *)rom_at(g, o);
+        RP_PAD(plain_span, 44)
+        return (u8 *)rom_at_n(g, o, bytes);
     }
 }
 
@@ -2307,7 +2394,7 @@ static bool dma_fast(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl,
                     for (u32 done = 0; done < bytes; ) {
                         u32 n = 0x10000 - ((o + done) & 0xFFFF);
                         if (n > bytes - done) n = bytes - done;
-                        memcpy(dh + done, rom_at(g, o + done), n);
+                        memcpy(dh + done, rom_at_n(g, o + done, n), n);
                         done += n;
                     }
                 } else if (ds) memcpy(dh, sh, bytes);

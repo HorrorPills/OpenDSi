@@ -16,7 +16,7 @@ static struct { uint32_t live, k, s, n, d, c1; } F;
 static inline void dc_inval(uint32_t a) { __asm__ volatile("mcr p15, 0, %0, c7, c6, 1" :: "r"(a)); }
 static inline void dc_clean(uint32_t a) { __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(a)); }
 static inline void drain(void) { __asm__ volatile("mcr p15, 0, %0, c7, c10, 4" :: "r"(0)); }
-static void next(void) { if (++hand == CARD_SLOTS_A) hand += SH->kslots; if (hand == CARD_SLOTS) hand = 0; }   // the kept program has the first slots of the upper part
+static void next(void) { if (++hand == CARD_SLOTS_A) hand += SH->kslots; if (hand >= SH->slots) hand = 0; }   // the kept program has the first slots of the upper part
 static __attribute__((noinline)) uint32_t slot_for(uint32_t b)
 {
     while (W->used[hand] || (F.live && hand == F.k)) { W->used[hand] = 0; next(); }        // second chance; not the one the ARM7 writes to

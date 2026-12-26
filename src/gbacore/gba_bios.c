@@ -511,6 +511,18 @@ static const u32 semi16[13] = { 65536, 69433, 73562, 77936, 82570, 87480, 92682,
                                 98193, 104032, 110218, 116772, 123715, 131072 };
 
 // ---------------------------------------------------------------- main ---
+// T267: Stop: all clocks stand; the keypad (bit 12) or the Game Pak (13) end it (gba_frame_cb). Without them in IE: as Halt.
+static void swi_stop(gba_t *g)
+{
+    u32 ie = IO16(g, 0x200);
+    if ((ie & 0x3000) && !(IO16(g, 0x202) & ie & 0x3000)) {   // (an IRQ is waiting: no Stop)
+        u32 on = 0;
+        for (u32 n = 0; n < 4; n++) if (IO16(g, 0xBA + 12 * n) & 0x8000) { on |= 1u << n; IO16(g, 0xBA + 12 * n) &= 0x7FFF; }
+        IO16(g, 0x306) = (u16)on;                           // no DMA either (Dr. Mario: HBlank DMA into the display registers)
+        IO16(g, 0x302) = (u16)ie; IO16(g, 0x200) = ie & 0x3000; g->epoch++;
+    }
+    g->halted = true;
+}
 bool gba_hle_swi(gba_t *g, u32 n)
 {
     u32 *r = g->r;
@@ -559,9 +571,10 @@ bool gba_hle_swi(gba_t *g, u32 n)
         }
         return true;
     }
-    case 0x02: case 0x03:                                   // Halt, Stop
+    case 0x02:                                              // Halt
         g->halted = true;
         return true;
+    case 0x03: swi_stop(g); return true;
     case 0x04: case 0x05: {                                 // IntrWait, VBlankIntrWait
         if (n == 0x05) { r[0] = 1; r[1] = 1; }
         u16 flags = r[1] & 0x3FFF;
@@ -582,10 +595,10 @@ bool gba_hle_swi(gba_t *g, u32 n)
     }
     case 0x06: case 0x07: {                                 // Div, DivArm
         s32 num = (s32)(n == 6 ? r[0] : r[1]), den = (s32)(n == 6 ? r[1] : r[0]);
-        if (den == 0) { r[0] = num < 0 ? (u32)-1 : 1; r[1] = (u32)num; r[3] = 1; if (n == 6) r[2] = 0xEF060000; return true; }
+        if (den == 0) { r[0] = num < 0 ? (u32)-1 : 1; r[1] = (u32)num; r[3] = 1; return true; }
         s32 q = div32(num, den), m = (s32)((u32)num - (u32)q * (u32)den);      // T211: was num % den: a second (software) division
         r[0] = (u32)q; r[1] = (u32)m; r[3] = q < 0 ? 0u - (u32)q : (u32)q;
-        if (n == 6) r[2] = 0xEF060000;                      // the BIOS leaves the SWI opcode in r2
+        // r2 stays: the BIOS saves it (T266; the mGBA suite only had the opcode in r2 before the call)
         GBA_CYC(g, 40);
         return true;
     }
@@ -594,14 +607,14 @@ bool gba_hle_swi(gba_t *g, u32 n)
         return true;
     case 0x09: {                                            // ArcTan (1.14 in, 0..0xFFFF out)
         r[0] = (u32)bios_atan((s32)r[0]);
-        r[1] = (u32)atan_r1; r[2] = 0xEF090000; r[3] = (u32)atan_r3;
+        r[1] = (u32)atan_r1; r[3] = (u32)atan_r3;
         return true;
     }
     case 0x0A: {                                            // ArcTan2
         s32 x = (s32)r[0], y = (s32)r[1];
         atan_r1 = y;                                        // r1 unchanged unless ArcTan runs
         r[0] = bios_atan2(x, y);
-        r[1] = (u32)atan_r1; r[2] = 0xEF0A0000; r[3] = 0x170;
+        r[1] = (u32)atan_r1; r[3] = 0x170;
         return true;
     }
     case 0x0B: cpu_set(g, r[0], r[1], r[2], false); return true;
@@ -643,7 +656,7 @@ bool gba_hle_swi(gba_t *g, u32 n)
     case 0x13: huff(g, r[0], r[1]); return true;
     case 0x14: case 0x15: if (!rle_direct(g, r[0], r[1], n & 1)) rle(g, r[0], r[1], n & 1); return true;
     case 0x16: case 0x17: case 0x18: if (!diff_direct(g, r[0], r[1], n == 0x18 ? 2 : 1, n == 0x17)) diff_unfilter(g, r[0], r[1], n == 0x18 ? 2 : 1, n == 0x17); return true;
-    case 0x27: g->halted = true; return true;               // CustomHalt (Halt or Stop)
+    case 0x27: if (r[2] & 0x80) swi_stop(g); else g->halted = true; return true;   // CustomHalt (Halt or Stop)
     case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E:    // BIOS sound driver: not
     case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:    // implemented. These only
     case 0x28: case 0x29: case 0x2A:                          // make sound: the game goes on.

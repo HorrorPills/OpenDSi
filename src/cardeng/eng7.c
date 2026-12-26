@@ -86,11 +86,11 @@ static void sd_step(void)
     }
 }
 // ---- the save chip ----
-static uint8_t buf[320], q[2048]; static uint32_t bn, rxn, qn, width, wel, sreg, raddr, cmd, open_; static uint32_t dirty[32], sv_time, held;
-#define SV ((uint8_t *)CARD_SAVE)
+static uint8_t buf[320], q[2048]; static uint32_t bn, rxn, qn, width, wel, sreg, raddr, cmd, open_; static uint32_t dirty[64], sv_time, held, flash;
+#define SV ((uint8_t *)(uintptr_t)SH->sv_at)                          // T269: 512 KB or 1 MB (sv_mask), the loader sets it
 static void put(uint32_t a, uint32_t v)
 {
-    a &= 0x7FFFF;
+    a &= SH->sv_mask;
     sv_time = SH->vbl7;
     if (SV[a] != v) { SV[a] = (uint8_t)v; dirty[a >> 14] |= 1u << (a >> 9 & 31); }
 }
@@ -99,7 +99,7 @@ static void program(const uint8_t *b, uint32_t n)
     uint32_t c = b[0], a = 0;
     for (uint32_t i = 1; i <= width; i++) a = a << 8 | b[i];
     if (width == 1) a |= (c & 8) << 5;
-    for (uint32_t i = 1 + width; i < n; i++, a++) put(a, width == 3 && c == 0x02 ? SV[a & 0x7FFFF] & b[i] : b[i]);
+    for (uint32_t i = 1 + width; i < n; i++, a++) put(a, width == 3 && flash && c == 0x02 ? SV[a & SH->sv_mask] & b[i] : b[i]);   // T255: only a flash chip cannot set bits; a 128 KB EEPROM (also 24-bit addresses) can
 }
 static void set_width(uint32_t w)
 {
@@ -119,15 +119,16 @@ static uint32_t rx(void)
             if (width == 1) raddr |= (cmd & 8) << 5;
         }
     }
-    if (cmd == 0x03 || cmd == 0x0B) return SV[raddr++ & (width == 1 ? 0x1FF : width == 2 ? 0xFFFF : 0x7FFFF)];
+    if (cmd == 0x03 || cmd == 0x0B) return SV[raddr++ & (width == 1 ? 0x1FF : width == 2 ? 0xFFFF : SH->sv_mask)];
     if (cmd == 0x05) return sreg | wel << 1;
-    if (cmd == 0x9F) return width == 3 && rxn <= 3 ? (rxn == 1 ? 0x20 : rxn == 2 ? 0x40 : 0x13) : 0xFF;
+    if (cmd == 0x9F) return width == 3 && rxn <= 3 ? (rxn == 1 ? 0x20 : rxn == 2 ? 0x40 : SH->sv_mask > 0x7FFFF ? 0x14 : 0x13) : 0xFF;
     return 0xFF;
 }
 static void cs_end(void)
 {
     uint32_t c = buf[0];
     static uint32_t nlog;
+    if (width == 3 && ((c == 0x0A && bn > 4) || ((c == 0xD8 || c == 0xDB) && bn == 4))) flash = 1;   // T255: page write, erase: only a flash chip has them with 24-bit addresses
     if (SH->test && !SH->log_exts && bn && nlog < 2048) {                               // test: the first commands of the game to the save chip
         uint8_t *q8 = (uint8_t *)CARD_SPILOG + nlog++ * 16;
         *(uint16_t *)(void *)q8 = (uint16_t)bn; *(uint16_t *)(void *)(q8 + 2) = (uint16_t)rxn; q8[4] = (uint8_t)width;
@@ -212,7 +213,7 @@ int step(void)
     }
     if (tst && !SH->log_exts && SH->polls - note >= 60) { note = SH->polls; job(SH->sav, SH->sav_exts, 0, 1, (uint8_t *)CARD_SH, 1); return 1; }   // progress, once a second
     if (open_) return 0;
-    for (uint32_t i = 0; i < 32; i++) {
+    for (uint32_t i = 0; i < 64; i++) {
         if (!dirty[i]) continue;
         uint32_t b = 0, n = 1;
         while (!(dirty[i] >> b & 1)) b++;

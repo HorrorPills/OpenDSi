@@ -1166,6 +1166,7 @@ static void autorun_one(const char *line)
 #endif
     // Release too (test copies of release builds: play-mode timing, and never the player's .sav).
     else if (!strncmp(line, "XLLIST ", 7)) { extern bool gba_xllist_off; gba_xllist_off = !strcmp(line + 7, "OFF"); }   // T176
+    else if (!strncmp(line, "SAVEADOPT ", 10)) { bool save_adopt(const char *sav); save_adopt(line + 10); }   // test: T255
     else if (!strcmp(line, "NOSAVE"))
         gba_no_save = true;
     else if (!strncmp(line, "GBAPLAY ", 8)) {         // GBAPLAY <frames> <path>

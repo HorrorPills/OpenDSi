@@ -112,7 +112,7 @@ GBA_NWS(sub_flags) static inline u32 sub_flags(u32 a, u32 b)          // NZCV of
            | ((((a ^ b) & (a ^ r)) >> 3) & 0x10000000u);
 }
 
-static inline u32 add_flags(u32 a, u32 b)          // NZCV of a + b
+static inline __attribute__((always_inline)) u32 add_flags(u32 a, u32 b)          // NZCV of a + b
 {
     u32 r = a + b;
     return (r & 0x80000000u) | (r == 0 ? 0x40000000u : 0) | (r < a ? 0x20000000u : 0)
@@ -459,6 +459,88 @@ GBA_M4AMIX u32 gba_m4a_fast(gba_t *g, u32 pc, int at, u32 avail, u32 left, u32 *
     *n_out = n;
     *x_out = c - n;
     return exit_pc;
+}
+// T270: gba_m4a_fast for a sample page that is there in part: it stops at the end of the pieces. A copy: the other one keeps its size (NWRAM).
+__attribute__((noinline, target("arm"), optimize("Os"), section(".latez"))) static u32 gba_m4a_part(gba_t *g, u32 pc, int at, u32 avail, u32 left, u32 *n_out, u32 *x_out)
+{
+    *n_out = 0;
+    *x_out = 0;
+    bool at_o = at == 1;
+    u32 o = at_o ? pc : pc - 8;
+    u32 r0 = g->r[0], r1 = g->r[1], r3 = g->r[3], r4 = g->r[4], r5 = g->r[5], r8 = g->r[8], r9 = g->r[9];
+    if ((r3 >> 25) != 4 || (s32)r0 != (s8)r0 || (s32)(r0 + r1) != (s8)(r0 + r1) || r9 >= 0x00800000u
+        || r4 >= 0x3F800000u || (r3 & 0xFFFF) >= 0x10000 - M4A2_MARGIN || left <= 64)
+        return pc;
+    u32 buf = r5 & 0x3FFFFFFF, boff = buf & 0x7FFF, code = o & 0x7FFF;
+    u32 span = (r8 & ~3u) + 0x634 + 4;
+    const u32 reg = buf >> 24;                          // T206: a buffer in EWRAM too, in one 32 KB window (Pokemon Pinball RZ: 1,150 refusals per frame)
+    if ((reg != 3 && reg != 2) || (buf & 3) || (at_o && r5 != buf) || (s32)r8 <= 0 || r8 > 0x4000 || boff + span > 0x8000
+        || (reg == 3 && boff < code + M4A_WORDS * 4 && code < boff + span))
+        return pc;
+    u32 po = r3 & 0x01FF0000;                           // page_for, inline (no main-RAM call)
+    const u8 *page = po + 0x10000 > g->rom_size ? NULL : g->rom ? g->rom + po : g->rom_pages[po >> 16];
+    u32 pend = (r3 | 0xFFFFu) + 1;
+    if (!page && (po + 0x10000 > g->rom_size || !(page = gba_rom_part(g, r3, &pend)))) return pc;
+    u32 f = g->ts32[3], refill = g->tn32[3] + g->ts32[3];
+    u8 *ram = reg == 3 ? g->iwram : g->ewram + (buf & 0x38000);
+    u32 ldr = f + g->tn32[reg] + 1, str = f + g->tn32[reg], ldrsb = f + g->tn16[8] + 1;
+    u32 worst = 32 * f + 12 + 2 * ldrsb + 2 * str + 2 * ldr + 3 * refill;
+    u32 lim = avail > worst ? avail - worst : 0;
+    if (lim > left - 64) lim = left - 64;
+    if (lim > 0x7000) lim = 0x7000;
+    u32 cnt = 0;
+    u32 r6 = g->r[6], r7 = g->r[7];
+    if (at_o) {
+        if (lim <= 2 * ldr) return pc;
+        cnt = CNT(2, 2 * ldr);
+    }
+    const u32 lim_cnt = lim << 16;
+    if (cnt >= lim_cnt) return pc;
+    gba_rmark_host(g->ewram, ram + boff, span);
+    if (at_o) {
+        r6 = *(const u32 *)&ram[boff & 0x7FFC];
+        r7 = *(const u32 *)&ram[(boff + 0x630) & 0x7FFC];
+    }
+    const u32 pass_beq = CNT(0, refill), pass_end = CNT(3, 3 * f + refill);
+    const u32 pass_one = CNT(8, 3 * f + 3 * f + ldrsb + f), pass_two = CNT(8, 3 * f + 2 * f + ldrsb + ldrsb + f);
+    const u32 pass_n = CNT(2, 2 * f), pass_back = CNT(0, refill);
+    const u32 pass_out = CNT(4, 2 * str + 2 * f), pass_o = CNT(2, refill + 2 * ldr);
+    const u32 pa = CNT(11, 11 * f + 3);                 // mul .. beq, MULs at m = 1
+    m4a2_t s = {
+        r0, r1, r3, r9, r6, r7, r5, g->r[10], g->r[11], (u32)(uintptr_t)page - (r3 & 0xFFFF0000u), lim_cnt - cnt, r4,
+        g->r[2], r8, g->r[12], g->r[14], (u32)(uintptr_t)ram,
+        pa + pass_beq + pass_n + pass_back, pa + pass_one + pass_n + pass_back, pa + pass_two + pass_n + pass_back,
+        pa + pass_end, pass_out + pass_o - pass_back, pass_out - pass_back, 0, pend,
+    };
+    u32 rc = m4a_core2(&s);
+    u32 ncnt = lim_cnt - s.rem;
+    bool moved = ncnt != cnt;
+    u32 exit_pc = o + 8;
+    int fk = FL_ENTRY;
+    bool after_load = at_o;
+    if (rc == 1) { fk = FL_END; exit_pc = o - END_OFF; after_load = false; }
+    else if (rc == 2) { fk = FL_OUTER; exit_pc = o + M4A_WORDS * 4; after_load = false; }
+    else if (moved) { fk = (s.dst >> 30) ? FL_LOOP : FL_OUTER; after_load = !(s.dst >> 30); }
+    else if (!at_o) return pc;                          // nothing ran (marks: conservative, harmless)
+    u32 n = ncnt & 0xFFFF, c = ncnt >> 16;
+    if (!n) return pc;
+    g->mem_writes += 2 * s.iters;
+    g->r[0] = s.r0; g->r[1] = s.r1; g->r[2] = s.count; g->r[3] = s.ptr; g->r[5] = s.dst;
+    g->r[6] = s.accr; g->r[7] = s.accl; g->r[8] = s.outer; g->r[9] = s.pos; g->r[12] = s.ip; g->r[14] = s.lr;
+    u32 flags = g->nzcv;
+    if (fk == FL_LOOP) flags = add_flags(s.dst - 0x40000000u, 0x40000000u);
+    else if (fk == FL_OUTER) flags = sub_flags(s.outer + 4, 4);
+    else if (fk == FL_END) flags = sub_flags(s.count + s.lr, s.lr);
+    g->nzcv = (g->nzcv & 0x0FFFFFFFu) | (flags & 0xF0000000u);
+    *n_out = n;
+    *x_out = c - n;
+    return exit_pc;
+}
+// The mixer from the translator: the page of its samples is whole (nearly always), or there in part.
+__attribute__((noinline, long_call, target("arm"), section(".latez"))) u32 gba_m4a_any(gba_t *g, u32 pc, int at, u32 avail, u32 left, u32 *n_out, u32 *x_out)
+{
+    u32 a = g->r[3];
+    return (a >> 25) != 4 || g->rom || g->rom_pages[(a & 0x01FFFFFF) >> 16] ? gba_m4a_fast(g, pc, at, avail, left, n_out, x_out) : gba_m4a_part(g, pc, at, avail, left, n_out, x_out);
 }
 #endif
 

@@ -267,8 +267,8 @@ _Static_assert(offsetof(gba_t, vram) >= 4096 && offsetof(gba_t, vram) < 8192 && 
 #define NOMAP 0xFF
 #define AMAX 64                        // GBA instructions per block (v43 A/B: 128 made Unbound slower)
 #define A_ARENA_WORDS (512 * 1024)     // 2 MB: timing code + budget checks made blocks bigger (1 MB: 2,345 evictions on Lazarus)
-#define A_HASH_BITS 13                  // 8K blocks (2K: collisions -> 102k retranslations)
-#define A_OV 1024u                      // T251: entries behind them for keys whose 2-way set is full (ov_get)
+#define A_HASH_BITS 14                  // T258: 16K blocks (8K: the preparation of the list left out 5 % of the blocks, both ways of their set were taken); before: 8K (2K: collisions -> 102k retranslations)
+#define A_OV 2048u                      // T251: entries behind them for keys whose 2-way set is full (ov_get)
 #define A_N ((1u << A_HASH_BITS) + A_OV)
 // XL_PROF: per-run timing and exit histogram (costs ~150 cycles per run; off).
 #ifndef XL_THUMB_STRAIGHT
@@ -381,6 +381,13 @@ static u32 aused;
 #define BLOCK_MAX_WORDS 1300             // largest block incl. literals and source copy
 static u32 ring_lo, evict_pos;
 static ablock_t *atab GBA_DTCMB;
+// T263: per entry of atab where its code starts, in 64-word steps: arena 0.., tier 4000h.., ITCM pool 8000h; FFFFh: look into the entry (RAM code: a saved
+// translation can be put back without a new one). Making room read the whole table before (0.5 MB: half a picture per tier chunk).
+static u16 apos[A_N] __attribute__((section(".bzz,\"aw\",%nobits@")));
+#define AP_BACK (2 * BLOCK_MAX_WORDS)
+#define AP_LO(p, base, off) ((off) + ((u32)((p) - (base)) > AP_BACK ? ((u32)((p) - (base)) - AP_BACK) >> 6 : 0))
+#define AP_N(p, base, off, lo) ((off) + ((u32)((p) - 1 - (base)) >> 6) - (lo))
+#define AP_OUT(i, lo, n) (apos[i] - (lo) > (n) && apos[i] != 0xFFFF)
 // Saved translations of RAM blocks whose source keeps changing (self-
 // modifying code: Unbound's mixer cycles its loop through a few patch
 // states). On a source mismatch get_block swaps in a saved translation made
@@ -510,8 +517,8 @@ u32 gba_xltiernoadapt GBA_DTCMB;
 #define TIER_RESET_FRAMES 1800          // at most one tier reset per 30 s (else: no more moves until then)
 #define TIER_VEN 128                    // space for the two-word fallback veneers
 u32 gba_astra_off GBA_DTCMB, gba_astra_ven_off GBA_DTCMB;
-#define DT_VEN 64                       // 256 bytes, preserves gba_core alignment
-static u32 ven_target[DT_VEN] __attribute__((section(".sbss.ven_target"), aligned(256)));
+#define DT_VEN 60                       // 256 bytes, preserves gba_core alignment (T270: the last 4: rp_help)
+static u32 ven_target[DT_VEN + 4] __attribute__((section(".sbss.ven_target"), aligned(256)));
 // "Use credit" helpers per K (tseg with add = 0), after the veneer pool, made
 // once at tier_init (they depend on nothing that changes). 7 words, no
 // flags, no stack, K in the code: the call site is one bl (was mov + bl to
@@ -3283,12 +3290,13 @@ u32 xl_mask;   // XLMASK bisect: 1 no ARM, 2 no Thumb, 4 no ROM literal const, 8
 #define XM(b) 0
 #endif
 
+__attribute__((long_call)) const u8 *gba_rom_src(gba_t *g, u32 o, u32 n);   // T271 (gba_run.c)
 static bool rom_word(const gba_t *g, u32 a, u32 *out)
 {
     u32 o = a & 0x01FFFFFF;
     if ((a >> 24) < 8 || (a >> 24) > 0xD || (a & 3) || o + 4 > g->rom_size) return false;
     const u8 *p = g->rom ? g->rom + o : (g->rom_pages[o >> 16] ? g->rom_pages[o >> 16] + (o & 0xFFFF) : NULL);
-    if (!p) return false;
+    if (!p && !(p = gba_rom_src((gba_t *)g, o, 4))) return false;
     *out = *(const u32 *)p;
     return true;
 }
@@ -5214,23 +5222,32 @@ static const u8 *rom_span(const gba_t *g, u32 pc, u32 bytes)
     if (g->rom) return g->rom + o;
     return (o & 0xFFFF) + bytes <= 0x10000 && g->rom_pages[o >> 16] ? g->rom_pages[o >> 16] + (o & 0xFFFF) : NULL;
 }
+// T271: ROM code that is not in one loaded page: page by page; it stops at a page that is not there. A page that is there in part is as good.
+__attribute__((noinline, long_call, section(".latez"), target("thumb"), optimize("Os"))) static int rom_src(const gba_t *g, u32 pc, void *out, int max, u32 sh)
+{
+    u32 o = pc & 0x01FFFFFF; int n = 0;
+    while (n < max && o < g->rom_size) {
+        u32 b = (u32)(max - n) << sh;
+        if (b > g->rom_size - o) b = g->rom_size - o;
+        if (b > 0x10000 - (o & 0xFFFF)) b = 0x10000 - (o & 0xFFFF);
+        if (!(b >>= sh)) break;
+        const u8 *p = g->rom ? g->rom + o : g->rom_pages[o >> 16] ? g->rom_pages[o >> 16] + (o & 0xFFFF) : gba_rom_src((gba_t *)g, o, b << sh);
+        if (!p) break;
+        memcpy((u8 *)out + ((u32)n << sh), p, b << sh);
+        n += (int)b; o += b << sh;
+    }
+    return n;
+}
 static int rom_thumb(const gba_t *g, u32 pc, u16 *out, int max)
 {
-    int n = 0;
+    __asm__ volatile(".pushsection .text.rom_thumb,1,\"ax\",%progbits\n .space 48\n .popsection");   // (keeps its size)
     const u8 *q = rom_span(g, pc, 2 * (u32)max);
     if (q) {
         const u16 *s = (const u16 *)q;
         if (max == 1) *out = *s; else memcpy(out, s, 2 * (u32)max);
         return max;
     }
-    for (; n < max; n++) {
-        u32 o = (pc + 2 * (u32)n) & 0x01FFFFFF;
-        if (o + 2 > g->rom_size) break;
-        const u8 *p = g->rom ? g->rom + o : (g->rom_pages[o >> 16] ? g->rom_pages[o >> 16] + (o & 0xFFFF) : NULL);
-        if (!p) break;
-        out[n] = *(const u16 *)p;
-    }
-    return n;
+    return rom_src(g, pc, out, max, 1);
 }
 
 #define APRE 16                         // T164: was 8: Motoracer sets the base register 9 words before the middle of its wait loop
@@ -5239,17 +5256,10 @@ static u32 asrc_buf[APRE + AMAX + 2];  // v110: words before the start (ARM poll
 // ARM source from ROM pages (stops at a page that is not loaded).
 static int rom_arm(const gba_t *g, u32 pc, u32 *out, int max)
 {
-    int n = 0;
+    __asm__ volatile(".pushsection .text.rom_arm,1,\"ax\",%progbits\n .space 44\n .popsection");   // (keeps its size)
     const u8 *q = rom_span(g, pc, 4 * (u32)max);
     if (q) { memcpy(out, q, 4 * (u32)max); return max; }
-    for (; n < max; n++) {
-        u32 o = (pc + 4 * (u32)n) & 0x01FFFFFF;
-        if (o + 4 > g->rom_size) break;
-        const u8 *p = g->rom ? g->rom + o : (g->rom_pages[o >> 16] ? g->rom_pages[o >> 16] + (o & 0xFFFF) : NULL);
-        if (!p) break;
-        out[n] = *(const u32 *)p;
-    }
-    return n;
+    return rom_src(g, pc, out, max, 2);
 }
 
 // Records for the block: number of records (0 = first not translatable).
@@ -7880,11 +7890,34 @@ __attribute__((long_call, noinline)) static void rd_drop(const u32 *lo, const u3
         if (rd_list[i].at + LENT_SEQ >= lo && rd_list[i].at < hi) rd_list[i] = rd_list[--rd_n]; else i++;
 }
 
+// T263: a translation, and where its code starts (apos).
+static __attribute__((long_call, noinline, section(".latez"))) bool xtr(gba_t *g, u32 key, ablock_t *b, u32 to_itcm)
+{
+    bool ok = xtranslate(g, key, b, to_itcm);
+    if (ok && b->code && (u32)(b - atab) < A_N) {
+        const u32 *c = b->code;
+        apos[b - atab] = b->nsrc ? 0xFFFF : (u32)(c - arena) < A_ARENA_WORDS ? (u16)((u32)(c - arena) >> 6) : (u32)(c - tier_base) < tier_words ? (u16)(0x4000 + ((u32)(c - tier_base) >> 6)) : 0xFFFF;
+    }
+    return ok;
+}
 // Room for one more block at aused: evict the oldest chunk(s) ahead.
 u32 gba_xlevold;                        // A/B XLEVOLD: ring chunks do not grow to a straddling block's end (before v151i: stale links)
 #if defined(ARM9) && !defined(ODSI_DEV)
 #define gba_xlevold 0
 #endif
+static __attribute__((long_call, noinline, section(".latez"))) const u32 *ring_sweep(const u32 *clo, const u32 *chi)   // the blocks in the chunk go; its end, grown to the end of a block
+{
+    const u32 ql = AP_LO(clo, arena, 0), qn = AP_N(chi + 2 * BLOCK_MAX_WORDS, arena, 0, ql);   // the entry can be behind the start; chi can grow
+    for (u32 i = 0; i < A_N; i++) {
+        if (AP_OUT(i, ql, qn)) continue;
+        const u32 *c = (atab[i].lent && atab[i].lent < atab[i].code) ? atab[i].lent : atab[i].code;   // block start (Thumb: linked entry first; ARM: it is at the end)
+        if (atab[i].code && c < chi && c + atab[i].nwords > clo && c >= arena + ring_lo) {
+            if (c + atab[i].nwords > chi && !gba_xlevold) chi = c + atab[i].nwords;
+            atab[i].code = NULL; atab[i].lent = NULL; atab[i].hits = 0; jita_stats.evicted++;
+        }
+    }
+    return chi;
+}
 static void ensure_room(void)
 {
     while (evict_pos - aused < BLOCK_MAX_WORDS) {
@@ -7902,13 +7935,8 @@ static void ensure_room(void)
             grew = false;
             for (u32 v = 0; v < XV_N; v++)                            // T195: also to the end of a saved translation
                 if (xvar[v].code && xvar[v].code < chi && xvar[v].code + xvar[v].nwords > chi) { chi = xvar[v].code + xvar[v].nwords; grew = true; }
-            for (u32 i = 0; i < A_N; i++) {
-                const u32 *c = (atab[i].lent && atab[i].lent < atab[i].code) ? atab[i].lent : atab[i].code;   // block start (Thumb: linked entry first; ARM: it is at the end)
-                if (atab[i].code && c < chi && c + atab[i].nwords > clo && c >= arena + ring_lo) {
-                    if (c + atab[i].nwords > chi && !gba_xlevold) { chi = c + atab[i].nwords; grew = true; }
-                    atab[i].code = NULL; atab[i].lent = NULL; atab[i].hits = 0; jita_stats.evicted++;
-                }
-            }
+            const u32 *e = ring_sweep(clo, chi);
+            if (e != chi) { chi = e; grew = true; }
         }
         hi = (u32)(chi - arena);
         for (u32 v = 0; v < XV_N; v++)                                // saved translations in the chunk go too
@@ -8032,7 +8060,9 @@ __attribute__((long_call, noinline)) static void tier_room(void)
         if (hi > tier_words) hi = tier_words;
         const u32 *clo = tier_base + lo, *chi = tier_base + hi;
     grow:
-        for (u32 i = 0; i < A_N; i++) {
+        for (u32 i = 0, ql = 0, qn = 0; i < A_N; i++) {
+            if (!i) { ql = AP_LO(clo, tier_base, 0x4000); qn = AP_N(chi + BLOCK_MAX_WORDS, tier_base, 0x4000, ql); }
+            if (AP_OUT(i, ql, qn)) continue;
             ablock_t *t = &atab[i];
             if (!t->code) continue;                              // T195: by address: a block that pool_sample marked for a move (itcm 0) is here too, and stayed in the table
             const u32 *c = (t->lent && t->lent < t->code) ? t->lent : t->code;
@@ -8085,7 +8115,7 @@ __attribute__((long_call, noinline)) static void tier_move(gba_t *g, u32 key, ab
     xl_careful = (key & XL_CAREFUL) != 0;
     u8 ph = g->phase;
     g->phase = GBA_PH_TRANSL;
-    bool ok = xtranslate(g, key & ~XL_CAREFUL, b, pool ? 3 : 1);
+    bool ok = xtr(g, key & ~XL_CAREFUL, b, pool ? 3 : 1);
     g->phase = ph;
     xl_careful = false;
     if (pool) {
@@ -8462,7 +8492,7 @@ PRE_FN static bool pre_make(gba_t *g, u32 key, ablock_t *set, ablock_t *b, u32 r
     memset(b, 0, sizeof(*b));
     b->key = key;
     g->phase = GBA_PH_TRANSL;
-    bool ok = (tier_hits < tier_late && gba_xltier && tier_base && xtranslate(g, key, b, 1)) || xtranslate(g, key, b, false);
+    bool ok = (tier_hits < tier_late && gba_xltier && tier_base && xtr(g, key, b, 1)) || xtr(g, key, b, false);
     g->phase = ph;
     memcpy(g->r, r, sizeof r);
     if (ok && b->code) pre_made++;
@@ -8494,10 +8524,18 @@ PRE_FN static bool pre_ram(gba_t *g, const u32 *o)
 // One block of the list. false: nothing more to do now. Called in a frame callback: a block of the game can be running, so nothing is
 // evicted here: only while the arena was never full, into a free way of the table.
 PRE_FN bool gba_rom_here(gba_t *g, u32 a);
+static __attribute__((long_call, noinline, section(".latez"))) ablock_t *pre_place(ablock_t *set, u32 k)   // pre_way; a full set: a free place in the reserve table (T263, as ov_get)
+{
+    ablock_t *b = pre_way(set, k), *o = &atab[(1u << A_HASH_BITS) + ((((k >> 1) ^ (k >> 10)) << 1) & (A_OV - 2))];
+    if (b || !set[0].code || !set[1].code || set[0].key == k || set[1].key == k) return b;
+    for (u32 i = 0; i < 2; i++) if (o[i].key == k) return o[i].code || o[i].bad ? NULL : &o[i];
+    return !o[0].code ? &o[0] : !o[1].code ? &o[1] : NULL;
+}
+__asm__(".section .late9x,\"ax\",%progbits\n .space 32\n .previous");   // T263: the functions behind keep their address
 PRE_FN bool jita_pre_step(gba_t *g, u32 left)              // left: lines of time
 {
     if (gba_pre_restart) gba_pre_restart = pre_i = prm_i = 0;
-    if (!gba_pre || g->t_epoch != xl_epoch || evict_pos != RING_END || RING_END - aused < A_ARENA_WORDS / 4 || xl_careful) return false;
+    if (!gba_pre || g->t_epoch != xl_epoch || evict_pos != RING_END || RING_END - aused < A_ARENA_WORDS / 8 || xl_careful) return false;
     u32 sig = pre_sig(g) << 28;
     while (prm_i < gba_prm_n) {                              // RAM code first: it gets the tier
         const u32 *o = gba_prm + prm_i;
@@ -8508,7 +8546,7 @@ PRE_FN bool jita_pre_step(gba_t *g, u32 left)              // left: lines of tim
     while (pre_i < gba_pre_n) {
         pre_t p = gba_pre[pre_i++];
         if ((p.r1 ^ sig) >> 28) continue;
-        ablock_t *set = aset(p.k), *b = pre_way(set, p.k);
+        ablock_t *set = aset(p.k), *b = pre_place(set, p.k);
         if (!b) continue;
         if (!gba_rom_here(g, p.k)) { pre_away++; continue; }     // its ROM page is not in memory (9.5 ms)
         pre_make(g, p.k, set, b, p.r0, p.r1);
@@ -8524,8 +8562,8 @@ PRE_FN void jita_pre_log(void)
 __attribute__((section(".late9"), long_call, noinline)) static bool xl_first(gba_t *g, u32 key, ablock_t *b)
 {
     // T178: also RAM code (was: Game Pak only): an overlay's blocks were made twice in the same frame (NFS Underground 2: 102 of 355)
-    bool ok = (tier_hits < tier_late && gba_xltier && tier_base && !(key & XL_CAREFUL) && !b->smc && xtranslate(g, key, b, 1))
-           || xtranslate(g, key & ~XL_CAREFUL, b, false);
+    bool ok = (tier_hits < tier_late && gba_xltier && tier_base && !(key & XL_CAREFUL) && !b->smc && xtr(g, key, b, 1))
+           || xtr(g, key & ~XL_CAREFUL, b, false);
     if (gba_pre && ok && b->code && !(key & XL_CAREFUL) && !b->smc) pre_note(g, key, b);   // T176
     return ok;
 }
@@ -8673,7 +8711,7 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
         arena_reset();
         b = aset(key);
         b->key = key; b->hits = XL_HOT;
-        if (!xtranslate(g, key & ~XL_CAREFUL, b, false)) { b->bad = 1; b->code = NULL; }
+        if (!xtr(g, key & ~XL_CAREFUL, b, false)) { b->bad = 1; b->code = NULL; }
     }
     xl_careful = false;
     if (retry && b->code) b->smc = 0;                            // smc counts real code changes only
@@ -8752,7 +8790,7 @@ __attribute__((optimize("Os"))) GBA_M4AFAST static bool m4a_try(gba_t *g, u32 *p
     if (gba_m4aold || gba_m4a_verify || gba_m4a_c) npc = gba_m4a_run_at(g, *pc, at, avail - used, left - *tn, &hn, &hx);
     else
 #endif
-    npc = gba_m4a_fast(g, *pc, at, avail - used, left - *tn, &hn, &hx);
+    npc = gba_m4a_any(g, *pc, at, avail - used, left - *tn, &hn, &hx);
     if (!hn) return false;
     if (chain == 0) g->xl_hot[xl_slot(key)] = (u8)(xl_tag(key) << 4 | XL_RUN);
     *tn += hn;
@@ -9505,6 +9543,64 @@ bool jita_alloc(void)
     return arena && atab;
 }
 
+// T270: a load from a ROM page that is there in part (no entry in rom_pages). Before: the block was left there and the interpreter went
+// on (Unbound's mixer: 30,000 cycles each time). The "beq miss" of the full load stubs goes to rp_help: it gets the page (gba_rom_give:
+// reads the piece if needed) and returns into the stub behind the test. The fast stub for ROM loads has no address left at that point:
+// while a page in part is in use (gba_xl_part) its first word jumps to the full stub.
+#ifndef XLB_HOST
+#define RP_FN __attribute__((noinline, long_call, section(".latez"), target("thumb"), optimize("Os")))
+#define RP_BSS __attribute__((section(".bzz,\"aw\",%nobits@")))
+extern u32 gba_rom_parts;
+u32 rp_ret[4] RP_BSS;                   // where rp_help returns to: load byte, halfword, word, LDM
+static u32 *rp_ldf[3] RP_BSS, rp_was[3] RP_BSS, rp_to[3] RP_BSS;
+extern const u32 rp_help[];
+__asm__("    .pushsection .latez, \"ax\", %progbits\n    .arm\n    .align 2\n    .global rp_help\n    .type rp_help, %function\nrp_help:\n"
+        "    mov     r0, #0\n    b       1f\n    mov     r0, #1\n    b       1f\n    mov     r0, #2\n    b       1f\n    mov     r0, #3\n"
+        "1:  stmfd   sp!, {r0-r4, r12, lr, pc}\n"     // [0]: k -> the page, [28]: -> the way back
+        "    cmp     r0, #3\n    beq     2f\n"
+        "    ldr     r4, =gba_rpart\n    mov     r1, r11, lsl #7\n    mov     r1, r1, lsr #23\n    and     r2, r1, #7\n    add     r4, r4, r2, lsl #4\n"
+        "    ldmia   r4, {r0, r2, r3, r12}\n"         // page, pieces, reads left, start: the piece is there (nearly always)
+        "    cmp     r0, r1\n    bne     2f\n"
+        "    mov     r1, r11, lsl #16\n    mov     r1, r1, lsr #28\n    mov     r2, r2, lsr r1\n    tst     r2, #1\n    cmpne   r3, #0\n    beq     2f\n"
+        "    ldr     r1, [sp]\n    ldr     r2, =rp_ret\n    sub     r3, r3, #1\n    str     r3, [r4, #8]\n    ldr     r2, [r2, r1, lsl #2]\n"
+        "    str     r12, [sp]\n    str     r2, [sp, #28]\n    ldmfd   sp!, {r0-r4, r12, lr, pc}\n"
+        "2:  ldr     r0, [sp]\n    ldr     r2, [sp, #4]\n    ldr     r12, [sp, #20]\n    cmp     r0, #3\n    movne   r2, #1\n"
+        "    mov     r4, sp\n    bic     sp, sp, #7\n"
+        "    mov     r0, r12\n    mov     r1, r11\n    ldr     r3, =gba_rom_give\n    blx     r3\n"
+        "    mov     sp, r4\n    ldr     r1, [r4]\n    ldr     r2, =rp_ret\n    ldr     r2, [r2, r1, lsl #2]\n"
+        "    str     r0, [r4]\n    str     r2, [r4, #28]\n"
+        "    ldmfd   sp!, {r0-r4, r12, lr, pc}\n    .ltorg\n    .popsection\n");
+_Static_assert(sizeof(gba_rpart_t) == 16, "gba_rpart_t");
+RP_FN void gba_xl_part(bool on)
+{
+    for (int i = 0; i < 3; i++) if (rp_ldf[i]) *rp_ldf[i] = on ? rp_to[i] : rp_was[i];
+    drain_wb();
+}
+__attribute__((noinline, section(".latez"), target("thumb"), optimize("Os"))) static void rp_stubs(void)        // after the stubs were made in ITCM
+{
+    static const u8 am[3] = { 0, 1, 3 };
+    for (int i = 0; i < 3; i++) rp_ldf[i] = NULL;
+    for (int i = 0; i < 4 && !ovf; i++) {
+        u32 *p = i < 3 ? stub_ld[0][am[i]] : rstub_ld[0], *e = i < 3 ? stub_st[0][am[i]] : itcm_base + cn;
+        if (!p) continue;
+        for (u32 *q = p; q + 2 < e; q++) if (q[0] == (0xE5900000 | OFF_PAGES) && q[1] == 0xE3500000 && q[2] >> 24 == 0x0A) {
+            // ldreq pc, [r12, #-..]: through DTCM, no branch out of ITCM (mirror_check: the second image)
+            u32 d = (u32)(uintptr_t)tg - (u32)(uintptr_t)(ven_target + DT_VEN + i);
+            if (d > 4095) break;
+            ven_target[DT_VEN + i] = (u32)(uintptr_t)(rp_help + 2 * i);
+            q[2] = 0x051CF000 | d;
+            rp_ret[i] = (u32)(uintptr_t)(q + 3);
+            break;
+        }
+        u32 *f = i < 3 ? stub_ldf[2][am[i]] : NULL;
+        for (int k = 0; f && k < 16; k++) if (f[k] == 0xE1A0038B) {
+            rp_ldf[i] = f + k; rp_was[i] = f[k]; rp_to[i] = 0xEA000000 | ((u32)(p + 1 - (f + k + 2)) & 0xFFFFFF);
+            break;
+        }
+    }
+    gba_xl_part(gba_rom_parts != 0);
+}
+#endif
 // (Re)emit the memory stubs into ITCM (their costs depend on WAITCNT).
 __attribute__((long_call, noinline)) static void stubs_rebuild(gba_t *g)
 {
@@ -9553,7 +9649,7 @@ __attribute__((long_call, noinline)) static void stubs_rebuild(gba_t *g)
                 tx_itcm ? SO(tx_entry) : 0ul, (unsigned long)cn * 4);
 #undef SO
     }
-    drain_wb();
+    rp_stubs();
     jita_stub_lo = ovf ? 0 : (u32)(uintptr_t)itcm_base; jita_stub_hi = ovf ? 0 : (u32)(uintptr_t)(itcm_base + cn);
 }
 

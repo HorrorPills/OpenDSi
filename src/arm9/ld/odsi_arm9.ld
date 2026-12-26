@@ -226,6 +226,7 @@ SECTIONS
         *source/net.c.o(.text.*) *source/clock.c.o(.text.*)
         *source/main.c.o(.text.*)
         *source/ui.c.o(.text.ui_* .text.bro_* .text.home_*)
+        *(.text.fatInitLookupCache)     /* T270 */
         . = 0x20914;    /* 0x02025434 */
         *(EXCLUDE_FILE(*.itcm* *.twl* *source/ui.c.o *source/upload.c.o *source/update.c.o) .text.*)
         /* .gnu.warning sections are handled specially by elf32.em.  */

@@ -4,6 +4,8 @@
 #define CARD_H
 #include <stdint.h>
 #define CARD_SAVE    0x02F00000u           // save chip image, 512 KB
+#define CARD_SAVE_1M 0x02E80000u           // T269: a 1 MB chip: the image starts here (the last 16 slots of the ROM cache)
+#define CARD_SLOTS_1M (CARD_SLOTS - 16u)
 #define CARD_ENG9    0x02F90000u
 #define CARD_W9      0x02F98000u           // tables of the ARM9 engine, 32 KB (not in the image; the loader clears them)
 #define CARD_ENG7    0x03700000u           // runs here: new shared WRAM, bank C0, seen by the ARM7 only. In main RAM each wake-up of the ARM7 took RAM time from the ARM9.
@@ -27,7 +29,7 @@ typedef struct {
     volatile uint32_t sv_width, sv_page, sv_cmds, sv_flush, vbl7, shot, p3[2];     // ARM7: what the save chip emulation saw (log, tests)
     uint32_t k9, k9_off, k9_size, k9_n, k7, k7_off, k7_size, kslots;         // the loader writes: the patched program, kept for the game's own soft reset (address, ROM offset, size in the ROM, real size), and the slots it takes from 02800000h on
     cardext_t sav[64], rom[CARD_EXT_MAX];
-    uint32_t log_exts, box, pad[6]; cardext_t log[8];                       // the loader writes: the player's run is recorded into this file (0: no record)
+    uint32_t log_exts, box, sv_at, sv_mask, slots, pad[3]; cardext_t log[8];                       // the loader writes: the player's run is recorded into this file (0: no record)
     volatile uint32_t fin, p4[7];                                            // ARM7 writes: how many sectors of the request before "cur" were read
 } cardsh_t;
 // The note about a crash or a freeze of the game (T253): one sector of /OpenDSi/logs/NDSBOX.BIN (SH->box: its place on the card, 0: none). The loader fills it, the ARM7

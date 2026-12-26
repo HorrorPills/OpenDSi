@@ -566,7 +566,9 @@ GBA_NWTAIL GBA_ARMFN __attribute__((noinline)) u32 gba_xl_swiwait(gba_t *g, u32 
         g->r[3] = q;
         g->r[0] = (s32)sg < 0 ? 0u - q : q;
         g->r[1] = (s32)sa < 0 ? 0u - a : a;
-        g->r[2] = 0xEF060000;
+#ifdef ARM9
+        __asm__ volatile("nop\n nop\n nop\n nop");          // T266: the size of T264: the code behind it stays
+#endif
         GBA_CYC(g, 40);
         g->bios_last = 0xE3A02004;
         npc = g->r[15] = pc + 2;

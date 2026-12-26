@@ -2,6 +2,7 @@
 // Runs the clean-room GBA core (interpreter) for N frames. Shows frames on
 // the top screen, logs progress to TRAP.LOG, and keeps the watchdog and the
 // Wi-Fi link alive. This is a diagnostic run, not full-speed play.
+#include <fat.h>
 #include <nds.h>
 #include <stdio.h>
 #include <fcntl.h>
@@ -172,12 +173,16 @@ __attribute__((noinline)) static u8 *rom_reserve(void)
     return got;
 }
 
-static u8 *page_miss_body(void *ctx, u32 page);
-static void page_miss_aux(void *a) { cb_args_t *c = a; c->ret = page_miss_body(c->ctx, c->arg); }
-static u8 *page_miss(void *ctx, u32 page)
+#define PAGE_FN __attribute__((noinline, long_call, section(".latez"), target("thumb"), optimize("Os")))
+PAGE_FN static u8 *page_miss_body(void *ctx, u32 o);
+static void page_miss_aux(void *a) {
+    __asm__ volatile(".pushsection .text.page_miss_aux,1,\"ax\",%progbits\n .space 340\n .popsection");   // (keeps its size)
+    cb_args_t *c = a; c->ret = page_miss_body(c->ctx, c->arg); }
+static u8 *page_miss(void *ctx, u32 o)
 {
-    ON_AUX(page_miss, ctx, page, u8 *);
-    return page_miss_body(ctx, page);
+    __asm__ volatile(".pushsection .text.page_miss,1,\"ax\",%progbits\n .space 340\n .popsection");   // (keeps its size)
+    ON_AUX(page_miss, ctx, o, u8 *);
+    return page_miss_body(ctx, o);
 }
 
 // T151: ROMs larger than the cache (8 MB): a new 64 KB page costs 9.5 ms on the DSi (DSi logs: 30-66 pages in the first 300 frames after
@@ -188,11 +193,14 @@ bool gba_xllist_off;                                    // autorun XLLIST OFF
 static u8 pf_new[256];                                  // slot: read ahead, not used yet (2: a page of the list, T188)
 // T188: the ROM pages a game used are kept with its block list (ROMs over 8 MB): the next start reads these first. A session uses
 // 30-60 pages, the cache has 128 or more: no SD stall (9.5 ms) in scenes seen before.
-#define PG_AT (16 + 12 * GBA_PRE_MAX + 4 * GBA_PRM_MAX) // in the list file, after the RAM records: magic, 512 bits
+static u16 pf_have[256] __attribute__((section(".bzz,\"aw\",%nobits@")));   // T270: slot: pieces of 4 KB there (0xFFFF: the whole page)
+static u32 pf_in[8] __attribute__((section(".bzz,\"aw\",%nobits@"))); u32 gba_rom_parts __attribute__((section(".bzz,\"aw\",%nobits@")));
+__attribute__((long_call)) void gba_xl_part(bool on);
+#define PG_AT (16 + 12 * GBA_PRE_LOW + 4 * GBA_PRM_MAX) // in the list file, after the RAM records: magic, 512 bits
 #define PG_MAGIC 0x31474150u
 static struct { u32 magic; u8 use[64]; } pg; static bool pg_new;
 static u32 pre_id;
-static void pg_mark(u32 p) { u8 b = (u8)(1u << (p & 7)); if (!(pg.use[(p >> 3) & 63] & b)) { pg.use[(p >> 3) & 63] |= b; pg_new = true; } }
+static inline __attribute__((always_inline)) void pg_mark(u32 p) { u8 b = (u8)(1u << (p & 7)); if (!(pg.use[(p >> 3) & 63] & b)) { pg.use[(p >> 3) & 63] |= b; pg_new = true; } }
 __attribute__((long_call, noinline, section(".late9x"), target("thumb"), optimize("Os"))) static void pre_name(char *nm, size_t n, const u8 *page0, const char *path, u32 size)
 {
     const char *b = strrchr(path, '/');
@@ -246,69 +254,138 @@ __attribute__((long_call, noinline, section(".late9x"), target("thumb"), optimiz
     tm_fs_busy = false;
     TRAPLOG("GBA_ROMPRE", "pages=%lu known=%lu ms=%lu", (unsigned long)(got / PAGE), (unsigned long)known, (unsigned long)(tm_ms() - t));
 }
-#define PF_CHUNK 8192u
-#define PF_LINES 48                                     // screen lines a chunk may take (8 KB: about 1.2 ms, 19 lines)
-static void rom_ahead(run_t *r, u32 size)               // play_frame, before the wait for the VBlank
+// T270: a page that is missing in play is read in pieces of 4 KB: at once only what the read needs, the rest in the idle time of the
+// next pictures (86 games over 10 MB: 1-3 pieces are needed, a scene change can need 28 pages in one picture: 270 ms). Until it is
+// whole it has no entry in rom_pages: all reads come to page_miss_body (or gba_rpart in gba_mem.c); after PF_READS of them the rest is read.
+#define PIECE 4096u
+#define PF_READS 4096u
+#define PF_LINES 48                                     // screen lines two pieces may take (8 KB: about 1.2 ms, 19 lines)
+PAGE_FN static void pf_mark(run_t *r, int s)            // pages in part and in use: while there is one, translated code takes the longer way for ROM loads
 {
-    if (r->slots > (int)sizeof(pf_new) || !r->pf_next) return;
-    for (;;) {
-        u32 left = (192u + 263u - REG_VCOUNT) % 263u;
-        if (left < PF_LINES || gbav_vblanks != r->last_vbl) return;
-        if (r->pf_s < 0) {                              // the next page not read yet: up to 4 ahead
+    bool now = r->slot_page[s] >= 0 && !pf_new[s] && pf_have[s] != 0xFFFF;
+    if (now == (bool)(pf_in[s >> 5] >> (s & 31) & 1)) return;
+    pf_in[s >> 5] ^= 1u << (s & 31);
+    gba_rom_parts += now ? 1u : ~0u;
+    if (gba_rom_parts == (now ? 1u : 0u)) gba_xl_part(now);
+}
+PAGE_FN static bool pf_read(run_t *r, int s, u32 want)  // pieces of the page of slot s
+{
+    u8 *dst = r->cache + (u32)s * PAGE; u32 at = (u32)r->slot_page[s] * PAGE; bool ok = true;
+    tm_fs_busy = true;
+    for (u32 i = 0, e; i < 16; i = e) {
+        e = i + 1;
+        if (!(want >> i & 1)) continue;
+        while (e < 16 && (want >> e & 1)) e++;
+        u32 n = (e - i) * PIECE, a = at + i * PIECE;
+        fseek(r->f, (long)a, SEEK_SET);
+        size_t m = fread(dst + i * PIECE, 1, n, r->f);
+        if (m < n) { memset(dst + i * PIECE + m, 0xFF, n - m); if (a + m < r->g->rom_size) ok = false; }
+    }
+    tm_fs_busy = false;
+    pf_have[s] |= (u16)want;
+    gba_rpart_t *q = &gba_rpart[r->slot_page[s] & 7];
+    if (q->p == dst) { q->have = pf_have[s]; if (q->have == 0xFFFF) { q->p = NULL; q->left = 0; } }
+    if (pf_have[s] == 0xFFFF && !pf_new[s]) r->g->rom_pages[r->slot_page[s]] = dst;      // whole and in use
+    pf_mark(r, s);
+    return ok;
+}
+PAGE_FN static void pf_reset(run_t *r, const char *path) // start of a run: no page
+{
+    // Where the parts of the file are on the card: a seek does not read the FAT from the start of the file any more (4 KB: 1.4 -> 1.1 ms
+    // on the DSi; much more with small clusters). A table without room would stay attached and be wrong: then the file is opened again.
+    fseek(r->f, 0, SEEK_END);
+    if (ftell(r->f) > 8 << 20) {
+        tm_fs_busy = true;
+        if (fatInitLookupCacheFile(r->f, 65536 + 16) > 0) { fclose(r->f); r->f = fopen(path, "rb"); }
+        tm_fs_busy = false;
+    }
+    for (int i = 0; i < r->slots; i++) r->slot_page[i] = -1;
+    memset(pf_have, 0xFF, sizeof pf_have); memset(gba_rpart, 0, sizeof gba_rpart); memset(pf_in, 0, sizeof pf_in);
+    gba_rom_parts = 0; gba_xl_part(false);
+}
+PAGE_FN static void pf_take(run_t *r, int s, u32 page)  // slot s for another page, nothing read yet
+{
+    if (r->slot_page[s] >= 0) {
+        gba_rpart_t *q = &gba_rpart[r->slot_page[s] & 7];
+        if (q->p == r->cache + (u32)s * PAGE) { q->p = NULL; q->left = 0; }
+        r->g->rom_pages[r->slot_page[s]] = NULL;
+    }
+    if (r->pf_s == s) r->pf_s = -1;
+    r->slot_page[s] = -1; pf_mark(r, s);
+    r->slot_page[s] = (int)page; pf_have[s] = 0; pf_new[s] = 1;             // (in use: the caller)
+}
+static u8 pf_age __attribute__((section(".bzz,\"aw\",%nobits@")));   // T271: pictures without a piece while a page in part is in use
+PAGE_FN static bool pf_step(run_t *r, u32 size)         // the next two pieces; false: nothing to do
+{
+    pf_age = 0;
+    int s = r->pf_s;
+    if (s < 0 || pf_have[s] == 0xFFFF) {                // a page in part, first one in use
+        s = -1;
+        for (int i = 0; i < r->slots; i++) if (r->slot_page[i] >= 0 && pf_have[i] != 0xFFFF && (s < 0 || (pf_new[s] && !pf_new[i]))) s = i;
+        if (s < 0) {                                    // the next page not read yet: up to 4 ahead
             u32 p = r->pf_next, e = p + 4;
             while (p < e && p * PAGE < size && pf_find(r, p) >= 0) p++;
-            if (p >= e || (p + 1) * PAGE > size) { r->pf_next = 0; return; }
-            int s = pf_slot(r, r->pf_next);
-            if (s < 0) { r->pf_next = 0; return; }
-            r->slot_page[s] = -1; pf_new[s] = 0;        // (it was not in rom_pages)
-            r->pf_s = s; r->pf_p = p; r->pf_off = 0;
+            if (p >= e || (p + 1) * PAGE > size || (s = pf_slot(r, r->pf_next)) < 0) return false;
+            pf_take(r, s, p); r->pf_pages++;
         }
-        tm_fs_busy = true;
-        fseek(r->f, (long)(r->pf_p * PAGE + r->pf_off), SEEK_SET);
-        size_t n = fread(r->cache + (u32)r->pf_s * PAGE + r->pf_off, 1, PF_CHUNK, r->f);
-        tm_fs_busy = false;
-        r->pf_chunks++;
-        if (n != PF_CHUNK) { r->pf_s = -1; r->pf_next = 0; return; }
-        if ((r->pf_off += PF_CHUNK) < PAGE) continue;
-        if (pf_find(r, r->pf_p) < 0) { r->slot_page[r->pf_s] = (int)r->pf_p; pf_new[r->pf_s] = 1; r->pf_pages++; }
-        r->pf_s = -1;
+        r->pf_s = s;
+    }
+    u32 i = 0; while (pf_have[s] >> i & 1) i++;
+    r->pf_chunks++;
+    return pf_read(r, s, (i < 15 ? 3u << i : 1u << i) & ~(u32)pf_have[s]);
+}
+PAGE_FN static bool pf_more(run_t *r, u32 size) { return pf_step(r, size); }   // (in the idle time)
+PAGE_FN static void pf_busy(run_t *r)                   // each picture while a page in part is in use: no idle time for 8 pictures: two pieces now, then every 4 pictures
+{
+    if (++pf_age < 8) return;
+    if (r->pf_s >= 0 && pf_new[r->pf_s]) r->pf_s = -1;  // the page in use first
+    pf_step(r, r->rom_bytes);
+    pf_age = 4;
+}
+static void rom_ahead(run_t *r, u32 size)               // play_frame, before the wait for the VBlank
+{
+    if (r->slots > (int)sizeof(pf_new)) return;
+    while (r->pf_next) {
+        u32 left = (192u + 263u - REG_VCOUNT) % 263u;
+        if (left < PF_LINES || gbav_vblanks != r->last_vbl) return;
+        if (!pf_more(r, size)) r->pf_next = 0;
     }
 }
 
-static u8 *page_miss_body(void *ctx, u32 page)
+PAGE_FN static u8 *page_miss_body(void *ctx, u32 o)     // gba_rom_n bytes from o on are needed (in one page). Result: the start of the page
 {
     run_t *r = ctx;
+    u32 page = o >> 16, m = (2u << (((o & 0xFFFF) + gba_rom_n - 1) >> 12)) - (1u << (o >> 12 & 15));
     r->pf_next = page + 1;                              // T151: the idle time reads on from here
     pg_mark(page);
     int s = pf_find(r, page);
-    if (s >= 0) {                                       // read before (rom_preload, rom_ahead): only map it
+    if (s >= 0 && pf_have[s] == 0xFFFF) {               // read before (rom_preload, rom_ahead): only map it
         pf_new[s] = 0; r->pf_hits++;
         return r->g->rom_pages[page] = r->cache + (u32)s * PAGE;
     }
-    s = pf_slot(r, ~0u);
-    if (s < 0) {                                        // all in use: the oldest
-        s = r->hand;
-        r->hand = (r->hand + 1) % r->slots;
+    if (s < 0) {
+        s = pf_slot(r, ~0u);
+        if (s < 0) {                                    // all in use: the oldest
+            s = r->hand;
+            r->hand = (r->hand + 1) % r->slots;
+        }
+        pf_take(r, s, page); r->misses++;
     }
-    if (r->pf_s == s) r->pf_s = -1;                     // a page half read there: given up
     pf_new[s] = 0;
-    if (r->slot_page[s] >= 0)
-        r->g->rom_pages[r->slot_page[s]] = NULL;
     u8 *dst = r->cache + (u32)s * PAGE;
-    u32 t = tm_ms();
-    u8 ph_in = r->g->phase;
-    r->g->phase = GBA_PH_SD;
-    tm_fs_busy = true;
-    fseek(r->f, (long)page * PAGE, SEEK_SET);
-    size_t n = fread(dst, 1, PAGE, r->f);
-    tm_fs_busy = false;
-    if (n < PAGE)
-        memset(dst + n, 0xFF, PAGE - n);
-    r->miss_ms += tm_ms() - t;
-    r->g->phase = ph_in;
-    r->slot_page[s] = (int)page;
-    r->g->rom_pages[page] = dst;
-    r->misses++;
+    gba_rpart_t *q = &gba_rpart[page & 7];
+    if (q->p != dst) { q->p = dst; q->page = page; q->have = pf_have[s]; q->left = PF_READS + 1; }
+    if (!page || !q->left) m = 0xFFFF;
+    else q->left--;
+    if (m &= ~(u32)pf_have[s]) {
+        u32 t = tm_ms();
+        u8 ph_in = r->g->phase;
+        r->g->phase = GBA_PH_SD;
+        pf_read(r, s, m);
+        r->miss_ms += tm_ms() - t;
+        r->g->phase = ph_in;
+    }
+    pf_mark(r, s);
     return dst;
 }
 
@@ -372,7 +449,7 @@ static bool save_replace(run_t *r)
 // Read the save into SRAM (the caller filled it with 0xFF). A shorter file
 // (512-byte EEPROM, other tools) fills the start; a longer one gives its start.
 // Returns the bytes read.
-static size_t save_load(run_t *r)
+__attribute__((noinline, section(".latez"))) static size_t save_load(run_t *r)
 {
     FILE *f = fopen(r->save_path, "rb");
     if (!f) {                                           // stopped inside save_replace: recover
@@ -394,6 +471,15 @@ static size_t save_load(run_t *r)
     size_t got = fread(r->g->sram, 1, r->save_bytes, f);
     fclose(f);
     return got;
+}
+
+// T255: no save here: the one in the folder "saves" (nds_loader.c)
+bool save_adopt(const char *sav);
+__attribute__((noinline, section(".latez"))) static size_t save_first(run_t *r)
+{
+    size_t got = save_load(r); u32 i = 0;
+    while (i < r->save_bytes && r->g->sram[i] == 0xFF) i++;
+    return i == r->save_bytes && save_adopt(r->save_path) ? save_load(r) : got;
 }
 
 // T133: a save must not search the game folder. With some hundred games one search takes 0.5 s (DSi, 2026-12-22) and
@@ -538,10 +624,20 @@ typedef struct { u32 k, r0, r1; } pre_t;
 extern pre_t *gba_pre; extern u32 gba_pre_n;
 bool jita_pre_alloc(void); bool jita_pre_add(u32 k, u32 r0, u32 r1); bool jita_pre_step(gba_t *g, u32 left); extern u32 *gba_prm, gba_prm_n; void jita_pre_log(void);
 #define PRE_MAGIC 0x32584C4Fu                           // "OLX2": T180: then the RAM records
-#define PRM_AT (16 + 12 * GBA_PRE_MAX)
-#define PRE_KEEP 3072u                                  // blocks kept when the list is nearly full
+#define PRM_AT (16 + 12 * GBA_PRE_LOW)
+#define PRX_AT (PG_AT + 80)                             // T256: blocks from GBA_PRE_LOW on (25 s of a fight in a large romhack: 3,400 blocks)
+#define PRE_CORE 3072u                                  // T263: these are the first ones (the core code of a game: learned first, used everywhere)
+#define PRE_KEEP 8448u                                  // blocks kept when the list is nearly full
 static int pre_fd = -1;
 static u32 pre_saved, prm_saved, pre_frame;
+static u8 *page_miss(void *ctx, u32 o);
+PAGE_FN const u8 *gba_rom_src(gba_t *g, u32 o, u32 n)    // T271: n bytes of code (one page) from a page in use that is there in part; NULL: no such page
+{
+    int s;
+    if (!gba_rom_parts || (s = pf_find(g->ctx, o >> 16)) < 0 || pf_new[s]) return NULL;
+    gba_rom_n = n;
+    return page_miss(g->ctx, o) + (o & 0xFFFF);
+}
 PRE_FN bool gba_rom_here(gba_t *g, u32 a)
 {
     // T180: a page that was read but not used yet is mapped here (as page_miss_body): the translator reads mapped pages only (Mario
@@ -550,13 +646,21 @@ PRE_FN bool gba_rom_here(gba_t *g, u32 a)
     for (u32 p = (a & 0x1FFFFFF) / PAGE, e = ((a & 0x1FFFFFF) + 512) / PAGE; p <= e && p * PAGE < g->rom_size; p++) {
         if (g->rom_pages[p]) continue;
         int s = pf_find(r, p);
-        if (s < 0) return false;
+        if (s < 0 || pf_have[s] != 0xFFFF) return false;
         pf_new[s] = 0; r->pf_hits++; pg_mark(p);
         g->rom_pages[p] = r->cache + (u32)s * PAGE;
     }
     return true;
 }
 PRE_FN static bool pre_put(u32 off, const void *p, u32 n) { return lseek(pre_fd, (off_t)off, SEEK_SET) == (off_t)off && write(pre_fd, p, n) == (ssize_t)n; }
+static u32 blk_at(u32 i) { return i < GBA_PRE_LOW ? 16 + 12 * i : PRX_AT + 12 * (i - GBA_PRE_LOW); }
+PRE_FN static bool blk_put(u32 i, u32 n)                // blocks i.. of the list into the file
+{
+    u32 a = i < GBA_PRE_LOW ? GBA_PRE_LOW - i : 0;
+    if (a > n) a = n;
+    return (!a || pre_put(blk_at(i), gba_pre + i, 12 * a)) && (a == n || pre_put(blk_at(i + a), gba_pre + i + a, 12 * (n - a)));
+}
+__asm__(".section .late9x,\"ax\",%progbits\n .space 672\n .previous");   // T258: the data behind keeps its address
 PRE_FN static void pg_write(void)
 {
     if (!pg_new) return;
@@ -572,13 +676,13 @@ PRE_FN static bool pre_write(u32 max)      // up to max new entries, then the he
     u32 h[4] = { PRE_MAGIC, pre_id, pre_saved + n, prm_saved + m };
     tm_fs_busy = true;
     pg_write();
-    bool ok = pre_put(16 + 12 * pre_saved, gba_pre + pre_saved, 12 * n) && (!m || pre_put(PRM_AT + 4 * prm_saved, gba_prm + prm_saved, 4 * m)) && pre_put(0, h, 16);
+    bool ok = blk_put(pre_saved, n) && (!m || pre_put(PRM_AT + 4 * prm_saved, gba_prm + prm_saved, 4 * m)) && pre_put(0, h, 16);
     fsync(pre_fd);
     tm_fs_busy = false;
     if (ok) { pre_saved += n; prm_saved += m; } else { close(pre_fd); pre_fd = -1; }
     return ok;
 }
-PRE_FN static void pre_open(run_t *r, const char *path, u32 size)
+__attribute__((long_call, noinline, section(".latez"), target("thumb"), optimize("Os"))) static void pre_open(run_t *r, const char *path, u32 size)
 {
     gba_t *g = r->g; char nm[40]; u32 h[4] = { 0 };
     pre_fd = -1; pre_saved = prm_saved = pre_frame = 0; gba_pre = NULL;
@@ -590,10 +694,13 @@ PRE_FN static void pre_open(run_t *r, const char *path, u32 size)
     u32 n = 0; bool again = false;
     if (pre_fd >= 0 && read(pre_fd, h, 16) == 16 && h[0] == PRE_MAGIC && h[1] == pre_id && h[2] <= GBA_PRE_MAX) {
         n = h[2];
-        u32 skip = n > GBA_PRE_MAX * 3 / 4 ? n - PRE_KEEP : 0; pre_t e[42];
-        lseek(pre_fd, 16 + 12 * skip, SEEK_SET);
-        for (u32 i = skip; i < n; ) {
+        u32 skip = n > GBA_PRE_MAX * 7 / 8 ? n - PRE_KEEP : 0; pre_t e[42];
+        for (u32 i = 0, go = 1; i < n; go = 0) {
+            if (skip && i == PRE_CORE) { i += skip; skip = 0; go = 1; }
             u32 c = n - i < 42 ? n - i : 42;
+            if (skip && c > PRE_CORE - i) c = PRE_CORE - i;
+            if (i < GBA_PRE_LOW && c > GBA_PRE_LOW - i) c = GBA_PRE_LOW - i;
+            if (go || i == GBA_PRE_LOW) lseek(pre_fd, blk_at(i), SEEK_SET);
             if (read(pre_fd, e, 12 * c) != (int)(12 * c)) break;
             for (u32 j = 0; j < c; j++) jita_pre_add(e[j].k, e[j].r0, e[j].r1);
             i += c;
@@ -608,11 +715,12 @@ PRE_FN static void pre_open(run_t *r, const char *path, u32 size)
         if (pre_fd >= 0) close(pre_fd);
         mkdir("/OpenDSi/xl", 0777);
         pre_fd = open(nm, O_RDWR | O_CREAT | O_TRUNC, 0666);
-        memset(gba_pre, 0, 12 * GBA_PRE_MAX);
-        if (pre_fd >= 0 && (!pre_put(0, h + 3, 4) || !pre_put(16, gba_pre, 12 * GBA_PRE_MAX) || !pre_put(PRM_AT, memset(gba_prm, 0, 4 * GBA_PRM_MAX), 4 * GBA_PRM_MAX))) { close(pre_fd); pre_fd = -1; }
+        memset(gba_pre, 0, 12 * GBA_PRE_LOW);
+        if (pre_fd >= 0 && (!pre_put(0, h + 3, 4) || !pre_put(16, gba_pre, 12 * GBA_PRE_LOW) || !pre_put(PRM_AT, memset(gba_prm, 0, 4 * GBA_PRM_MAX), 4 * GBA_PRM_MAX))) { close(pre_fd); pre_fd = -1; }
         if (pre_fd >= 0) fsync(pre_fd);
     }
     if (pre_fd >= 0 && size > 8u << 20 && pg.magic != PG_MAGIC) { pg_new = true; pg_write(); fsync(pre_fd); }   // the file grows here, not in play
+    if (pre_fd >= 0 && lseek(pre_fd, 0, SEEK_END) < (off_t)blk_at(GBA_PRE_MAX)) { pre_put(PRX_AT, gba_pre, 12 * (GBA_PRE_MAX - GBA_PRE_LOW)); fsync(pre_fd); }   // T256: the room, once (any content: the header counts)
     tm_fs_busy = false;
     if (!again) pre_saved = gba_pre_n; else if (pre_fd >= 0) pre_write(GBA_PRE_MAX);
     TRAPLOG("GBA_XLLIST", "file=%s ok=%d n=%lu of=%lu ms=%lu", nm, pre_fd >= 0, (unsigned long)gba_pre_n, (unsigned long)n, (unsigned long)(tm_ms() - t));
@@ -677,6 +785,7 @@ static void play_frame(run_t *r, u32 frame)
     (void)frame;
     // T134: frames without the wait only for VBlanks the game missed (and the first fill of the sound buffer). Without this
     // limit a game with a silent or unused channel A never filled the buffer and ran too fast (Lego Island 2: 79 fps).
+    if (gba_rom_parts) pf_busy(r);                      // T271
     u32 missed = gbav_vblanks - r->last_vbl;
     if (missed) {
         r->late++;
@@ -688,6 +797,7 @@ static void play_frame(run_t *r, u32 frame)
         r->refill++;                                    // early, sound buffer low: catch up (no wait)
     } else {
         r->waits++;
+    __asm__ volatile(".pushsection .text.on_frame_body,1,\"ax\",%progbits\n .space 324\n .popsection");   // (keeps its size)
         if (r->rom_bytes) rom_ahead(r, r->rom_bytes);   // T151
         if (gba_pre) pre_idle(r, frame);                // T176
         // T195: a VBlank between the test and the start of the wait was lost: the wait went on to the next one, a whole frame
@@ -1045,7 +1155,7 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
         fclose(r.f);
         return false;
     }
-    for (int i = 0; i < r.slots; i++) r.slot_page[i] = -1;
+    pf_reset(&r, path);
     gba_t *g = r.g;
     g->rom = NULL;
     g->rom_size = size;
@@ -1097,7 +1207,7 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
         bool wp = crash_wd_pause;
         crash_wd_pause = true; crash_main_beat++;
         if (r.save_bytes) { save_journal_replay(g->sram); memset(g->sram, 0xFF, GBA_SRAM_SIZE); }
-        size_t got = r.save_bytes ? save_load(&r) : 0;
+        size_t got = r.save_bytes ? save_first(&r) : 0;
         if (r.save_bytes) save_open(&r);
         crash_wd_pause = wp; crash_main_beat++;
         r.save_crc = odsi_crc32(0, g->sram, r.save_bytes);

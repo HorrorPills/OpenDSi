@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.6
+
+- Fixed DK: King of Swing: stuck world map and incomplete bosses.
+- Fixed wrong colours in The Lord of the Rings: The Fellowship of the Ring and Digimon Battle Spirit 1 and 2.
+- Fixed sleep mode in Yoshi's Island and Dr. Mario.
+- Smoother play in large Game Boy Advance games, with shorter pauses in new scenes.
+- Improved DS saves, with support for 1 MB saves.
+- Existing saves in a "saves" folder are found automatically.
+
 ## 0.5.5
 
 - Crash reports now cover Nintendo DS games.

@@ -182,7 +182,7 @@ typedef struct gba_s {
     // ROM paging (DSi): 64 KB pages. rom_pages[n] points into a cache slot or
     // is NULL; rom_miss() loads the page and returns its pointer.
     u8 *rom_pages[512];
-    u8 *(*rom_miss)(void *ctx, u32 page);
+    u8 *(*rom_miss)(void *ctx, u32 o);      // T270: o: place in the ROM; gba_rom_n bytes from there are needed (all in one page)
     u8 *ewram;             // 256 * 1024 bytes, separate buffer (gba_mem_alloc)
     u8 *iwram;             // 32 * 1024 bytes, separate buffer (gba_mem_alloc)
     u8 io[0x400] __attribute__((aligned(4)));
@@ -399,7 +399,13 @@ void *gba_atan_state(u32 i, u32 *n);
 void gba_rtc_write(gba_t *g, u32 a, u16 v);  // port write (0x080000C4-C9)
 void gba_rtc_patch(gba_t *g, u8 *page0);     // port values into a (re)loaded ROM page 0
 #define GBA_PRM_MAX 12288u                   // T180: words of RAM code records
-#define GBA_PRE_MAX 5440u                    // T176: blocks in the list of a game (xlate.c, gba_run.c)
+#define GBA_PRE_LOW 5440u                    // T256: the first part of the list, before the RAM records in the file
+#define GBA_PRE_MAX 10880u                   // T176: blocks in the list of a game (xlate.c, gba_run.c)
+typedef struct { u32 page, have, left; u8 *p; } gba_rpart_t;
+extern gba_rpart_t gba_rpart[8];             // T270: pages read in part (by page & 7): pieces of 4 KB there, reads left before the rest is read at once
+extern u32 gba_rom_n;
+__attribute__((long_call)) u32 gba_m4a_any(gba_t *g, u32 pc, int at, u32 avail, u32 left, u32 *n, u32 *x);
+const u8 *gba_rom_part(gba_t *g, u32 a, u32 *end);   // T270: the page of a with 1 KB from a on there, read now if needed; *end: the end of what is there
 u8 *gba_rom_page0(gba_t *g);                 // ROM page 0 (loads it)
 u8 *gba_rom_page0_loaded(gba_t *g);          // ROM page 0 if in memory, else NULL
 void gba_bios_init(gba_t *g);
@@ -499,6 +505,10 @@ static inline void gba_fold(gba_t *g)
 #define GBA_CYC(g, n) do { u32 n_ = (n); (g)->cycles += n_; (g)->tick_pending += n_; } while (0)   // n once: it can be a timing call
 
 
+#ifdef ARM9
+__attribute__((long_call))
+#endif
+void gba_frame_cb(gba_t *g);      // T267 (gba_mem.c)
 #define IO16(g, off) (*(u16 *)&(g)->io[(off)])
 
 #endif
