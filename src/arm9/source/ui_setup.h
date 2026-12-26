@@ -135,9 +135,10 @@ void ui_error(const char *title, const char *text, const char *cause)
 {
     setBrightness(3, DARK ? -16 : 16); ui_video(); polled = false; ui_hints = 0;
     top_home();
-    char c[48]; snprintf(c, sizeof(c), "Cause: %.36s", cause);
+    char c[48];
     const char *l[] = { text, c };
-    BOOTLOG("UI", "error=%s cause=%s", title, cause); tm_flush();
+    rep_fail(title, cause, nrec ? recs[0] : "", c);                     // T253: also into CRASH.LOG
+    __asm__ volatile("b 1f\n .space 14\n1:");                    // T253: the code behind keeps its place
     msg_page(title, l, 2); vb_wait(); vb_wait();
     setBrightness(3, 0);
     ask(title, l, 2, "OK", NULL);
@@ -370,6 +371,7 @@ __attribute__((noinline, section(".latez"))) static bool rep_ask(void)
 {
     extern void cfg_save(void);
     static const char *const l[] = { "They help us fix games that crash.", "No files, saves or Wi-Fi data.", "You can turn this off in Settings." };
+    { extern void nds_box_read(void); nds_box_read(); }                // the last DS game
     if (rep_cfg() || !isDSiMode() || !net_ui_state()) return false;
     ui_hints = 0; top_home();
     int a = ask("Send crash reports?", l, 3, "No thanks", "Yes");

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.5
+
+**Crash reports**
+- **Reports for DS games.** In 0.5.4 only GBA games and the menu sent reports. Now a DS game that crashes, freezes or shows two blank screens for 20 seconds gives a report too.
+- A report also comes when a game does not start, or when a GBA game stops with an error.
+- As before: off until you say yes, and never files, saves or Wi-Fi data. Details are in the [manual](https://horrorpills.github.io/OpenDSi/manual.html#reports).
+
+**Nintendo DS**
+- If the SD card gives no answer, OpenDSi reads the data again. Before, the game waited for ever.
+- L + R + START + SELECT now also leaves many frozen games.
+
 ## 0.5.4
 
 **Game Boy Advance**

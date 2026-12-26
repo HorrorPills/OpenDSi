@@ -10,12 +10,32 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "../../common/odsi_shared.h"
 #include "report.h"
 #include "telemetry.h"
 #define COLD __attribute__((noinline, section(".latez")))
 #define MARK ODSI_LOG_DIR "/SENT"                    // how much of CRASH.LOG is done
 #define PART_MAX 8192
 int rep_on __attribute__((section(".bzz")));
+unsigned long rep_gpc __attribute__((section(".bzz"))), rep_ran __attribute__((section(".bzz"))), rep_info __attribute__((section(".bzz")));
+static u32 rep_r[16] __attribute__((section(".bzz")));                  // the GBA game's registers: where it came from (lr) is what finds the cause
+COLD void rep_gba(const u32 *r, u32 pc, u32 frames) { rep_gpc = pc; rep_ran = frames / 60; memcpy(rep_r, r, sizeof(rep_r)); }
+COLD void rep_fail(const char *title, const char *why, const char *path, char *line)
+{
+    snprintf(line, 48, "Cause: %.36s", why);
+    BOOTLOG("UI", "error=%s cause=%s", title, why);
+    if (strncmp(title, "The game ", 9) || !path[0]) { tm_flush(); return; }
+    static const char *const no[] = { "unknown", "save_write_failed", "file_open_failed", "user_stop", "frame_limit" };      // the card or the player, not the game
+    for (unsigned i = 0; i < sizeof(no) / sizeof(*no); i++) if (!strcmp(why, no[i])) { tm_flush(); return; }
+    CRASHLOG("CONTEXT", "build=- ver=%s rom=%s", ODSI_VERSION, path);
+    CRASHLOG("FAIL", "kind=%s why=%.47s gpc=%08lx ran=%lu info=%08lx", rep_ran ? "crash" : "start", why, rep_gpc, rep_ran, rep_info);
+    if (rep_gpc) {
+        char b[16 * 14]; size_t k = 0;
+        for (int i = 0; i < 16; i++) k += (size_t)snprintf(b + k, sizeof(b) - k, "%s%s=%08lx", i ? " " : "", (const char *const[]){ "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr", "r15" }[i], (unsigned long)rep_r[i]);
+        CRASHLOG("REGS", "cpu=GBA %s", b);
+    }
+    rep_gpc = rep_ran = rep_info = 0; tm_flush();
+}
 
 COLD static long log_size(void) { struct stat s; return stat(LOG_CRASH, &s) ? 0 : (long)s.st_size; }
 COLD void rep_done(long end)
@@ -80,6 +100,7 @@ COLD static size_t game(char *o, size_t at, size_t n, const char *path)         
     close(f);
     return at;
 }
+static bool nds __attribute__((section(".bzz")));       // a DS game: its program can be anywhere in its 4 MB
 COLD static size_t words(char *o, size_t at, size_t n, const char *key, const char *p, bool code)   // up to 16 hex words. code: only addresses in the program
 {
     char b[16 * 9 + 1]; size_t k = 0;
@@ -88,7 +109,7 @@ COLD static size_t words(char *o, size_t at, size_t n, const char *key, const ch
         u32 w = strtoul(p, &e, 16);
         if (e != p + 8) break;
         p = e;
-        if (texty(w) || (code && (w - 0x01000000 >= 0x8000 && w - 0x02000000 >= 0x100000 && w - 0x03000000 >= 0x40000))) w = 0;
+        if (texty(w) || (code && (w - 0x01000000 >= 0x8000 && w - 0x02000000 >= (nds ? 0x400000u : 0x100000u) && w - 0x03000000 >= 0x40000))) w = 0;
         k += (size_t)snprintf(b + k, sizeof(b) - k, "%s%08lx", k ? " " : "", (unsigned long)w);
     }
     b[k] = 0;
@@ -96,24 +117,27 @@ COLD static size_t words(char *o, size_t at, size_t n, const char *key, const ch
 }
 COLD static size_t one(char *o, size_t n, char *rec, const char *ver, const char *rom)  // rec: the lines from EXCEPTION or HANG on
 {
-    char a[96], b[40], w[34]; size_t at = 0, k = 0; bool hang = false;
+    char a[96], b[50], w[50]; size_t at = 0, k = 0; bool hang = false, fail = false;
     for (char *l = strtok(rec, "\n"); l; l = strtok(NULL, "\n")) {
         char *t = strchr(l, ' ');
         if (!t) continue;
         t++;
         if (!at) {
-            hang = !strncmp(t, "HANG ", 5);
-            at = put(o, at, n, "ver", ver); at = put(o, at, n, "kind", hang ? "freeze" : "crash");
-            at = game(o, at, n, rom);
+            hang = !strncmp(t, "HANG ", 5); fail = !strncmp(t, "FAIL ", 5);
+            at = put(o, at, n, "ver", ver); at = put(o, at, n, "kind", fail && val(t, "kind", b, 9) ? b : hang ? "freeze" : "crash");
+            at = game(o, at, n, rom); { const char *e = strrchr(rom, '.'); nds = e && !strcasecmp(e, ".nds"); }
             val(t, "cpu", b, sizeof(b)); snprintf(a, sizeof(a), "%s ", b);
             if (val(t, "kind", b, sizeof(b))) { strcat(a, b); strcat(a, " "); }
             val(t, "stage", b, sizeof(b)); strcat(a, b);
-            for (const char *p = a; *p && k < 32; p++) w[k++] = (char)(isalnum((u8)*p) || *p == ' ' || *p == '_' ? tolower((u8)*p) : '_');
+            if (fail) val(t, "why", a, 49);
+            if (val(t, "info", b, 9) && strcmp(b, "00000000")) at = put(o, at, n, "info", b);
+            if (val(t, "gpc", b, 9) && strcmp(b, "00000000")) at = put(o, at, n, "gpc", b);
+            for (const char *p = a; *p && k < 48; p++) w[k++] = (char)(isalnum((u8)*p) || *p == ' ' || *p == '_' ? tolower((u8)*p) : '_');
             w[k] = 0;
             at = put(o, at, n, "why", w);
             at = put(o, at, n, "pc", val(t, "pc", b, 9) ? b : "");
             unsigned long ms = l[0] == 'T' && l[1] == '=' ? strtoul(l + 2, NULL, 10) : 0;
-            snprintf(b, sizeof(b), "%lu", ms / 1000 % 1000000); at = put(o, at, n, "secs", b);
+            if (!val(t, "ran", b, 7)) snprintf(b, sizeof(b), "%lu", ms / 1000 % 1000000); at = put(o, at, n, "secs", b);
         } else if (!strncmp(t, "REGS ", 5)) {
             static const char *const r[16] = { "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr", "r15" };
             char s[16 * 9 + 1]; k = 0; s[0] = 0;
@@ -127,7 +151,7 @@ COLD static size_t one(char *o, size_t n, char *rec, const char *ver, const char
 }
 COLD int rep_next(char *out, size_t n, long *end)
 {
-    char m[16] = "", ver[12] = "", rom[96] = ""; int f; long at = 0, sz = log_size(); size_t r = 0;
+    char m[16] = "", ver[12] = "", rom[256] = ""; int f; long at = 0, sz = log_size(); size_t r = 0;
     if (rep_on != 1 || !sz) return 0;
     if ((f = open(MARK, O_RDONLY)) >= 0) { if (read(f, m, 15) > 0) at = strtol(m, NULL, 10); close(f); }
     if (at > sz || at < 0) at = 0;                   // a new CRASH.LOG
@@ -143,7 +167,7 @@ COLD int rep_next(char *out, size_t n, long *end)
         char *t = strchr(l, ' '), *nl = strchr(l, '\n');
         if (!t || !nl || t > nl) continue;
         t++;
-        bool ctx = !strncmp(t, "CONTEXT ", 8), bad = !strncmp(t, "EXCEPTION ", 10) || !strncmp(t, "HANG ", 5);
+        bool ctx = !strncmp(t, "CONTEXT ", 8), bad = !strncmp(t, "EXCEPTION ", 10) || !strncmp(t, "HANG ", 5) || !strncmp(t, "FAIL ", 5);
         if (first && (ctx || bad)) { stop = l; break; }
         if (ctx) {
             *nl = 0; val(t, "ver", ver, sizeof(ver));

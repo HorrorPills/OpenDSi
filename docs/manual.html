@@ -38,8 +38,10 @@
 <p>Most DS games need an open or WEP network. These are not secure: use a guest network, and turn it off after you play.</p></section>
 <section id="reports"><h2>Crash reports</h2>
 <p>OpenDSi asks one time if it may send crash reports. They are off until you select <strong>Yes</strong>. You can change this in Settings.</p>
-<p>After a crash or a freeze, OpenDSi sends a report at the next start with Wi-Fi. This works for GBA games and the OpenDSi menu, not yet for DS games. A report has:</p>
-<ul><li>the OpenDSi version</li><li>the game code and the title from the header of the game</li><li>how long the game ran</li><li>the type and place of the crash, with processor data (registers and stack addresses)</li></ul>
+<p>OpenDSi sends a report at the next start with Wi-Fi. This works for DS games, GBA games and the OpenDSi menu. It sends a report when:</p>
+<ul><li>a game or the menu crashes</li><li>a game freezes</li><li>a game does not start or stops with an error</li><li>a DS game shows two blank screens for 20 seconds</li><li>the SD card gives no answer during a DS game</li></ul>
+<p>A report has:</p>
+<ul><li>the OpenDSi version</li><li>the game code and the title from the header of the game</li><li>how long the game ran</li><li>the type and place of the problem, with processor data (registers and stack addresses)</li><li>for a DS game: how OpenDSi changed the game to run it from the SD card, as a number</li></ul>
 <p>A report never has files, file names, your game list, saves, Wi-Fi data or the ID of your console. The reports go to a Cloudflare server. We do not store your IP address. The <a href="https://github.com/HorrorPills/OpenDSi/blob/main/relay/worker.js">server program</a> is public.</p></section>
 <section id="help"><h2>If something goes wrong</h2>
 <h3>A GBA game is slow or its sound crackles</h3><p>Some games have slow scenes. See the <a href="https://github.com/HorrorPills/OpenDSi/blob/main/COMPATIBILITY.md">game list</a>.</p>

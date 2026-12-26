@@ -90,17 +90,43 @@ static void clean9(void)
     SH->p0[1] = 3; dc_clean((uint32_t)(uintptr_t)&SH->p0[1]); drain();
     for (;;) { }
 }
+// The DS BIOS jumps to the address in 027FFD9Ch when the program on this CPU crashes (undefined instruction, access to a forbidden address). It has put its control register,
+// the program status, r12 and the address below that word. The registers go into the note (card.h); the ARM7 writes it to the card and restarts the console.
+#define VEC9 0x027FFD9Cu
+__attribute__((used)) void crash9_c(void)
+{
+    for (uint32_t i = 0; i < 4; i++) BOX->bios[i] = R32(VEC9 - 16 + i * 4);
+    const uint32_t *s = (const uint32_t *)(uintptr_t)(BOX->sp & ~3u); uint32_t n = 0;
+    if ((BOX->sp >> 24) - 1 < 2) for (uint32_t i = 0; i < 160 && n < 24 && (uint32_t)(uintptr_t)(s + i) < 0x027FF000; i++) if (s[i] - 0x01FF8000 < 0x408000) BOX->stack[n++] = s[i];
+    BOX->mark9 = BOX_MAGIC;
+    for (uint32_t a = (uint32_t)(uintptr_t)&BOX->mark9, e = a + 256; a < e; a += 32) dc_clean(a);
+    drain();
+    for (;;) { dc_inval((uint32_t)(uintptr_t)&SH->shot); if (SH->shot == 3) clean9(); }
+}
+__attribute__((naked, used)) void crash9(void)
+{
+    __asm__("ldr r12, =0x02FB7A84\n stmia r12!, {r0-r11}\n msr cpsr_c, #0xDF\n str sp, [r12]\n str lr, [r12, #4]\n ldr sp, =0x02F9FFF0\n b crash9_c\n .ltorg");
+}
+static inline uint32_t empty(uint32_t e) { uint32_t c = R32(e), b = R16(e + 0x6C); return !(c >> 16 & 3) || c & 0x80 || !(c & 0x1F00) || ((b >> 14) - 1 < 2 && (b & 31) >= 16); }
 __attribute__((used)) void irq9_c(const uint32_t *bios)                                 // the BIOS's stack frame: r0-r3, r12, lr
 {
     dc_inval((uint32_t)(uintptr_t)&SH->shot);
     if (SH->shot == 3) clean9();
+    if (R32(VEC9) != (uint32_t)(uintptr_t)crash9) { R32(VEC9) = (uint32_t)(uintptr_t)crash9; dc_clean(VEC9); drain(); }
+    SH->p0[2] = bios[5];
+    static uint32_t blank;                                                           // both screens off, white, black or without any layer
+    if (!empty(0x04000000) || !empty(0x04001000)) blank = 0;
+    else if (++blank == (SH->test == 906 ? 500u : 1200u) && !BOX->mark9) { BOX->mark9 = BOX_WHITE; BOX->bios[0] = R32(0x04000000); BOX->bios[1] = R32(0x04001000); dc_clean((uint32_t)(uintptr_t)&BOX->mark9); dc_clean((uint32_t)(uintptr_t)&BOX->bios[1]); drain(); }
+    if (SH->test == 904 && SH->vbl9 == 300) __asm__ volatile(".word 0xE7F000F0");       // tests: a crash, a freeze
+    if (SH->test == 906 && SH->vbl9 > 200) { R32(0x04000000) = 0; R32(0x04001000) = 0; }
+    if (SH->test == 905 && SH->vbl9 == 200) for (;;) { }
     if (SH->log_exts) {                                                              // where the game was at the start of the vertical blank, and when
         uint32_t *q = (uint32_t *)CARD_REC9 + (SH->vbl9 & (CARD_REC_N - 1)) * 4;
         q[0] = bios[5]; q[1] = R16(0x04000006) | (uint32_t)R16(0x04000100) << 16; q[2] = R32(0x04000600); q[3] = R32(0x04000604);
         dc_clean((uint32_t)(uintptr_t)q); SH->vbl9++; dc_clean((uint32_t)(uintptr_t)&SH->vbl9); drain();
         return;
     }
-    if (!SH->test) return;
+    if (!SH->test) { SH->vbl9++; dc_clean((uint32_t)(uintptr_t)&SH->vbl9); drain(); return; }   // T253: the ARM7 looks at it
     if (SH->vbl9 < PICS) { W->pic_pc[SH->vbl9] = bios[5]; W->pic_w[SH->vbl9] = (uint16_t)wlines; wlines = 0; }
     SH->vbl9++; dc_clean((uint32_t)(uintptr_t)&SH->vbl9); drain();
     static uint32_t done;

@@ -4,7 +4,7 @@ static uint32_t read_spsr_irq(void);
 #define BOX_PAD 52
 #define L9S(s) ({ static char x_[] __attribute__((section(".late9.d"))) = s; (const char *)x_; })   // texts here: the tables in .rodata stay in place
 #define BOX_FILE L9S("/OpenDSi/logs/BLACKBOX.BIN")
-extern char crash_rom[96];
+extern char crash_rom[256];
 extern uint32_t file_sector0(FILE *f);                          // nds_loader.c
 static bool box_test __attribute__((section(".late9.d"))), box_ready __attribute__((section(".late9.d")));
 BOX_FN static void box_clear(void)                              // first start only: crash_init runs again when a DS game does not start

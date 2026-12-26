@@ -1320,6 +1320,7 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
     out->cpu_x10 = 1000;
     out->want_x10 = 1000;
     snprintf(out->reason, sizeof(out->reason), "%s", crash_stack_bad ? "stack_overflow" : r.user_stop ? "user_stop" : stop_name(g->stop));
+    { extern void rep_gba(const u32 *r, u32 pc, u32 frames); rep_gba(g->r, g->stop_pc, g->frames); }      // T253: for the error screen
     if (!saved) snprintf(out->reason, sizeof(out->reason), "save_write_failed");   // v152c (review R1)
     out->stack_used = stack_used;
     extern u32 jita_stub_hi;

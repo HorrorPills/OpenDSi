@@ -27,10 +27,24 @@ typedef struct {
     volatile uint32_t sv_width, sv_page, sv_cmds, sv_flush, vbl7, shot, p3[2];     // ARM7: what the save chip emulation saw (log, tests)
     uint32_t k9, k9_off, k9_size, k9_n, k7, k7_off, k7_size, kslots;         // the loader writes: the patched program, kept for the game's own soft reset (address, ROM offset, size in the ROM, real size), and the slots it takes from 02800000h on
     cardext_t sav[64], rom[CARD_EXT_MAX];
-    uint32_t log_exts, pad[7]; cardext_t log[8];                       // the loader writes: the player's run is recorded into this file (0: no record)
+    uint32_t log_exts, box, pad[6]; cardext_t log[8];                       // the loader writes: the player's run is recorded into this file (0: no record)
     volatile uint32_t fin, p4[7];                                            // ARM7 writes: how many sectors of the request before "cur" were read
 } cardsh_t;
-_Static_assert(sizeof(cardsh_t) <= CARD_BOOT - CARD_SH, "CARD_BOOT");
+// The note about a crash or a freeze of the game (T253): one sector of /OpenDSi/logs/NDSBOX.BIN (SH->box: its place on the card, 0: none). The loader fills it, the ARM7
+// writes it to the card only when something is wrong, OpenDSi reads it at its next start (nds_loader.c nds_box_read).
+#define CARD_BOX 0x02FB7A00u
+typedef struct {
+    uint32_t magic, state, kind, pc, vbl7, vbl9, ie7, ie9, cur, req, errs, found, free7[20];   // state 1: the game runs, 2: see kind; the ARM7 writes
+    volatile uint32_t mark9, r[12], sp, lr, bios[4], pad9[13];                         // the ARM9 writes (its crash handler); bios: control register, spsr, r12, lr of the exception
+    uint32_t stack[24], pad8[36];                                      // the ARM9 writes: words above the stack pointer that are addresses in the game program
+    char ver[16];
+} cardbox_t;
+#define BOX ((cardbox_t *)CARD_BOX)
+#define BOX_MAGIC 0x31584F42u
+#define BOX_WHITE 0x32584F42u              // mark9: blank screens (the game goes on)
+enum { BOX_ARM7 = 1, BOX_ARM9 = 2, BOX_STILL = 3, BOX_CARD = 4, BOX_BLANK = 5 };                    // crash of the ARM7 program, of the ARM9 program; the ARM9 takes no picture interrupts any more; the same card request for 10 s; both screens blank for 20 s
+_Static_assert(sizeof(cardbox_t) == 512, "CARD_BOX");
+_Static_assert(sizeof(cardsh_t) <= CARD_BOX - CARD_SH, "CARD_BOX");
 #define SH ((cardsh_t *)CARD_SH)
 #define CARD_TRACE   0x02FC0000u           // test: {file sector, start time, end time, -} per request (time: VBlanks * 263 + line), 2048 entries
 #define CARD_SPILOG  0x02FC8000u           // test: {bytes sent, bytes read, width, first 8 bytes} per save chip command, 2048 entries of 16 bytes

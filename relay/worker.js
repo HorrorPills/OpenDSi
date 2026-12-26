@@ -12,9 +12,10 @@ const FIELDS = {
   pc:    /^[0-9a-f]{8}$/,                               // where the program stopped
   lr:    /^[0-9a-f]{8}$/,
   gpc:   /^[0-9a-f]{8}$/,                               // where the game was
-  why:   /^[a-z0-9_ ]{1,32}$/,                          // kind of the error
+  why:   /^[a-z0-9_ ]{1,48}$/,                          // kind of the error
   regs:  /^([0-9a-f]{8} ?){1,16}$/,
   stack: /^([0-9a-f]{8} ?){1,16}$/,
+  info:  /^[0-9a-f]{8}$/,                               // DS: which functions of the game OpenDSi found
   fps:   /^[0-9]{1,2}(\.[0-9])?$/,
   secs:  /^[0-9]{1,6}$/,                                // how long the game ran
 };

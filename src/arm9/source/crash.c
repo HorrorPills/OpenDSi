@@ -138,7 +138,7 @@ static void arm9_exception_body(void);
 #endif
 // Fixed size (16 B): a new commit id does not move other data (layout noise).
 static const char odsi_build[16] = ODSI_GIT;
-char crash_rom[96];
+char crash_rom[256] __attribute__((section(".bzz")));      // T253: was 96: a long path lost its start, a report its game
 // Which build and which game: written first, before any value that a broken
 // stack can spoil (owner's week: crashes without a game name, 2026-12-20).
 static void log_context(void)

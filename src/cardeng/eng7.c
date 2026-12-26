@@ -10,7 +10,7 @@ static uint32_t st(void) { return R16(SD + 0x1C) | (uint32_t)R16(SD + 0x1E) << 1
 static void st_clr(uint32_t bits) { R16(SD + 0x1C) = (uint16_t)~bits; R16(SD + 0x1E) = (uint16_t)(~bits >> 16); }
 static void start(uint32_t cmd, uint32_t sector, uint32_t n)
 {
-    while (st() & CMD_BUSY) { }
+    for (uint32_t i = 0; i < 100000 && st() & CMD_BUSY; i++) { }       // (a card that hangs: the command fails, then again)
     R16(SD + 0x02) = R16(SD + 0x02) & ~3u;
     R16(SD + 0x08) = 0x100;                                            // stop command by the controller
     R16(SD + 0x0A) = (uint16_t)n; R16(SD + 0x26) = 512; R16(SD + 0x108) = (uint16_t)n; R16(SD + 0x104) = 512;
@@ -27,6 +27,14 @@ static void job(const cardext_t *x, uint32_t nx, uint32_t sector, uint32_t n, ui
 {
     J.x = x; J.nx = nx; J.sector = sector; J.n = n; J.p = p; J.wr = wr; J.tries = 0; J.c1 = J.c2 = 0xFFFF; J.st = ST_NEXT;
 }
+// Ends a transfer that hangs: stop command, then an empty data buffer. With old data in it the next command (the save, the note) gets no answer.
+static void sd_stop(void)
+{
+    R16(SD + 0x08) = 1;
+    R16(SD + 0x100) |= 0x400;
+    for (uint32_t i = 0; i < 1024 && R16(SD + 0x100) & 0x100; i++) (void)R32(SD + 0x10C);
+}
+static uint32_t lost;                                                  // tests 907, 908: the card gives no data, once or for ever
 static uint32_t has_busy;                                              // the status shows "card busy" (the console does, an emulator may not)
 static void sd_step(void)
 {
@@ -65,7 +73,7 @@ static void sd_step(void)
             if (R16(SD + 0x100) & 0x200) return;                       // not empty yet
             sec_out((const uint32_t *)(void *)J.q);
         } else {
-            if (!(R16(SD + 0x100) & 0x100)) return;
+            if (lost || !(R16(SD + 0x100) & 0x100)) return;
             sec_in((uint32_t *)(void *)J.q); SH->prog++;
         }
         J.q += 512;
@@ -269,7 +277,9 @@ static void restart(void)
 static int drain(uint32_t frames)                                       // all SD work, at most some pictures long
 {
     for (uint32_t l = R16(0x04000006), v; frames; l = v) { if (!step()) return 1; v = R16(0x04000006); if (v < l) frames--; }
-    J.st = ST_NONE; return 0;
+    sd_stop(); J.st = ST_NONE;                                // the card hangs in a transfer: stop it, or the next command (the save, the note) fails too
+    for (uint32_t i = 0; i < 100000 && !(R16(SD + 0x1C) & 4); i++) { }
+    return 0;
 }
 static void put_file(uint32_t sector, uint32_t n, uint32_t p) { job(SH->sav, SH->sav_exts, sector, n, (uint8_t *)(uintptr_t)p, 1); drain(120); }
 static void leave(void)
@@ -291,7 +301,16 @@ static void leave(void)
     for (uint32_t l = R16(0x04000006), n = 6, v; n && SH->p0[1] != 3; l = v) { v = R16(0x04000006); if (v < l) n--; }
     restart();
 }
-__attribute__((used)) void crash(uint32_t lr) { SH->p1[0] = 0xDEAD7; SH->p1[1] = lr; J.st = ST_NONE; leave(); }
+static void box(uint32_t kind, uint32_t pc)                             // the note for the crash log, one time
+{
+    static cardext_t x;
+    if (!SH->box || BOX->magic != BOX_MAGIC || BOX->state != 1) return;
+    drain(60);
+    BOX->state = 2; BOX->kind = kind; BOX->pc = pc; BOX->vbl7 = SH->vbl7; BOX->vbl9 = SH->vbl9; BOX->ie7 = R32(0x04000210); BOX->cur = SH->cur; BOX->req = SH->req; BOX->errs = SH->errs;
+    x.disk = SH->box; x.n = 1;
+    job(&x, 1, 0, 1, (uint8_t *)CARD_BOX, 1); drain(120);
+}
+__attribute__((used)) void crash(uint32_t lr) { SH->p1[0] = 0xDEAD7; SH->p1[1] = lr; J.st = ST_NONE; box(BOX_ARM7, lr); leave(); }
 void irq_tick(const uint32_t *bios)
 {
     static uint32_t out, want;
@@ -303,8 +322,36 @@ void irq_tick(const uint32_t *bios)
         q[0] = bios[5]; q[1] = SH->cur << 16 | R16(0x04000006); q[2] = on << 16 | R16(0x04000500); q[3] = steps;
     }
     SH->vbl7++;
+    static uint32_t v9, still;                                         // T253: does the ARM9 still take its picture interrupts? (not with the lid closed)
+    if (BOX->mark9 == BOX_MAGIC) { out = 1; box(BOX_ARM9, BOX->bios[3]); leave(); }
+    if (BOX->mark9 == BOX_WHITE) box(BOX_BLANK, SH->p0[2]);            // (one time: box() looks at the state)
+    if (SH->vbl9 != v9 || R16(0x04000136) & 0x80) { v9 = SH->vbl9; still = 0; }
+    else if (v9 && ++still == 600) box(BOX_STILL, SH->p0[2]);
+    // The ARM9 is silent and the message queue to it is full: most games now wait in an interrupt handler for room, for ever, and nothing here would run again. So wait here:
+    // the SD card goes on, after 10 s comes the note, and the keys that leave the game still work. When there is room again (a long load), the game goes on as before.
+    if (still >= 2 && R16(0x04000184) & 2) {
+        uint32_t l = R16(0x04000006), v, h = 0;
+        while (R16(0x04000184) & 2) {
+            step();
+            v = R16(0x04000006);
+            if (v < l) {
+                h = R16(0x04000130) & 0x30C ? 0 : h + 1;
+                SH->vbl7++;
+                if (++still == 600) box(BOX_STILL, SH->p0[2]);
+                if (h >= 60 || BOX->mark9 == BOX_MAGIC || (SH->test && still >= SH->test)) { out = 1; if (BOX->mark9 == BOX_MAGIC) box(BOX_ARM9, BOX->bios[3]); else if (still >= 120) box(BOX_STILL, SH->p0[2]); leave(); }
+            }
+            l = v;
+        }
+    }
+    // The SD card gives no data for the request in work and no error either: after 2 s stop it and read the same piece again (before T253: a wait for ever). After 10 s a note.
+    static uint32_t ls, ll, busy;
+    if ((J.st != ST_DATA && J.st != ST_END) || J.sector != ls || J.left != ll) { ls = J.sector; ll = J.left; if (J.st == ST_NONE || J.st == ST_READY || J.left != J.k) busy = 0; }
+    else if (++busy == (SH->test == 908 ? 360u : 600u)) box(BOX_CARD, SH->p0[2]);
+    else if (busy % 120 == 30) for (uint32_t i = 0; i < 64; i++) step();     // (perhaps only the game never lets the ARM7 rest)
+    else if (busy % 120 == 119) { SH->errs++; if (!J.wr) SH->prog -= J.k - J.left; sd_stop(); J.t = 2000; J.st = ST_PAUSE; if (SH->test == 907) lost = 0; }
+    if ((SH->test == 907 || SH->test == 908) && SH->vbl7 == 300) lost = 1;
     held = R16(0x04000130) & 0x30C ? 0 : held + 1;
-    if (held >= 60 && !want) want = 1;
+    if (held >= 60 && !want) { want = 1; if (still >= 120) box(BOX_STILL, SH->p0[2]); }      // the player leaves a frozen game
     // The game writes its save just now: first let it finish (no write for half a second; at most 20 s: some games write all the time).
     if (want && ((SH->sv_flush == 0 && !sv_time) || SH->vbl7 - sv_time > 30 || ++want > 1200)) { out = 1; leave(); }
     if (SH->test && SH->vbl7 >= SH->test) {

@@ -465,6 +465,49 @@ static void card_rec_file(void)
     tm_fs_busy = false;
     if (SH->log_exts) { memset((void *)CARD_TRACE, 0, 0x10000); BOOTLOG("NDS_RECORD", "file=%s pieces=%lu", REC_FILE, (unsigned long)n); }
 }
+// T253: the note about a crash or a freeze of the game (card.h cardbox_t).
+#define BOX_FILE "/OpenDSi/logs/NDSBOX.BIN"
+__attribute__((noinline, section(".latez"))) static void card_box(const char *path, uint32_t found)
+{
+    extern void ui_restart_block(uint16_t *b); void nds_box_read(void);
+    *(uint32_t *)CARD_BOOT = 0; ui_restart_block((uint16_t *)CARD_BOOT);
+    nds_box_read();                                                    // a note that nobody has read yet
+    memset(BOX, 0, 512); BOX->magic = BOX_MAGIC; BOX->state = 1; BOX->found = found;
+    snprintf(BOX->ver, sizeof BOX->ver, "%s", ODSI_VERSION);
+    tm_fs_busy = true;
+    FILE *f = fopen(BOX_FILE, "rb+");
+    if (!f) f = fopen(BOX_FILE, "wb+");
+    static char p[512]; snprintf(p, sizeof p, "%s", path);               // the second sector: the path (only OpenDSi writes it)
+    bool ok = f && fwrite(BOX, 1, 512, f) == 512 && fwrite(p, 1, 512, f) == 512 && !fflush(f) && !fsync(fileno(f));
+    if (f && fclose(f)) ok = false;
+    f = ok ? fopen(BOX_FILE, "rb") : NULL;
+    SH->box = f ? file_sector0(f) : 0;
+    if (f) fclose(f);
+    tm_fs_busy = false;
+}
+// At the start of OpenDSi: a note of the last DS game becomes lines of CRASH.LOG as after a crash of a GBA game (report.c reads them).
+__attribute__((noinline, section(".latez"))) void nds_box_read(void)
+{
+    static cardbox_t b; static char p[512]; FILE *f = fopen(BOX_FILE, "rb+");
+    if (!f) return;
+    if (fread(&b, 1, 512, f) == 512 && fread(p, 1, 512, f) == 512 && b.magic == BOX_MAGIC && b.state == 2) {
+        b.ver[15] = 0; p[255] = 0; b.state = 0;
+        unsigned long s = b.vbl7 / 60; const uint32_t *q = b.bios, *r = (const uint32_t *)b.r; bool regs = b.kind == BOX_ARM9;
+        CRASHLOG("CONTEXT", "build=- ver=%s rom=%s", b.ver, p);
+        if (b.kind >= BOX_STILL) CRASHLOG("HANG", "cpu=ARM9 pc=%08lx stage=%s ran=%lu vbl9=%lu req=%lu cur=%lu errs=%lu info=%08lx", (unsigned long)b.pc, b.kind == BOX_CARD ? "ds_card" : b.kind == BOX_BLANK ? "ds_blank" : "ds_game", s, (unsigned long)b.vbl9, (unsigned long)b.req, (unsigned long)b.cur, (unsigned long)b.errs, (unsigned long)b.found);
+        else CRASHLOG("EXCEPTION", "cpu=%s kind=DS_GAME pc=%08lx stage=ds_game ran=%lu vbl9=%lu req=%lu cur=%lu errs=%lu info=%08lx", regs ? "ARM9" : "ARM7", (unsigned long)b.pc, s, (unsigned long)b.vbl9, (unsigned long)b.req, (unsigned long)b.cur, (unsigned long)b.errs, (unsigned long)b.found);
+        if (regs) CRASHLOG("REGS", "cpu=ARM9 r0=%08lx r1=%08lx r2=%08lx r3=%08lx r4=%08lx r5=%08lx r6=%08lx r7=%08lx r8=%08lx r9=%08lx r10=%08lx r11=%08lx r12=%08lx sp=%08lx lr=%08lx r15=%08lx cpsr=%08lx",
+            (unsigned long)r[0], (unsigned long)r[1], (unsigned long)r[2], (unsigned long)r[3], (unsigned long)r[4], (unsigned long)r[5], (unsigned long)r[6], (unsigned long)r[7], (unsigned long)r[8], (unsigned long)r[9],
+            (unsigned long)r[10], (unsigned long)r[11], (unsigned long)q[2], (unsigned long)b.sp, (unsigned long)b.lr, (unsigned long)q[3], (unsigned long)q[1]);
+        if (regs) {
+            char w[24 * 9 + 1]; int n = 0; w[0] = 0;
+            for (int i = 0; i < 24; i++) n += snprintf(w + n, sizeof(w) - (size_t)n, "%08lx ", (unsigned long)b.stack[i]);
+            CRASHLOG("STACK", "cpu=ARM9 words=%s", w);
+        }
+        fseek(f, 0, SEEK_SET); fwrite(&b, 1, 512, f);
+    }
+    fclose(f);
+}
 static bool card_enc;                                                  // the ROM's secure area is encrypted: the ARM7 engine decrypts it at the start (secure())
 static bool card_stage(FILE *f, const char *path, uint32_t fsize, const ndsinfo_t *h, nds_result_t *r)
 {
@@ -486,7 +529,7 @@ static bool card_stage(FILE *f, const char *path, uint32_t fsize, const ndsinfo_
     if (!(np.found & NP_IDLE)) { fail(r, "card", "arm7_idle_not_found"); return false; }
     t0 = tm_ms();
     memset(SH, 0, sizeof *SH); memset((void *)CARD_MAP, 0, 2 * CARD_BLKS); memset((void *)CARD_W9, 0, 0x8000);
-    { extern void ui_restart_block(uint16_t *b); *(uint32_t *)CARD_BOOT = 0; ui_restart_block((uint16_t *)CARD_BOOT); }
+    card_box(path, np.found);
     if (!fat_open()) { fail(r, "card", "sd_format_not_known"); return false; }
     if (nds_test_frames ? !card_test_file(r) : !card_save(path, r)) return false;
     if (!nds_test_frames || !strcmp(nds_test_name, "rec")) card_rec_file();   // "NDSTEST n rec": a test run with the record, without the picture
