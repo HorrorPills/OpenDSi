@@ -93,7 +93,7 @@ static void msg_page(const char *title, const char *const *ln, int n)     // tit
     sel_box.h = 0; ui_where = 4;
     memcpy(bot_buf, bg_bot, sizeof(bg_bot));
     text_mid(bot_buf, &ui_font_m, 128, 8, 18, title, C_TEXT);
-    rfill(bot_buf, 10, 32, 236, 104, 12, C_LINE, 31); rfill(bot_buf, 11, 33, 234, 102, 11, C_WHITE, 31);
+    rfill(bot_buf, 10, 32, 236, 104, 12, C_LINE, 31); rfill(bot_buf, 11, 33, 234, 102, 11, C_CARD, 31);
     for (int i = 0; i < n; i++) text_mid(bot_buf, &ui_font_s, 128, 84 - n * 9 + i * 18, 18, ln[i], C_TEXT);
     bot_rows(0, 192);
 }
@@ -127,12 +127,12 @@ void ui_loading(void)
     msg_page("Loading", l, 2);
     for (int y = 170; y < 190; y++) memcpy(top_fb(page ^ 1) + y * 256, bg_top + y * 256, 512);     // no button hints
     vb_wait();
-    BG_PALETTE[0] = BG_PALETTE_SUB[0] = 0x7FFF;     // the DS loader takes the picture memory: white, not dark
+    BG_PALETTE[0] = BG_PALETTE_SUB[0] = DARK ? pal->bg0 & 0x7FFF : 0x7FFF;     // the DS loader takes the picture memory: the color of the menu
     ui_close();
 }
 void ui_error(const char *title, const char *text, const char *cause)
 {
-    setBrightness(3, 16); ui_video(); polled = false; ui_hints = 0;
+    setBrightness(3, DARK ? -16 : 16); ui_video(); polled = false; ui_hints = 0;
     top_home();
     char c[48]; snprintf(c, sizeof(c), "Cause: %.36s", cause);
     const char *l[] = { text, c };
@@ -173,7 +173,7 @@ static void kb_key(u16 *fb, int i, bool sel)
 static void kb_text(const char *s)
 {
     memcpy(bot_buf + 24 * 256, bg_bot + 24 * 256, 28 * 512);
-    rfill(bot_buf, 8, 26, 239, 23, 7, C_CYAN, 31); rfill(bot_buf, 9, 27, 237, 21, 6, C_WHITE, 31);
+    rfill(bot_buf, 8, 26, 239, 23, 7, C_CYAN, 31); rfill(bot_buf, 9, 27, 237, 21, 6, C_CARD, 31);
     while (text_w(&ui_font_s, s) > 218) s++;                              // the end of a long text
     int x = draw_text(bot_buf, &ui_font_s, 16, cap_y(&ui_font_s, 26, 23), s, C_TEXT, 31);
     rfill(bot_buf, x + 1, 31, 2, 13, 0, C_CYAN, 31);
@@ -346,15 +346,18 @@ int ui_settings(ui_setting_t *it, int n)
     ui_video(); polled = false; top_home();
     static int sel;
     for (;;) {
-        row_t r[6]; memset(r, 0, sizeof(r));
+        row_t r[8]; memset(r, 0, sizeof(r));
         for (int i = 0; i < n; i++) { snprintf(r[i].label, 34, "%s", it[i].label); snprintf(r[i].val, 36, "%s", it[i].suffix); r[i].num = it[i].val; r[i].min = it[i].min; r[i].max = it[i].max; r[i].step = it[i].step; r[i].apply = it[i].apply; }
-        snprintf(r[n].label, 34, "Wi-Fi"); snprintf(r[n].val, 36, "%s", net_ui_ssid());
-        snprintf(r[n + 1].label, 34, "Region"); snprintf(r[n + 1].val, 36, "%s", clock_zones[clock_zone()].name);
-        snprintf(r[n + 2].label, 34, "SD card test"); snprintf(r[n + 2].val, 36, "Start");
-        int cnt = n + 3, i = list_run("Settings", "LEFT / RIGHT: change    A: open    B: back", r, &cnt, sel, NULL);
+        static const char *const dk[] = { "Off", "On", "At night" };
+        const char *const lb[5] = { "Dark mode", "Wi-Fi", "Region", "Look for updates", "SD card test" }, *const vl[5] = { dk[ui_dark % 3], net_ui_ssid(), clock_zones[clock_zone()].name, upd_off ? "Off" : "On", "Start" };
+        for (int i = 0; i < 5; i++) { snprintf(r[n + i].label, 34, "%s", lb[i]); snprintf(r[n + i].val, 36, "%s", vl[i]); }
+        int cnt = n + 5, i = list_run("Settings", "LEFT / RIGHT: change    A: open    B: back", r, &cnt, sel, NULL);
         if (i < 0) return i == -2 ? UI_POLL : UI_BACK;
         sel = i;
-        if ((i == n ? wifi_run() : i == n + 1 ? region_run() : sdtest_run()) == -2) return UI_POLL;
+        i -= n;
+        if (!i) { ui_dark = (ui_dark + 1) % 3; ui_video(); top_home(); continue; }
+        if (i == 3) { upd_off = !upd_off; continue; }
+        if ((i == 1 ? wifi_run() : i == 2 ? region_run() : sdtest_run()) == -2) return UI_POLL;
     }
 }
 

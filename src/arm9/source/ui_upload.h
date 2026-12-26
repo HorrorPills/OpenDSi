@@ -1,6 +1,6 @@
 // OpenDSi UI, third part (included by ui.c): the screen of the upload mode. The web server: upload.c.
 static u32 u_t; static bool u_stop, u_look;
-static void u_panel(void) { rfill(bot_buf, 10, 32, 236, 104, 12, C_LINE, 31); rfill(bot_buf, 11, 33, 234, 102, 11, C_WHITE, 31); bot_rows(32, 136); }
+static void u_panel(void) { rfill(bot_buf, 10, 32, 236, 104, 12, C_LINE, 31); rfill(bot_buf, 11, 33, 234, 102, 11, C_CARD, 31); bot_rows(32, 136); }
 static void u_mb(char *s, size_t n, u32 v) { snprintf(s, n, "%lu.%lu", (unsigned long)(v >> 20), (unsigned long)(((v & 0xFFFFF) * 10) >> 20)); }
 static void u_button(const char *t)                                     // one button, always selected
 {

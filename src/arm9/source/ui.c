@@ -17,6 +17,7 @@
 #include "update.h"
 #include "../../updater/upd.h"
 #include "ui.h"
+#include <time.h>
 #include "ui_gfx.h"
 #include "net.h"
 #include "crash.h"
@@ -25,14 +26,25 @@
 #include "../../common/odsi_shared.h"
 
 #define RGB(r, g, b) ((u16)((r) | ((g) << 5) | ((b) << 10) | 0x8000))
-#define C_TEXT  RGB(7, 7, 8)       // logo charcoal #3C3C3C
-#define C_SOFT  RGB(13, 15, 17)
-#define C_GRAY  RGB(20, 22, 24)
-#define C_CYAN  RGB(6, 22, 27)     // logo cyan #33B1D8
-#define C_GLOW  RGB(16, 27, 31)
+// The colors: light and dark (Settings, Dark mode). C_WHITE: text and icons on cyan. C_CARD: the area of a card, a list or a panel.
+typedef struct { u16 text, soft, gray, cyan, glow, card, line, pale, shade, ver, gba, bg0, bg1, bub, wave; } pal_t;
+static const pal_t pals[2] = {
+    { RGB(7, 7, 8), RGB(13, 15, 17), RGB(20, 22, 24), RGB(6, 22, 27), RGB(16, 27, 31), RGB(31, 31, 31), RGB(24, 28, 30), RGB(27, 30, 31), RGB(20, 25, 28), RGB(19, 22, 24), RGB(9, 17, 25),
+      RGB(31, 31, 31), RGB(28, 30, 31), RGB(20, 28, 31), RGB(18, 27, 31) },       // logo charcoal #3C3C3C, logo cyan #33B1D8
+    { RGB(28, 29, 30), RGB(20, 23, 25), RGB(13, 16, 18), RGB(7, 23, 28), RGB(10, 24, 30), RGB(5, 7, 9), RGB(9, 13, 16), RGB(9, 12, 15), RGB(0, 1, 2), RGB(13, 16, 18), RGB(10, 18, 26),
+      RGB(3, 4, 5), RGB(2, 4, 7), RGB(6, 14, 19), RGB(5, 14, 19) },
+};
+static const pal_t *pal = &pals[0];
+#define DARK (pal == &pals[1])
+#define C_TEXT  pal->text
+#define C_SOFT  pal->soft
+#define C_GRAY  pal->gray
+#define C_CYAN  pal->cyan
+#define C_GLOW  pal->glow
+#define C_CARD  pal->card
+#define C_LINE  pal->line
+#define C_PALE  pal->pale
 #define C_WHITE RGB(31, 31, 31)
-#define C_LINE  RGB(24, 28, 30)
-#define C_PALE  RGB(27, 30, 31)
 
 bool (*ui_poll_hook)(void);
 static u16 bg_top[256 * 192], bg_bot[256 * 192], bot_buf[256 * 192];
@@ -56,9 +68,11 @@ AINL u16 blend(u16 d, u16 s, u32 a)   // a 0..31
 }
 
 // Image with a vertical offset and an alpha per column (dy / ca: NULL = 0 / 31).
+static bool logo_ink(const ui_img_t *im) { return DARK && (im == &ui_logo_dsi || im == &ui_logo_spark); }   // charcoal: light on a dark picture
 __attribute__((target("arm"))) static void draw_img_c(u16 *fb, const ui_img_t *im, int x0, int y0, u32 ga, const s8 *dy, const u8 *ca)
 {
     if (!ga) return;
+    const bool ink = logo_ink(im);
     for (int x = 0; x < im->w; x++) {
         int xx = x0 + x;
         u32 a0 = ca ? ga * ca[x] / 31 : ga;
@@ -66,7 +80,7 @@ __attribute__((target("arm"))) static void draw_img_c(u16 *fb, const ui_img_t *i
         int oy = y0 + (dy ? dy[x] : 0);
         for (int y = 0; y < im->h; y++) {
             int yy = oy + y; u32 a = im->a[y * im->w + x];
-            if ((unsigned)yy < 192 && a) fb[yy * 256 + xx] = blend(fb[yy * 256 + xx], im->c[y * im->w + x], d31(a * a0));
+            if ((unsigned)yy < 192 && a) fb[yy * 256 + xx] = blend(fb[yy * 256 + xx], ink ? C_TEXT : im->c[y * im->w + x], d31(a * a0));
         }
     }
 }
@@ -206,9 +220,9 @@ static void rfill(u16 *fb, int x, int y, int w, int h, int r, u16 c, u32 a) { rf
 // A card or button: white with a thin line, or (selected) cyan. Both have a small shadow.
 static void card(u16 *fb, int x, int y, int w, int h, int r, bool sel)
 {
-    rf_from = h - r - 1; rfill(fb, x, y + 2, w, h, r, sel ? RGB(8, 21, 26) : RGB(20, 25, 28), 9); rf_from = 0;   // only its lower edge shows
+    rf_from = h - r - 1; rfill(fb, x, y + 2, w, h, r, sel && !DARK ? RGB(8, 21, 26) : pal->shade, DARK ? 20 : 9); rf_from = 0;   // only its lower edge shows
     if (sel) { rfill(fb, x, y, w, h, r, RGB(4, 19, 24), 31); rfill2(fb, x + 1, y + 1, w - 2, h - 2, r - 1, RGB(9, 24, 29), RGB(5, 20, 26), 31); }
-    else { rfill(fb, x, y, w, h, r, C_LINE, 31); rfill(fb, x + 1, y + 1, w - 2, h - 2, r - 1, C_WHITE, 31); }
+    else { rfill(fb, x, y, w, h, r, C_LINE, 31); rfill(fb, x + 1, y + 1, w - 2, h - 2, r - 1, C_CARD, 31); }
 }
 static void text_mid(u16 *fb, const ui_font_t *f, int cx, int by, int bh, const char *s, u16 c) { draw_text(fb, f, cx - text_w(f, s) / 2, cap_y(f, by, bh), s, c, 31); }
 static void key_cap(u16 *fb, int x, int y, char k, bool gray, u32 ga)   // a round (A) or a pill [L]
@@ -227,7 +241,7 @@ static void make_bg(u16 *b, int bottom)
     };
     for (int y = 0; y < 192; y++) {
         int t = bottom ? 192 + y : y;
-        u16 c = RGB(31 - t * 3 / 384, 31 - t / 384, 31);
+        u16 c = DARK ? blend(pal->bg0, pal->bg1, (u32)(31 * t / 384)) : RGB(31 - t * 3 / 384, 31 - t / 384, 31);
         for (int x = 0; x < 256; x++) b[y * 256 + x] = c;
     }
     for (unsigned k = 0; k < sizeof(bub) / sizeof(bub[0]); k++) {
@@ -236,14 +250,14 @@ static void make_bg(u16 *b, int bottom)
             if ((unsigned)x >= 256 || (unsigned)y >= 192) continue;
             int d2 = (x - bx) * (x - bx) + (y - by) * (y - by);
             if (d2 >= r * r) continue;
-            b[y * 256 + x] = blend(b[y * 256 + x], RGB(20, 28, 31), bub[k].a * (r * r - d2) / (r * r) + 1);
+            b[y * 256 + x] = blend(b[y * 256 + x], pal->bub, bub[k].a * (r * r - d2) / (r * r) + 1);
         }
     }
     for (int x = 0; x < 256; x++) {
         int s = (int)(10.0f * __builtin_sinf(x * 0.025f + (bottom ? 2.0f : 0.0f)));
         int y0 = (bottom ? 176 : 170) + s;
         for (int y = y0; y < y0 + 26 && y < 192; y++)
-            if (y >= 0) b[y * 256 + x] = blend(b[y * 256 + x], RGB(18, 27, 31), (u32)(5 - (y - y0) / 6));
+            if (y >= 0) b[y * 256 + x] = blend(b[y * 256 + x], pal->wave, (u32)(5 - (y - y0) / 6));
     }
 }
 
@@ -447,7 +461,7 @@ static const span_t *spans_of(const ui_img_t *im)
             sp[i].tc = malloc((size_t)im->w * im->h * 2);
             if (sp[i].ta && sp[i].tc)
                 for (int x = 0; x < im->w; x++) for (int y = 0; y < im->h; y++) {
-                    sp[i].ta[x * im->h + y] = im->a[y * im->w + x]; sp[i].tc[x * im->h + y] = im->c[y * im->w + x];
+                    sp[i].ta[x * im->h + y] = im->a[y * im->w + x]; sp[i].tc[x * im->h + y] = logo_ink(im) ? C_TEXT : im->c[y * im->w + x];
                 }
             else { free(sp[i].ta); free(sp[i].tc); sp[i].ta = NULL; sp[i].tc = NULL; }
             return &sp[i];
@@ -646,7 +660,7 @@ static void top_item(const char *folder, const char *name, int kind, bool fav)  
         if (name) {
             card(fb, 92, 44, 72, 64, 14, true);
             draw_tint(fb, kind == 1 ? &ui_icon_nds : kind == 2 ? &ui_icon_gba : &ui_icon_sd, 102, 52, C_WHITE, 31);
-            if (fav) { rfill(fb, 153, 38, 18, 18, 9, C_WHITE, 31); draw_img(fb, &ui_star, 156, 41, 31); }
+            if (fav) { rfill(fb, 153, 38, 18, 18, 9, C_CARD, 31); draw_img(fb, &ui_star, 156, 41, 31); }
         }
     }
     memcpy(fb + NAME_Y * 256, bg_top + NAME_Y * 256, 44 * 512);
@@ -667,10 +681,12 @@ static void top_item(const char *folder, const char *name, int kind, bool fav)  
 static void top_home(void) { memcpy(top_buf, home_top, 256 * 192 * 2); top_status(false); ti_look = -1; }
 
 // ------------------------------------------------------- video setup ----
+bool ui_dark_now(void) { int h = (int)(time(NULL) / 3600 % 24); return ui_dark == 1 || (ui_dark == 2 && (h >= 19 || h < 7)); }
 static void ui_video(void)
 {
-    static bool made;
-    if (!made) { make_bg(bg_top, 0); make_bg(bg_bot, 1); made = true; }
+    static const pal_t *made; bool again = false;
+    pal = &pals[ui_dark_now()];
+    if (made != pal) { again = made != NULL; spans_free(); make_bg(bg_top, 0); make_bg(bg_bot, 1); made = pal; }
     if (isDSiMode()) setCpuClock(true);   // 134 MHz: the UI draws in software (gba_run keeps it)
     videoSetMode(MODE_5_2D);
     videoSetModeSub(MODE_5_2D);
@@ -688,8 +704,9 @@ static void ui_video(void)
         if (ui_own) { m = malloc(2 * sizeof(bot_buf)); h = malloc(sizeof(bot_buf)); }
         if (!m || !h) libndsCrash("UI: no memory");
         sel_buf = (u16 *)m; top_buf = sel_buf + 256 * 192; home_top = (u16 *)h;
-        top_intro(home_top, INTRO_END);
+        again = true;
     }
+    if (again) { top_intro(home_top, INTRO_END); spans_free(); ti_look = -1; }
     bot_y0 = top_y0 = 192; bot_y1 = top_y1 = 0; ui_stat.last = tm_us();
 }
 static void pre_drop(void);
@@ -765,7 +782,7 @@ static void home_bot(int sel)
     home_rdy = 0; home_sel(sel);
     char v[56];
     snprintf(v, sizeof(v), home_new ? "OpenDSi %s - version %s is available" : "OpenDSi %s", ODSI_VERSION, upd_ver);     // quiet, light gray
-    text_mid(bot_buf, &ui_font_xs, 128, 177, 11, v, home_new ? C_CYAN : RGB(19, 22, 24));
+    text_mid(bot_buf, &ui_font_xs, 128, 177, 11, v, home_new ? C_CYAN : pal->ver);
     sel_box = home_box(sel); bot_rows(0, 192);                                       // on the screen in the next VBlank
 }
 
@@ -784,7 +801,7 @@ static int ui_setup(void);
 int ui_home(bool intro)
 {
     ui_open0 = tm_us();
-    if (intro) setBrightness(3, 16);   // white until the first picture is drawn
+    if (intro) setBrightness(3, ui_dark_now() ? -16 : 16);   // no picture until the first one is drawn
     ui_video();
     static fade_t fd = { 0, 0, FADE };
     polled = false;
@@ -809,7 +826,7 @@ int ui_home(bool intro)
 #endif
             frame_wait();
             top_flip();
-            if (f >= ST_IN) setBrightness(2, f >= ST_IN + 16 ? 0 : 16 - (f - ST_IN));
+            if (f >= ST_IN) setBrightness(2, f >= ST_IN + 16 ? 0 : (16 - (f - ST_IN)) * (DARK ? -1 : 1));
             scanKeys();
             if (keysDown() & (KEY_A | KEY_B | KEY_START | KEY_TOUCH)) break;   // skip
         }
@@ -1057,7 +1074,7 @@ static void bro_tabs(int tab)
 {
     u16 *fb = bot_buf;
     memcpy(fb, bg_bot, 21 * 512);
-    rfill(fb, 1, TAB_Y - 1, 254, TAB_H + 2, 8, C_WHITE, 31);                       // the tab strip
+    rfill(fb, 1, TAB_Y - 1, 254, TAB_H + 2, 8, C_CARD, 31);                       // the tab strip
     key_cap(fb, 3, TAB_Y + 1, 'L', true, 31);
     key_cap(fb, 240, TAB_Y + 1, 'R', true, 31);
     rfill(fb, tab_x(tab) - 2, TAB_Y + 1, 12, 13, 6, tab ? C_CYAN : RGB(31, 27, 14), 31);
@@ -1068,7 +1085,7 @@ static void bro_tabs(int tab)
 static void bro_row(u16 *fb, int i, bool sel)
 {
     box_t b = row_box(i); int y = b.y;
-    rfill(fb, ROW_X, y, ROW_W, ROW_H, 0, C_WHITE, 31);
+    rfill(fb, ROW_X, y, ROW_W, ROW_H, 0, C_CARD, 31);
     if (i >= bro_cnt) return;
     if (sel) rfill2(fb, ROW_X, y + 1, ROW_W, ROW_H - 2, 7, RGB(8, 23, 28), RGB(5, 20, 26), 31);
     else if (i - bro_top < ROWS - 1 && i + 1 < bro_cnt) rfill(fb, ROW_X + 6, y + ROW_H - 1, ROW_W - 12, 1, 0, C_PALE, 31);
@@ -1077,7 +1094,7 @@ static void bro_row(u16 *fb, int i, bool sel)
     else { nm = ent[i]; isd = ent_isdir[i]; char p[256]; ent_path(p, i); fav = fav_find(p) >= 0; }
     int k = isd ? 0 : kind_of(nm);
     const char *tag = isd ? "DIR" : k == 1 ? "NDS" : "GBA";
-    u16 tc = isd ? C_GRAY : k == 1 ? C_CYAN : RGB(9, 17, 25);
+    u16 tc = isd ? C_GRAY : k == 1 ? C_CYAN : pal->gba;
     rfill(fb, ROW_X + 5, y + 4, 32, 13, 6, sel ? C_WHITE : tc, 31);
     text_mid(fb, &ui_font_xs, ROW_X + 21, y + 4, 13, tag, sel ? RGB(4, 18, 23) : C_WHITE);
     char s[160];
@@ -1102,7 +1119,7 @@ static void bro_list(int part)                                                  
     if (!bro_panel) {
         bro_panel = true;
         memcpy(fb + 21 * 256, bg_bot + 21 * 256, 171 * 512);
-        rfill(fb, 4, 21, 245, 171, 4, C_LINE, 31); rfill(fb, 5, 22, 243, 169, 4, C_WHITE, 31);
+        rfill(fb, 4, 21, 245, 171, 4, C_LINE, 31); rfill(fb, 5, 22, 243, 169, 4, C_CARD, 31);
     }
     for (int r = part * ROWS / 2; r < (part + 1) * ROWS / 2; r++) bro_row(fb, bro_top + r, false);
     if (!part) return;

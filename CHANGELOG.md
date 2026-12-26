@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2
+
+- **Dark mode:** Settings, Dark mode: Off, On, or At night (19:00 to 7:00).
+- Settings, Look for updates: On or Off.
+- The menu no longer stops for a moment when OpenDSi looks for an update.
+
 ## 0.5.1
 
 - **Updates from the console.** With Wi-Fi on, OpenDSi looks for a new version at each start. If there is one, a button with a red mark appears on the home screen. OpenDSi loads the new version, checks its signature, installs it and restarts. Your games and saves stay.

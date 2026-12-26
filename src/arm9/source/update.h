@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 enum { UPS_NONE = 0, UPS_NEW, UPS_LOAD, UPS_CHECK, UPS_DONE, UPS_FAIL };
+extern bool upd_off;                     // Settings: do not look for updates
 extern volatile int upd_state;           // UPS_...
 extern char upd_ver[16];                 // the new version
 extern volatile uint32_t upd_got, upd_size;

@@ -171,9 +171,10 @@ static bool send_all(const void *data, size_t len)
 }
 
 static void sendf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static bool in_get;                      // file data on the link: no log line between it (the update check logs from its own thread)
 static void sendf(const char *fmt, ...)
 {
-    if (sock < 0)
+    if (sock < 0 || in_get)
         return;
     char b[600];
     va_list ap;
@@ -267,6 +268,7 @@ static void cmd_get(const char *path)
     crash_wd_pause = true;
     uint8_t *buf = xfer_buf;
     long left = size;
+    in_get = true;
     while (left > 0) {
         size_t n = fread(buf, 1, left < (long)sizeof(xfer_buf) ? (size_t)left : sizeof(xfer_buf), f);
         if (n == 0)
@@ -276,6 +278,7 @@ static void cmd_get(const char *path)
         left -= n;
         crash_main_beat++;
     }
+    in_get = false;
     fclose(f);
     crash_wd_pause = false;
 }

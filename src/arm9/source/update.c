@@ -28,6 +28,7 @@
 #define PART ODSI_DIR "/update.part"
 #define OLD  ODSI_DIR "/old.nds"
 #define WB   32768u
+bool upd_off; int ui_dark;     // settings (here: the picture data of the GBA keeps its place)
 volatile int upd_state; char upd_ver[16]; volatile uint32_t upd_got, upd_size; int upd_err;
 static const char *self; static volatile bool run, stop; static int fd; static u8 *wb; static u32 wn; static const uint32_t *api_size;
 
@@ -124,6 +125,7 @@ static upd_fn_t module(void **mem)
             if (s == m[3]) {
                 const u16 *r = (const u16 *)(void *)(w + m[1]);
                 for (u32 i = 0; i < m[2]; i++) if (r[i] < m[1]) w[r[i]] += (u32)(uintptr_t)b;
+                ((u32 *)b)[1] = (u32)(uintptr_t)rest;                    // the breaks in the key calculation
                 DC_FlushRange(b, n); IC_InvalidateRange(b, n);
                 fn = (upd_fn_t)(uintptr_t)w[0];
             }
@@ -175,9 +177,9 @@ static int thread(void *arg)
         while (!stop && !(net_online() && clock_state()) && tm_ms() - t0 < 120000) rest();       // after the clock: one after the other
         if (stop || !net_online()) goto end;
         struct stat s; if (!stat(OLD, &s)) BOOTLOG("UPDATE", "old_file_removed=%d", remove(OLD) == 0);
-        remove(PART);
+        rest(); remove(PART); rest();
     }
-    r = UE_CARD; fn = module(&mod); a = calloc(1, sizeof(*a) + UPD_MEM);
+    r = UE_CARD; fn = module(&mod); rest(); a = calloc(1, sizeof(*a) + UPD_MEM); rest();
     if (fn && a) {
         *a = (upd_api_t){ .dial = u_dial, .send = u_send, .recv = u_recv, .hang = u_hang, .sink = u_sink, .back = u_back, .mem = a + 1, .repo = "/HorrorPills/OpenDSi" };
         for (int i = 0; i < 8; i++) { a->seed[i] = tm_us() * 2654435761u ^ (u32)time(NULL) ^ (u32)REG_VCOUNT << 20 ^ crash_main_beat << i; rest(); }
@@ -204,7 +206,7 @@ static bool begin(void *arg)
 void upd_check(const char *path)
 {
     static bool once;
-    if (once || !isDSiMode() || !path[0] || !net_ui_state()) return;      // Wi-Fi is off: nothing to ask
+    if (once || upd_off || !isDSiMode() || !path[0] || !net_ui_state()) return;      // Wi-Fi is off: nothing to ask
     self = path; once = begin(NULL);
 }
 bool upd_install(void) { upd_got = upd_size = 0; upd_state = UPS_LOAD; if (begin((void *)(uintptr_t)1)) return true; upd_err = UE_CARD; upd_state = UPS_FAIL; return false; }

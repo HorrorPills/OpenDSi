@@ -165,4 +165,11 @@ static int verify(upd_api_t *a)                                 // the signature
     memcpy(a->ver, a->head + 264, 16); a->ver[15] = 0;
     return UE_OK;
 }
+// The key calculation of TLS takes 0.2 s: it gives the processor back between its steps (build.sh puts the call in), or the menu would stop.
+extern void (*const volatile rest_fn)(void);                    // word 1 of the module, set by update.c
+void upd_rest(int i); void upd_rest(int i) { if (!(i & 1) && rest_fn) rest_fn(); }
+#ifndef UPD_HOST
+void mm_real(uint32_t *d, const uint32_t *x, const uint32_t *y, const uint32_t *m, uint32_t m0i);
+void br_i31_montymul(uint32_t *d, const uint32_t *x, const uint32_t *y, const uint32_t *m, uint32_t m0i) { upd_rest(0); mm_real(d, x, y, m, m0i); }   // RSA: 60 times 3 ms
+#endif
 int upd_main(upd_api_t *a, int op) { return op == UPD_LATEST ? latest(a) : op == UPD_LOAD ? load(a) : verify(a); }

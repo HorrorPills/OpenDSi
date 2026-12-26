@@ -7,7 +7,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include "upd.h"
-int upd_main(upd_api_t *a, int op);
+int upd_main(upd_api_t *a, int op); void (*const volatile rest_fn)(void) = 0;
 static FILE *f; static size_t tot;
 static int dial(const char *h) { struct addrinfo *r, q = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }; if (getaddrinfo(h, "443", &q, &r)) return -1; int s = socket(AF_INET, SOCK_STREAM, 0); printf("dial %s\n", h); return connect(s, r->ai_addr, r->ai_addrlen) ? -1 : s; }
 static int snd(int s, const void *p, int n) { return (int)send(s, p, (size_t)n, 0); }

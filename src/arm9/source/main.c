@@ -18,6 +18,7 @@
 #include "nds_loader.h"
 #include "net.h"
 #include "ui.h"
+#include "update.h"
 #include "telemetry.h"
 
 #define MAX_ENTRIES 512
@@ -1387,7 +1388,7 @@ static void volume_set(u32 pct, bool save)
     gbaa_volume_pct = pct;
     if (save && tm_sd_ok) {
         FILE *f = fopen(ODSI_DIR "/volume.cfg", "w");
-        if (f) { fprintf(f, "%lu\n", (unsigned long)pct); fclose(f); }
+        if (f) { fprintf(f, "%lu %d %d\n", (unsigned long)pct, ui_dark, (int)upd_off); fclose(f); }
     }
     BOOTLOG("VOLUME", "pct=%lu saved=%d", (unsigned long)pct, (int)save);
 }
@@ -1395,8 +1396,8 @@ static void volume_load(void)
 {
     FILE *f = tm_sd_ok ? fopen(ODSI_DIR "/volume.cfg", "r") : NULL;
     if (!f) return;
-    unsigned long v = 100;
-    if (fscanf(f, "%lu", &v) == 1) volume_set((u32)v, false);
+    unsigned long v = 100; int d = 0, u = 0;                    // also the dark mode and the update check: one file, no time lost at the start
+    if (fscanf(f, "%lu %d %d", &v, &d, &u) >= 1) { ui_dark = d; upd_off = u != 0; volume_set((u32)v, false); }
     fclose(f);
 }
 
@@ -1454,8 +1455,8 @@ static int settings_ui(void)
         { "DSi volume", &set_hv, 0, 31, 1, " / 31", set_hw_apply },
         { "Brightness", &set_hb, 1, 5, 1, " / 5", set_hw_apply },
     };
-    int gv = set_gv, hv = set_hv, hb = set_hb, r = ui_settings(it, hw ? 3 : 1);
-    if (set_gv != gv) volume_set((u32)set_gv, true);
+    int gv = set_gv, hv = set_hv, hb = set_hb, dk = ui_dark, uo = upd_off, r = ui_settings(it, hw ? 3 : 1);
+    if (set_gv != gv || dk != ui_dark || uo != upd_off) volume_set((u32)set_gv, true);
     if (hw && (set_hv != hv || set_hb != hb)) dsihw_set(set_hv, set_hb - 1, true);
     return r;
 }
@@ -1523,7 +1524,7 @@ int main(int argc, char **argv)
 
     consoleSelect(&top);
     printf("OpenDSi %s\nStart the SD card. Wait.\n", ODSI_VERSION);
-    setBrightness(3, 16);           // white until the start animation; the text only shows if there is no SD card
+    setBrightness(3, -16);          // black until the settings are read (27 ms), then the menu color until the start animation; the text only shows if there is no SD card
 
     crash_init();                   // first: the ARM7 watchdog also covers a stuck SD start
     crash_wd_pause = true;          // a known blocking call (30 s allowed, normal 21 ms)
@@ -1533,6 +1534,7 @@ int main(int argc, char **argv)
     uint32_t fat_ms = tm_ms();
     tm_init(sd);
     volume_load();
+    if (sd && !ui_dark_now()) setBrightness(3, 16);
     tm_defer(true);                 // boot lines: one SD write per log
     t_boot0 = 0;
     crash_stage = "boot";
