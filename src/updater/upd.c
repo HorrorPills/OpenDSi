@@ -24,19 +24,23 @@ static unsigned x_end(const br_x509_class **c) { return br_x509_decoder_get_pkey
 static const br_x509_pkey *x_key(const br_x509_class *const *c, unsigned *u) { if (u) *u = BR_KEYTYPE_KEYX | BR_KEYTYPE_SIGN; return br_x509_decoder_get_pkey(&xm((const br_x509_class **)(uintptr_t)c)->dc); }
 static const br_x509_class xvt = { sizeof(br_x509_class *), x_chain, x_cert, x_app, x_endc, x_end, x_key };
 
+// A server with an EC key (the relay): the certificate is not checked (upd.h), so a check of its signature would prove nothing.
+static uint32_t ec_any(const br_ec_impl *i, const void *h, size_t hn, const br_ec_public_key *k, const void *s, size_t sn) { (void)i; (void)h; (void)hn; (void)k; (void)s; (void)sn; return 1; }
+
 br_prng_seeder br_prng_seeder_system(const char **name) { if (name) *name = "none"; return 0; }      // the seed comes from the program
 static int tls_open(upd_api_t *a)
 {
     mem_t *m = M; br_ssl_client_context *sc = &m->sc; br_ssl_engine_context *e = &sc->eng;
-    static const uint16_t suite[] = { BR_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 };
+    static const uint16_t suite[] = { BR_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, BR_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 };
     br_ssl_client_zero(sc);
     br_ssl_engine_set_versions(e, BR_TLS12, BR_TLS12);
-    br_ssl_engine_set_suites(e, suite, 1);
+    br_ssl_engine_set_suites(e, suite + !!a->text, 1);                 // GitHub: RSA (it refuses a client that also offers EC keys), the relay: EC
     br_ssl_engine_set_hash(e, br_sha256_ID, &br_sha256_vtable);
     br_ssl_engine_set_prf_sha256(e, &br_tls12_sha256_prf);
     br_ssl_engine_set_ec(e, &br_ec_c25519_m31);
     br_ssl_engine_set_rsavrfy(e, &br_rsa_i31_pkcs1_vrfy);
     br_ssl_client_set_rsapub(sc, &br_rsa_i31_public);
+    br_ssl_engine_set_ecdsa(e, &ec_any);
     br_ssl_engine_set_chacha20(e, &br_chacha20_ct_run);
     br_ssl_engine_set_poly1305(e, &br_poly1305_ctmul_run);
     br_ssl_engine_set_chapol(e, &br_sslrec_in_chapol_vtable, &br_sslrec_out_chapol_vtable);
@@ -74,13 +78,20 @@ static int same(const char *l, const char *n)                   // a header name
 // One request. loc: "https://host/path". Returns the connection with the body to come (status 200), -1 after a redirect (loc: the new address), -2: an error.
 static int request(upd_api_t *a, const char *how, uint32_t *len, int *err)
 {
-    mem_t *m = M; int s, k = 0; size_t n; const char *p = m->loc + 8; char *q = m->line, *e = m->line + HB - 1; unsigned char *b;
+    mem_t *m = M; int s, k = 0; size_t n; const char *p = m->loc + 8, *body = a->text; char *q = m->line, *e = m->line + HB - 1; unsigned char *b;
     *err = UE_HTTP; a->status = 0; a->tls = 0;
     if (memcmp(m->loc, "https://", 8)) return -2;
     while (*p && *p != '/' && k < 127) m->host[k++] = *p++;
     m->host[k] = 0;
     q = add(q, e, how); q = add(q, e, *p ? p : "/"); q = add(q, e, " HTTP/1.1\r\nHost: "); q = add(q, e, m->host);
-    q = add(q, e, "\r\nUser-Agent: OpenDSi\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+    q = add(q, e, "\r\nUser-Agent: OpenDSi\r\nAccept: */*\r\nConnection: close\r\n");
+    if (body) {
+        char d[12]; int i = 11; uint32_t v = (uint32_t)strlen(body);
+        d[i] = 0;
+        do d[--i] = (char)('0' + v % 10); while (v /= 10);
+        q = add(add(add(q, e, "Content-Type: text/plain\r\nContent-Length: "), e, d + i), e, "\r\n");
+    }
+    q = add(q, e, "\r\n"); if (body) q = add(q, e, body);
     *err = UE_NET; s = a->dial(m->host);
     if (s < 0) return -2;
     *err = UE_TLS;
@@ -172,4 +183,12 @@ void upd_rest(int i); void upd_rest(int i) { if (!(i & 1) && rest_fn) rest_fn();
 void mm_real(uint32_t *d, const uint32_t *x, const uint32_t *y, const uint32_t *m, uint32_t m0i);
 void br_i31_montymul(uint32_t *d, const uint32_t *x, const uint32_t *y, const uint32_t *m, uint32_t m0i) { upd_rest(0); mm_real(d, x, y, m, m0i); }   // RSA: 60 times 3 ms
 #endif
-int upd_main(upd_api_t *a, int op) { return op == UPD_LATEST ? latest(a) : op == UPD_LOAD ? load(a) : verify(a); }
+static int report(upd_api_t *a)
+{
+    uint32_t len; int err;
+    strcpy(M->loc, a->url);
+    int s = request(a, "POST ", &len, &err);
+    if (s >= 0) a->hang(s);
+    return s >= 0 ? UE_OK : s == -1 ? UE_HTTP : err;
+}
+int upd_main(upd_api_t *a, int op) { return op == UPD_REPORT ? report(a) : op == UPD_LATEST ? latest(a) : op == UPD_LOAD ? load(a) : verify(a); }

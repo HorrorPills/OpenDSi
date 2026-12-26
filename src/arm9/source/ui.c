@@ -798,6 +798,7 @@ static int ui_update(bool test);
 static bool setup_needed(void);
 static void pre_begin(void);
 static int ui_setup(void);
+static bool rep_ask(void);
 int ui_home(bool intro)
 {
     ui_open0 = tm_us();
@@ -847,6 +848,7 @@ int ui_home(bool intro)
 #endif
     if (!sd_started) { sd_started = true; cothread_create(sd_thread, NULL, 8192, COTHREAD_DETACHED); }
     if (intro && setup_needed()) { ui_hints = 0; int r = ui_setup(); ui_hints = 1; if (r == UI_POLL) return UI_POLL; }
+    if (intro && rep_ask()) return UI_POLL;
     clock_start();                     // internet clock: background, once per boot
     upd_check(self_path);
     if (fd.sel == 5) fd.sel = 0;

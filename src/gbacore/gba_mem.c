@@ -169,6 +169,10 @@ void gba_dma_reset(void) { memset(dma_latch, 0, sizeof(dma_latch)); lrec_reset()
 GBA_NWTAIL_ST void *gba_dma_state(u32 *n) { lrec_reset(); *n = sizeof(dma_latch); return dma_latch; }
 
 static bool dma_fast(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl, int dctl);
+#ifdef __NDS__
+__attribute__((long_call))
+#endif
+static bool dma_void(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl, int dctl);
 static bool dma_disp(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl, int dctl);
 #ifdef __NDS__
 static bool dma_quick(gba_t *g, int n, u32 cnt);
@@ -238,6 +242,7 @@ moved:
         if (word) dma_latch[n] = gba_read32(g, last & ~3u);
         else { u32 v = ee_last ? ee_last - 1u : gba_read16(g, last & ~1u); ee_last = 0; dma_latch[n] = v | v << 16; }
     }
+    if (!bulk && __builtin_expect(d < 0x02000000, 0)) bulk = dma_void(g, &s, &d, count, word, sctl, dctl);   // T246
     for (u32 i = 0; !bulk && i < count; i++) {
         if (__builtin_expect((d & 0xFF0003FC) == 0x04000008 || d >> 28, 0) && i && dma_fast(g, &s, &d, count - i, word, sctl, dctl)) {   // T206: behind DISPCNT / DISPSTAT; T243: past the last area
             bulk = true; goto moved;
@@ -2226,11 +2231,24 @@ static bool ee_dma(gba_t *g, u32 *ps, u32 *pd, u32 count, int sctl, int dctl);
 #endif
 // T243: a target past the last area (10000000h and up: a DMA that ran on from the save area; Super Monkey Ball Jr: 17,000 units per
 // picture, one by one): nothing is there, only the write count and the addresses move.
-GBA_LATEZ static bool dma_nowhere(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl, int dctl)
+// T246: the same for 00000000h-01FFFFFFh (no write reaches the BIOS).
+__attribute__((always_inline)) static inline bool dma_deaf(u32 a, u32 b) { return a >> 28 ? b >> 28 != 0 : a < 0x02000000 && b < 0x02000000; }
+// T246: nothing to read either (address 0 in both registers): the channel's latch stays. The sound driver of many games starts DMA1 and DMA2
+// that way with 4000h words at each start of the sound: 32,768 units one by one were 4 late pictures (Ghost Rider, Harry Potter IV).
+GBA_LATEZ __attribute__((optimize("Os"))) static bool dma_void(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl, int dctl)
+{
+    s32 step = word ? 4 : 2, ds = sctl == 0 ? step : 0, dd = (dctl == 0 || dctl == 3) ? step : dctl == 1 ? -step : 0;
+    u32 s = *ps, d = *pd;
+    if (sctl == 1 || gba_dma_slow || s >= 0x02000000 || s + (u32)ds * (count - 1) >= 0x02000000 || !dma_deaf(d, d + (u32)dd * (count - 1))) return false;
+    g->mem_writes += count * (word ? 3u : 1u);
+    *ps = s + (u32)ds * count; *pd = d + (u32)dd * count;
+    return true;
+}
+GBA_LATEZ __attribute__((optimize("Os"))) static bool dma_nowhere(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl, int dctl)
 {
     s32 step = word ? 4 : 2, ds = sctl == 0 ? step : 0, dd = (dctl == 0 || dctl == 3) ? step : dctl == 1 ? -step : 0;
     u32 s = *ps, d = *pd, s_end = s + (u32)ds * (count - 1), r = s >> 24;
-    if (sctl == 1 || gba_dma_slow || !((d + (u32)dd * (count - 1)) >> 28) || r != s_end >> 24) return false;
+    if (sctl == 1 || gba_dma_slow || !dma_deaf(d, d + (u32)dd * (count - 1)) || r != s_end >> 24) return false;
     if (r < 2 || r == 4 || r > 0x0D) return false;              // as dma_plain
     g->mem_writes += count * (word ? 3u : 1u);
     *ps = s + (u32)ds * count; *pd = d + (u32)dd * count;
@@ -2246,7 +2264,7 @@ GBA_LATEZ static void dma_fill(u8 *p, const u8 *sh, u32 n, bool word, u32 da)
     if (n) *(u16a *)p = (u16)v;
 }
 #ifdef __NDS__
-__attribute__((naked, used, section(".late9.dma"), noinline)) static void dma_fast_pad(void) { __asm__(".space 68"); }   // T243: dma_fast is smaller: what follows stays
+__attribute__((naked, used, section(".late9.dma"), noinline)) static void dma_fast_pad(void) { __asm__(".space 108"); }   // T243: dma_fast is smaller: what follows stays
 __attribute__((section(".late9.dma"), noinline))            // T102: rare now (page crossing, overlap, descending)
 #endif
 static bool dma_fast(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl, int dctl)
@@ -2263,7 +2281,7 @@ static bool dma_fast(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl,
     s32 dd = (dctl == 0 || dctl == 3) ? step : dctl == 1 ? -step : 0;
     u32 s = *ps, d = *pd;
     u32 s_end = s + (u32)(ds * (s32)(count - 1)), d_end = d + (u32)(dd * (s32)(count - 1));
-    if (d >> 28) return dma_nowhere(g, ps, pd, count, word, sctl, dctl);
+    if (d >> 28 || d < 0x02000000) return dma_nowhere(g, ps, pd, count, word, sctl, dctl);
     if (!dma_plain(s, true) || (s >> 24) != (s_end >> 24) || !dma_plain(d, false) || (d >> 24) != (d_end >> 24))
         return false;
     // Contiguous case (ascending destination; ascending or fixed source, no

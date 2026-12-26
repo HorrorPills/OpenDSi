@@ -5,12 +5,13 @@
 // Signature: RSA 2048, PKCS #1 v1.5, SHA-256, over all that follows it. So the version belongs to the program, and nobody can send an old one.
 // The TLS connection does not check the certificate of the server (the clock of a DSi is often wrong, and root certificates change with the
 // years): the signature protects the program, and an attacker can only hide an update or offer one that then fails.
+// UPD_REPORT sends a problem report to our relay (relay/worker.js in the repository), only if the player said yes (source/report.c).
 #pragma once
 #include <stdint.h>
 #define UPD_MAGIC 0x31445055u            // "UPD1"
 #define UPD_MEM   (44 * 1024)
 #define UPD_HEAD  284u                   // bytes before the program in OpenDSi.upd
-enum { UPD_LATEST = 0, UPD_LOAD = 1, UPD_VERIFY = 2 };
+enum { UPD_LATEST = 0, UPD_LOAD = 1, UPD_VERIFY = 2, UPD_REPORT = 3 };
 enum { UE_OK = 0, UE_NET = 1, UE_TLS = 2, UE_HTTP = 3, UE_CARD = 4, UE_FILE = 5, UE_SIGN = 6, UE_STOP = 7 };
 typedef struct upd_api {
     // From the program. A connection to port 443; send and recv wait, they return the bytes or -1.
@@ -23,6 +24,7 @@ typedef struct upd_api {
     void *mem;                                        // UPD_MEM bytes
     uint32_t seed[8];
     const char *repo;                                 // "/owner/name"
+    const char *url, *text;                           // REPORT: "https://host/path" gets this text (POST)
     // Results
     char ver[16];                                     // LATEST: the newest version. LOAD, VERIFY: the version of the file
     uint32_t size;                                    // bytes of the program

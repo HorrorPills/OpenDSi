@@ -83,6 +83,7 @@ static volatile bool st_ready, st_busy;   // staged state (see vblank_irq)
 // never shows new tiles with the old OAM/scroll. vf_stale: blocks a page still lacks.
 u32 gbav_vflip = 1;                     // T135: on (owner report 2026-12-22: torn animations; VFLIP 0 wrote the shown page in 75-87 % of frames)
 static u8 vf_on;
+#define SIDE_PIX 0x8000u                // T250: black pixels of side_cover, bytes behind the start of bank B
 #define BM_VRAM 0x06040000               // T172: the bitmap modes' picture (bank D)
 static volatile u8 vf_shown;             // the VBlank IRQ updates it (Astra #924)
 static u32 vf_stale[2][3];
@@ -212,7 +213,7 @@ __attribute__((noinline, long_call, section(".late9x"), target("thumb"), optimiz
     u8 *z = &obj_z[pg > 0];
     if (!bitmap) { *z = 0; return m | 0xFFFF; }
     if (!*z) {
-        u32 *d = (u32 *)(pg < 0 ? 0x06400000u : pg ? 0x06890000u : 0x06820000u);
+        u32 *d = (u32 *)(pg < 0 ? 0x06400000u : pg ? 0x06890000u : 0x06420000u);
         for (u32 i = 0; i < 4096; i++) d[i] = 0;
         *z = 1;
     }
@@ -241,7 +242,7 @@ GBA_NWS(copy_vram) static void copy_vram(gba_t *g, bool bitmap, int pg)   // pg:
             m &= m - 1;
             u32 blk = (u32)w * 32 + (u32)b;                   // 1 KB block 0..95
             const u32 *s = (const u32 *)(g->vram + blk * 1024);
-            u32 obj = pg < 0 ? 0x06400000u : pg ? 0x06890000u : 0x06820000u;   // VFLIP: F+G or B, LCD mapped
+            u32 obj = pg < 0 ? 0x06400000u : pg ? 0x06890000u : 0x06420000u;   // VFLIP: F+G or B, LCD mapped
             u32 *d = blk < 64 ? (u32 *)(0x06000000 + (pg == 1 ? 0x20000u : 0) + blk * 1024)   // BG
                               : (u32 *)(obj + (blk - 64) * 1024);                          // OBJ
             const u32 *e = s + 256;                           // T140: ldm/stm
@@ -384,9 +385,9 @@ static void vblank_apply(void)
     vu16 *io = (vu16 *)0x04000008;
     for (int i = 0; i < 40; i++) io[i] = st.io[i];
     if (vf_on && st.page >= 0 && st.page != vf_shown) {      // VFLIP: the written page goes on screen
-        if (st.page) { vramSetBankB(VRAM_B_LCD); vramSetBankF(VRAM_F_MAIN_SPRITE_0x06400000); vramSetBankG(VRAM_G_MAIN_SPRITE_0x06404000); }
+        if (st.page) { vramSetBankB(VRAM_B_MAIN_SPRITE_0x06420000); vramSetBankF(VRAM_F_MAIN_SPRITE_0x06400000); vramSetBankG(VRAM_G_MAIN_SPRITE_0x06404000); }
         else { vramSetBankF(VRAM_F_LCD); vramSetBankG(VRAM_G_LCD); vramSetBankB(VRAM_B_MAIN_SPRITE_0x06400000); }
-        vf_shown = (u8)st.page;
+        vf_shown = (u8)st.page; __asm__ volatile("nop\n nop");   // T250: same size
     }
     REG_DISPCNT = st.dispcnt;
     st_ready = false;
@@ -1101,6 +1102,80 @@ __attribute__((noinline, long_call, section(".late9x"), target("thumb"), optimiz
     ln_st_c = (u8)((ln_st_c & ~1u) | 4);
     gbav_pw_frames++;
 }
+// T250 (GitHub issue 9: "strange bars in the sides"): the 8-pixel columns beside the picture showed the backdrop colour and the layers
+// outside the game's windows. Six black bitmap sprites cover them (first in the OAM, so above everything). Their pixels lie in bank B
+// behind the sprite tiles; while page 1 is shown, bank B is at 0x06420000 (before: LCD), so they are there for both pages. The game's
+// sprites keep their order behind them: hidden ones and those outside the picture give the places (the affine values do not move).
+// Windows: the columns get a window of their own (X1 = 248, X2 = 8: the DS window wraps) with sprites only and no colour effect.
+// Only when the columns would show something.
+// The visible sprites of st.oam to entries 6.. in their order (in place: down over the hidden ones, then up by 6), the rest hidden.
+// The affine values (the upper half of each second word) stay. Returns the number of visible ones; over 122: no change that shows.
+__attribute__((noinline, long_call, section(".latez"), target("arm"), optimize("O2"))) static u32 oam_room(u32 all)
+{
+    u32 *d = st.oam, n = 0;
+    for (const u32 *s = d, *e = d + 2 * all; s != e; s += 2) {
+        u32 a = s[0], m = a & 0x300;
+        if (m == 0x200) continue;                             // hidden
+        if (m != 0x300 && ((a & 0xFF) - (160 + DY) <= 32 || ((a >> 16) & 0x1FF) - (240 + DX) <= 200)) continue;   // outside the picture (up to 64 x 64)
+        if (d != s) { d[0] = a; *(u16 *)&d[1] = (u16)s[1]; }
+        d += 2; n++;
+    }
+    if (n > 122) { for (u32 *e = st.oam + 256; d != e; d += 2) *(u16 *)d = 0x0200; return n; }
+    for (u32 *e = st.oam + 256 - 12; d < e; d += 2) *(u16 *)(d + 12) = 0x0200;
+    for (d = st.oam + 2 * n; d != st.oam;) { d -= 2; d[12] = d[0]; *(u16 *)&d[13] = (u16)d[1]; }
+    return n;
+}
+__attribute__((noinline, long_call, section(".latez"), target("thumb"), optimize("Os"))) static void side_cover(gba_t *g, int pg)
+{
+    u32 dc = io16(g, 0), sb = ln_stage, ph = ln_ph[sb], on = 0;
+    if (!st.full || (dc & 0x80)) return;
+    bool win = dc & 0xE000;
+    if (!((st.pal[0] & 0x7FFF) || (ln_st_c & 1) || ((ln_st_c & 4) && !ln_tp_lo[sb]) || bd[sb].n || (win && (io16(g, 0x4A) & (dc >> 8) & 0x1F)))) return;
+    if (win && (dc & 0x6000) == 0x6000) return;               // both windows in use: rare
+    vu32 *z = (vu32 *)((pg ? 0x06400000 : 0x06420000) + SIDE_PIX);   // bank B now (page 0 or 1 on screen; st_busy: no change here)
+    if (z[0] != 0x80008000u || z[1023] != 0x80008000u) for (u32 i = 0; i < 1024; i++) z[i] = 0x80008000u;   // first use in this game
+    u32 n = oam_room((dc & 0x1000) || (ln_st_c & 2) ? 128 : 0);
+    if (n > 122) return;
+    u32 *o = st.oam;
+    for (u32 i = 0; i < 6; i++) {                             // 32 x 64, bitmap, priority 0, opaque
+        u32 y = i % 3 == 2 ? 112 : DY + 64 * (i % 3), x = i < 3 ? 512 - 24 : 240 + DX;
+        o[2 * i] = y | 0x0C00 | 0x8000 | (x | 0xC000) << 16;
+        *(u16 *)&o[2 * i + 1] = (u16)(0xF000 | (SIDE_PIX + (pg == 1 ? 0x20000 : 0)) >> 8);
+    }
+    u32 e = 0x42, wm = 0x00FF, wv = 0x1000;                   // window 1 for the columns; WININ
+    if (!win) e = 0;
+    else if (dc & 0x4000) { e = 0x40; wm = 0xFF00; wv = 0x10; on = 0x2000; }
+    else on = 0x4000;
+    if (e) { SR(e, 248 << 8 | 8); SR(e + 4, 192); SR(0x48, (st.io[0x20] & wm) | wv); }
+    else SR(0x4A, 0x10);
+    on |= 0x40 | (1u << 22);                                  // bitmap sprites: 1D, steps of 256 bytes
+    if (!(ln_st_c & 2)) on |= 0x1000;
+    else {
+        u16 *td = ln_td[ph];
+        if ((td[LN_ROWS - 1] & on & 0xFFFF) != (on & 0xFFFF)) {
+            for (u32 r = 0; r < LN_ROWS; r++) td[r] |= (u16)on;
+            DC_FlushRange(td, sizeof(ln_td[0]));
+        }
+    }
+    st.dispcnt |= on;
+    u32 w = ln_st_w[1], lo = ln_st_lo[1];                     // the same for the per-line rows that hold window registers
+    if (!w) return;
+    u16 *b = (u16 *)ln_tb[ph]; bool ch = false;
+    for (u32 q = 0; q < 3; q++) {
+        u32 f = e ? q == 0 ? e : q == 1 ? e + 4 : 0x48 : 0x4A, m = e && q == 2 ? wm : 0, v = !e ? 0x10 : q == 0 ? 248 << 8 | 8 : q == 1 ? 192 : wv;
+        if (f < lo || f >= lo + 4 * w || (!e && q)) continue;
+        u16 *c = b + (f - lo) / 2;
+        if ((c[2 * w * (LN_ROWS - 1)] & (u16)~m) == v) continue;   // these rows have it (tables are used again)
+        for (u32 r = 0; r < LN_ROWS; r++, c += 2 * w) *c = (u16)((*c & m) | v);
+        ch = true;
+    }
+    if (ch) DC_FlushRange(b, LN_ROWS * 4 * w);
+}
+__attribute__((noinline, long_call, section(".latez"))) static void stage_end(gba_t *g, int pg)
+{
+    extern u32 gba_pw, gba_pw_new; if (gba_pw | gba_pw_new) ln_pal(g);   // T153
+    side_cover(g, pg);
+}
 GBA_NWS(gbav_present) void gbav_present(gba_t *g)
 {
     u16 dc = io16(g, 0);
@@ -1130,7 +1205,8 @@ GBA_NWS(gbav_present) void gbav_present(gba_t *g)
     else if (mode >= 3) { stage_bitmap(g); gba_lnlog_n = 0; ln_st_w[0] = ln_st_w[1] = 0; ln_st_c = 0; }   // modes 6, 7: invalid
     else { stage_tiles(g, dc, mode); if (gbav_lnold) ln_build_old(g, dc, mode); else ln_build(g, dc, mode); }
     bd[ln_stage].n = 0;
-    { extern u32 gba_pw, gba_pw_new; if (gba_pw | gba_pw_new) ln_pal(g); }   // T153
+    stage_end(g, pg);                                         // T250
+    __asm__ volatile("b 1f\n .space 20\n1:");             // the code behind keeps its place
     st.page = (s8)pg;
     if (pg == 1 && mode < 3) st.dispcnt |= (2u << 24) | (2u << 27);   // tile modes: BG char/screen base + 128 KB (T172)
     st_ready = true;

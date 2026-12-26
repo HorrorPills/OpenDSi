@@ -1,4 +1,4 @@
-// Test of the updater module on a computer: test_host latest | get VERSION OUT | verify FILE.upd
+// Test of the updater module on a computer: test_host latest | get VERSION OUT | verify FILE.upd | report URL TEXT
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,5 +22,6 @@ int main(int c, char **v)
     if (!strcmp(v[1], "latest")) r = upd_main(&a, UPD_LATEST);
     if (!strcmp(v[1], "get")) { f = fopen(v[3], "wb"); strcpy(a.ver, v[2]); r = upd_main(&a, UPD_LOAD); fclose(f); }
     if (!strcmp(v[1], "verify")) { f = fopen(v[2], "rb"); fseek(f, 0, SEEK_END); a.size = (uint32_t)ftell(f) - UPD_HEAD; rewind(f); if (fread(a.head, 1, UPD_HEAD, f) != UPD_HEAD) return 9; r = upd_main(&a, UPD_VERIFY); }
+    if (!strcmp(v[1], "report")) { a.url = v[2]; a.text = v[3]; r = upd_main(&a, UPD_REPORT); }
     printf("%s: result=%d http=%d tls=%d ver=%s size=%u got=%zu cpu=%.0f ms\n", v[1], r, a.status, a.tls, a.ver, a.size, tot, (double)(clock() - t) * 1000 / CLOCKS_PER_SEC); return r;
 }

@@ -1,0 +1,162 @@
+// OpenDSi problem reports. Clean-room code. After a crash or a freeze of OpenDSi, CRASH.LOG on the card has the details. If the player said yes,
+// the next start makes a short text from them and update.c sends it to our relay. In the text: the OpenDSi version, the kind of the problem, the
+// place in the program, processor registers, and the code, revision and 12-letter title from the header of the game.
+// Not in it: file names, the console, Wi-Fi data, saves. A register or stack word that could be a piece of a text is sent as 0.
+#include <nds.h>
+#include <ctype.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "report.h"
+#include "telemetry.h"
+#define COLD __attribute__((noinline, section(".latez")))
+#define MARK ODSI_LOG_DIR "/SENT"                    // how much of CRASH.LOG is done
+#define PART_MAX 8192
+int rep_on __attribute__((section(".bzz")));
+
+COLD static long log_size(void) { struct stat s; return stat(LOG_CRASH, &s) ? 0 : (long)s.st_size; }
+COLD void rep_done(long end)
+{
+    char b[16]; int f = open(MARK, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (f < 0) return;
+    int n = snprintf(b, sizeof(b), "%ld\n", end);
+    if (write(f, b, (size_t)n) != n) { }
+    close(f);
+}
+COLD int rep_cfg(void)                               // the fourth number of volume.cfg (main.c)
+{
+    static bool done __attribute__((section(".bzz")));
+    if (done) return rep_on;
+    done = true;
+    char b[32]; int f = open(ODSI_DIR "/volume.cfg", O_RDONLY), n = f < 0 ? 0 : (int)read(f, b, 31);
+    if (f >= 0) close(f);
+    b[n > 0 ? n : 0] = 0;
+    char *p = b; int v = 0;
+    for (int i = 0; i < 4; i++) v = (int)strtol(p, &p, 10);       // no fourth number: 0
+    return rep_on = v == 1 || v == 2 ? v : 0;
+}
+COLD void rep_set(int on) { rep_on = on; if (on == 1) rep_done(log_size()); }
+
+COLD static bool texty(u32 w)                        // 3 or 4 letters: perhaps a part of a name
+{
+    int c = 0;
+    for (int i = 0; i < 4; i++, w >>= 8) c += (w & 255) >= 32 && (w & 255) < 127;
+    return c >= 3;
+}
+COLD static const char *val(const char *l, const char *key, char *out, size_t n)       // the value of " key=" in a line, up to the next space
+{
+    const char *p = l; size_t k = strlen(key), i = 0;
+    out[0] = 0;
+    while ((p = strstr(p, key))) { if (p > l && p[-1] == ' ' && p[k] == '=') break; p += k; }
+    if (!p) return NULL;
+    for (p += k + 1; *p && *p != ' ' && i < n - 1; p++) out[i++] = *p;
+    out[i] = 0;
+    return out;
+}
+COLD static size_t put(char *o, size_t at, size_t n, const char *k, const char *v)
+{
+    if (!v[0] || at + strlen(k) + strlen(v) + 3 > n) return at;
+    return at + (size_t)snprintf(o + at, n - at, "%s=%s\n", k, v);
+}
+COLD static size_t game(char *o, size_t at, size_t n, const char *path)                 // from the header of the game, not from its file name
+{
+    const char *e = strrchr(path, '.'); u8 h[0xC0]; char t[13], c[12]; int f;
+    bool gba = e && !strcasecmp(e, ".gba"), nds = e && !strcasecmp(e, ".nds");
+    at = put(o, at, n, "sys", gba ? "gba" : nds ? "nds" : "menu");
+    if ((!gba && !nds) || (f = open(path, O_RDONLY)) < 0) return at;
+    if (read(f, h, sizeof(h)) == (int)sizeof(h)) {
+        const u8 *q = h + (gba ? 0xAC : 0x0C); int k = 0;
+        for (int i = 0; i < 4; i++) k += (q[i] >= 'A' && q[i] <= 'Z') || (q[i] >= '0' && q[i] <= '9');
+        if (k == 4) { snprintf(c, sizeof(c), "%.4s-%d", (const char *)q, h[gba ? 0xBC : 0x1E]); at = put(o, at, n, "code", c); }
+        q = h + (gba ? 0xA0 : 0);
+        for (k = 0; k < 12; k++) { int x = toupper(q[k]); t[k] = (char)(x && x < 127 && (isalnum(x) || strchr(" .!&'_-", x)) ? x : ' '); }
+        while (k && t[k - 1] == ' ') k--;
+        t[k] = 0; for (e = t; *e == ' '; e++) { }
+        at = put(o, at, n, "title", e);
+    }
+    close(f);
+    return at;
+}
+COLD static size_t words(char *o, size_t at, size_t n, const char *key, const char *p, bool code)   // up to 16 hex words. code: only addresses in the program
+{
+    char b[16 * 9 + 1]; size_t k = 0;
+    for (int i = 0; i < 16; i++) {
+        char *e; while (*p == ' ') p++;
+        u32 w = strtoul(p, &e, 16);
+        if (e != p + 8) break;
+        p = e;
+        if (texty(w) || (code && (w - 0x01000000 >= 0x8000 && w - 0x02000000 >= 0x100000 && w - 0x03000000 >= 0x40000))) w = 0;
+        k += (size_t)snprintf(b + k, sizeof(b) - k, "%s%08lx", k ? " " : "", (unsigned long)w);
+    }
+    b[k] = 0;
+    return put(o, at, n, key, b);
+}
+COLD static size_t one(char *o, size_t n, char *rec, const char *ver, const char *rom)  // rec: the lines from EXCEPTION or HANG on
+{
+    char a[96], b[40], w[34]; size_t at = 0, k = 0; bool hang = false;
+    for (char *l = strtok(rec, "\n"); l; l = strtok(NULL, "\n")) {
+        char *t = strchr(l, ' ');
+        if (!t) continue;
+        t++;
+        if (!at) {
+            hang = !strncmp(t, "HANG ", 5);
+            at = put(o, at, n, "ver", ver); at = put(o, at, n, "kind", hang ? "freeze" : "crash");
+            at = game(o, at, n, rom);
+            val(t, "cpu", b, sizeof(b)); snprintf(a, sizeof(a), "%s ", b);
+            if (val(t, "kind", b, sizeof(b))) { strcat(a, b); strcat(a, " "); }
+            val(t, "stage", b, sizeof(b)); strcat(a, b);
+            for (const char *p = a; *p && k < 32; p++) w[k++] = (char)(isalnum((u8)*p) || *p == ' ' || *p == '_' ? tolower((u8)*p) : '_');
+            w[k] = 0;
+            at = put(o, at, n, "why", w);
+            at = put(o, at, n, "pc", val(t, "pc", b, 9) ? b : "");
+            unsigned long ms = l[0] == 'T' && l[1] == '=' ? strtoul(l + 2, NULL, 10) : 0;
+            snprintf(b, sizeof(b), "%lu", ms / 1000 % 1000000); at = put(o, at, n, "secs", b);
+        } else if (!strncmp(t, "REGS ", 5)) {
+            static const char *const r[16] = { "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr", "r15" };
+            char s[16 * 9 + 1]; k = 0; s[0] = 0;
+            for (int i = 0; i < 16; i++) k += (size_t)snprintf(s + k, sizeof(s) - k, "%s ", val(t, r[i], b, 9) && strlen(b) == 8 ? b : "00000000");
+            at = words(o, at, n, "regs", s, false);
+            if (val(t, "lr", b, 9) && strlen(b) == 8) at = put(o, at, n, "lr", b);
+        } else if (!strncmp(t, "STACK ", 6)) { const char *p = strstr(t, "words="); if (p) at = words(o, at, n, "stack", p + 6, true); }
+        else if (!strncmp(t, "GBA_HANG ", 9) && val(t, "pc", b, 9) && strlen(b) == 8) at = put(o, at, n, "gpc", b);
+    }
+    return at;
+}
+COLD int rep_next(char *out, size_t n, long *end)
+{
+    char m[16] = "", ver[12] = "", rom[96] = ""; int f; long at = 0, sz = log_size(); size_t r = 0;
+    if (rep_on != 1 || !sz) return 0;
+    if ((f = open(MARK, O_RDONLY)) >= 0) { if (read(f, m, 15) > 0) at = strtol(m, NULL, 10); close(f); }
+    if (at > sz || at < 0) at = 0;                   // a new CRASH.LOG
+    if (sz - at < 40 || (f = open(LOG_CRASH, O_RDONLY)) < 0) return 0;
+    char *b = malloc(PART_MAX + 1);
+    if (!b) { close(f); return 0; }
+    long len = lseek(f, at, SEEK_SET) == at ? (long)read(f, b, PART_MAX) : 0;
+    close(f);
+    b[len > 0 ? len : 0] = 0;
+    *end = at + (len > 0 ? len : sz - at);           // nothing useful in this part: over
+    char *first = NULL, *stop = NULL;
+    for (char *l = b; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+        char *t = strchr(l, ' '), *nl = strchr(l, '\n');
+        if (!t || !nl || t > nl) continue;
+        t++;
+        bool ctx = !strncmp(t, "CONTEXT ", 8), bad = !strncmp(t, "EXCEPTION ", 10) || !strncmp(t, "HANG ", 5);
+        if (first && (ctx || bad)) { stop = l; break; }
+        if (ctx) {
+            *nl = 0; val(t, "ver", ver, sizeof(ver));
+            char *p = strstr(t, " rom="); snprintf(rom, sizeof(rom), "%s", p ? p + 5 : "");         // a path can have spaces: to the end of the line
+            *nl = '\n';
+        }
+        if (bad) first = l;
+    }
+    if (first) {
+        if (stop) { *end = at + (stop - b); *stop = 0; }
+        r = one(out, n, first, ver, rom);
+        if (!ver[0]) r = 0;                          // which version: unknown
+    }
+    free(b);
+    return (int)r ? 1 : -1;                          // -1: skip this part
+}

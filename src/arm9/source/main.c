@@ -19,6 +19,7 @@
 #include "net.h"
 #include "ui.h"
 #include "update.h"
+#include "report.h"
 #include "telemetry.h"
 
 #define MAX_ENTRIES 512
@@ -1387,11 +1388,13 @@ static void volume_set(u32 pct, bool save)
     if (pct > 100) pct = 100;
     gbaa_volume_pct = pct;
     if (save && tm_sd_ok) {
+        int rp = rep_cfg();
         FILE *f = fopen(ODSI_DIR "/volume.cfg", "w");
-        if (f) { fprintf(f, "%lu %d %d\n", (unsigned long)pct, ui_dark, (int)upd_off); fclose(f); }
+        if (f) { fprintf(f, "%lu %d %d %d\n", (unsigned long)pct, ui_dark, (int)upd_off, rp); fclose(f); }
     }
     BOOTLOG("VOLUME", "pct=%lu saved=%d", (unsigned long)pct, (int)save);
 }
+__attribute__((noinline, section(".latez"))) void cfg_save(void) { extern u32 gbaa_volume_pct; volume_set(gbaa_volume_pct, true); }
 static void volume_load(void)
 {
     FILE *f = tm_sd_ok ? fopen(ODSI_DIR "/volume.cfg", "r") : NULL;
@@ -1455,8 +1458,8 @@ static int settings_ui(void)
         { "DSi volume", &set_hv, 0, 31, 1, " / 31", set_hw_apply },
         { "Brightness", &set_hb, 1, 5, 1, " / 5", set_hw_apply },
     };
-    int gv = set_gv, hv = set_hv, hb = set_hb, dk = ui_dark, uo = upd_off, r = ui_settings(it, hw ? 3 : 1);
-    if (set_gv != gv || dk != ui_dark || uo != upd_off) volume_set((u32)set_gv, true);
+    int gv = set_gv, hv = set_hv, hb = set_hb, dk = ui_dark, uo = upd_off, ro = rep_on, r = ui_settings(it, hw ? 3 : 1);
+    if (set_gv != gv || dk != ui_dark || uo != upd_off || ro != rep_on) volume_set((u32)set_gv, true);
     if (hw && (set_hv != hv || set_hb != hb)) dsihw_set(set_hv, set_hb - 1, true);
     return r;
 }

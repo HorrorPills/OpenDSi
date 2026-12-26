@@ -12,7 +12,7 @@
 <header><div class="in"><a href="index.html"><img src="img/logo.png" alt="OpenDSi, home" width="640" height="248"></a><nav aria-label="Main"><a href="install.html">Installation</a><a href="manual.html" aria-current="page">Manual</a><a href="https://github.com/HorrorPills/OpenDSi/blob/main/COMPATIBILITY.md">Game list</a><a href="https://github.com/HorrorPills/OpenDSi">GitHub</a></nav></div></header>
 <main>
 <div class="top band"><div class="in"><h1>Manual</h1></div></div>
-<div class="band" style="padding-top:0"><div class="in doc"><nav class="toc" aria-label="On this page"><a href="#buttons">Buttons</a><a href="#saves">Saves</a><a href="#upload">Games and saves by Wi-Fi</a><a href="#settings">Settings</a><a href="#wifi">Wi-Fi and the clock</a><a href="#online">Online play in DS games</a><a href="#help">If something goes wrong</a></nav><div>
+<div class="band" style="padding-top:0"><div class="in doc"><nav class="toc" aria-label="On this page"><a href="#buttons">Buttons</a><a href="#saves">Saves</a><a href="#upload">Games and saves by Wi-Fi</a><a href="#settings">Settings</a><a href="#wifi">Wi-Fi and the clock</a><a href="#online">Online play in DS games</a><a href="#reports">Crash reports</a><a href="#help">If something goes wrong</a></nav><div>
 <section id="buttons"><h2>Buttons</h2>
 <h3>In the menu</h3><div class="tw"><table><tr><th>Button</th><th>What it does</th></tr>
 <tr><td>A, or a tap</td><td>Open, or start the game</td></tr><tr><td>B</td><td>Back</td></tr><tr><td>Up, Down</td><td>One game up or down</td></tr><tr><td>Left, Right</td><td>One page up or down</td></tr><tr><td>L, R</td><td>Previous or next letter</td></tr><tr><td>X</td><td>Mark as a favorite</td></tr><tr><td>Y</td><td>Delete the game. If it has a save, OpenDSi asks if you want to keep it</td></tr><tr><td>START</td><td>Settings</td></tr><tr><td>SELECT</td><td>Home screen</td></tr></table></div>
@@ -27,7 +27,7 @@
 <p>While Upload is open, everyone in your network can add and delete files. Press <strong>B</strong> to close it.</p></section>
 <section id="settings"><h2>Settings</h2>
 <img class="pic" src="img/screen_settings.png" alt="The settings screen" width="256" height="384">
-<ul><li><strong>Game volume:</strong> only for GBA games.</li><li><strong>DSi volume, Brightness:</strong> for the whole console.</li><li><strong>Wi-Fi:</strong> choose a network or turn it off.</li><li><strong>Dark mode:</strong> Off, On, or At night (19:00 to 7:00).</li><li><strong>Look for updates:</strong> On or Off.</li><li><strong>Region:</strong> time zone and summer time.</li><li><strong>SD card test:</strong> a slow card can make games stutter.</li></ul></section>
+<ul><li><strong>Game volume:</strong> only for GBA games.</li><li><strong>DSi volume, Brightness:</strong> for the whole console.</li><li><strong>Wi-Fi:</strong> choose a network or turn it off.</li><li><strong>Dark mode:</strong> Off, On, or At night (19:00 to 7:00).</li><li><strong>Look for updates:</strong> On or Off.</li><li><strong>Crash reports:</strong> On or Off. See <a href="#reports">Crash reports</a>.</li><li><strong>Region:</strong> time zone and summer time.</li><li><strong>SD card test:</strong> a slow card can make games stutter.</li></ul></section>
 <section id="wifi"><h2>Wi-Fi and the clock</h2>
 <p>OpenDSi uses Wi-Fi to set the clock, to add games, and to look for a new version of OpenDSi on GitHub at each start.</p>
 <ul><li>Use a 2.4 GHz network. Open, WEP and WPA2 networks work.</li><li>The password is stored as plain text in <code>/OpenDSi/wifi.cfg</code>. Remove this file before you give the card to someone else.</li></ul></section>
@@ -36,6 +36,11 @@
 <p><a href="https://wiimmfi.de/">Wiimmfi</a> replaces the closed Nintendo servers. Set it up in the DSi menu:</p>
 <ol><li>Open <strong>System Settings</strong>, <strong>Internet</strong>, <strong>Connection Settings</strong>.</li><li>Select connection 1, 2 or 3 and set up your network.</li><li>Set <strong>Auto-obtain DNS</strong> to <strong>No</strong>.</li><li>Enter <code>178.62.43.212</code> as the primary and the secondary DNS server (<a href="https://kaeru.world/projects/wfc/">source</a>).</li></ol>
 <p>Most DS games need an open or WEP network. These are not secure: use a guest network, and turn it off after you play.</p></section>
+<section id="reports"><h2>Crash reports</h2>
+<p>OpenDSi asks one time if it may send crash reports. They are off until you select <strong>Yes</strong>. You can change this in Settings.</p>
+<p>After a crash or a freeze, OpenDSi sends a report at the next start with Wi-Fi. A report has:</p>
+<ul><li>the OpenDSi version</li><li>the game code and the title from the header of the game</li><li>how long the game ran</li><li>the type and place of the crash, with processor data (registers and stack addresses)</li></ul>
+<p>A report never has files, file names, your game list, saves, Wi-Fi data or the ID of your console. The reports go to a Cloudflare server. We do not store your IP address. The <a href="https://github.com/HorrorPills/OpenDSi/blob/main/relay/worker.js">server program</a> is public.</p></section>
 <section id="help"><h2>If something goes wrong</h2>
 <h3>A GBA game is slow or its sound crackles</h3><p>Some games have slow scenes. See the <a href="https://github.com/HorrorPills/OpenDSi/blob/main/COMPATIBILITY.md">game list</a>.</p>
 <h3>Games stutter when they load</h3><p>Run the SD card test in Settings. If the card is slow, use another one.</p>

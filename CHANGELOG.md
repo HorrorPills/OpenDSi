@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.4
+
+**Game Boy Advance**
+- **No more bars beside the picture.** In many games, the narrow strips left and right of the picture showed a bright colour or wrong tiles. They are black now.
+- **The clock works in more romhacks,** for example in Pokémon Unbound: no warning at the start, and day and night follow the clock of your DSi.
+- Large romhacks have fewer short stops.
+- Shorter pauses when a game reads its save, for example in Jurassic Park III: Park Builder.
+
+**Crash reports (new, off until you say yes)**
+- OpenDSi asks one time if it may send a short report after a crash. It has the OpenDSi version, the title of the game and the place of the crash. It never has files, saves or Wi-Fi data. You can turn it off in Settings. Details are in the [manual](https://horrorpills.github.io/OpenDSi/manual.html#reports).
+
 ## 0.5.3
 
 **Nintendo DS**

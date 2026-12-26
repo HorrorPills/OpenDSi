@@ -1114,11 +1114,9 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
     // Cartridge clock: test runs follow emulated time (same values as the Mac
     // reference), play uses the DSi clock.
     static gba_rtc_t rtc_state;
-    g->rtc = NULL;
-    if (gba_cart_rtc) {
-        rtc_state.now = play ? clock_now : NULL;
-        g->rtc = &rtc_state;
-    }
+    rtc_state.lib = gba_cart_rtc;                       // T249: else at the first use of the port
+    rtc_state.now = play ? clock_now : NULL;
+    g->rtc = &rtc_state;
     gba_reset(g);
     if (gba_state_file[0] && !state_begin(&r, out)) return false;   // savestate (batch: measure a scene, not the boot)
     gba_long_beat = run_long_beat;      // long BIOS calls keep the watchdog quiet

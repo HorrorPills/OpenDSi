@@ -20,6 +20,11 @@
 
 enum { S_IDLE, S_CMD, S_READ, S_WRITE, S_DONE };
 
+#ifdef ARM9
+#define RTC_COLD __attribute__((noinline, section(".latez")))      // T249: grown; the pad keeps the code behind at its place (cache sets)
+#else
+#define RTC_COLD
+#endif
 static u8 bcd(u32 v) { return (u8)((v / 10) << 4 | (v % 10)); }
 static u32 unbcd(u8 v) { return (v >> 4) * 10u + (v & 15u); }
 static bool leap(u32 y) { return y % 4 == 0 && (y % 100 || y % 400 == 0); }
@@ -80,6 +85,7 @@ static u8 pins(const gba_rtc_t *c)
 void gba_rtc_patch(gba_t *g, u8 *page0)
 {
     gba_rtc_t *c = g->rtc;
+    if (!c->live) return;
     if (c->ctrl & 1) {
         page0[0xC4] = pins(c); page0[0xC5] = 0;
         page0[0xC6] = c->dir;  page0[0xC7] = 0;
@@ -175,10 +181,17 @@ static void lines(gba_t *g)
     c->sck = sck;
 }
 
-void gba_rtc_write(gba_t *g, u32 a, u16 v)
+RTC_COLD void gba_rtc_write(gba_t *g, u32 a, u16 v)
 {
     gba_rtc_t *c = g->rtc;
     if ((a >> 24) - 8 >= 6) return;              // not Game Pak ROM space
+    if (!c->live) {                              // T249: the clock's select and clock pins as outputs: a game with its own clock code
+        a &= 0x01FFFFFF;                         // (rumble and tilt cartridges drive other pins)
+        if (a == 0xC4) c->data = v & 0xF;
+        else if (a == 0xC8) c->ctrl = v & 1;
+        if (a != 0xC6 || (v & 5) != 5) return;
+        c->live = true;
+    }
     switch (a & 0x01FFFFFF) {
     case 0xC4: c->data = v & 0xF; lines(g); break;
     case 0xC6: c->dir = v & 0xF; lines(g); break;
@@ -188,15 +201,19 @@ void gba_rtc_write(gba_t *g, u32 a, u16 v)
     patch_now(g);
 }
 
-void gba_rtc_reset(gba_t *g)
+RTC_COLD void gba_rtc_reset(gba_t *g)
 {
     gba_rtc_t *c = g->rtc;
     u64 (*now)(void *) = c->now;
     void *ctx = c->ctx;
+    bool lib = c->lib;
     memset(c, 0, sizeof(*c));
-    c->now = now; c->ctx = ctx;
+    c->now = now; c->ctx = ctx; c->lib = c->live = lib;
     c->status = 0x40;                            // 24-hour mode, power never lost
     const u8 *p = gba_rom_page0(g);              // (no patch yet: have_orig is false)
     memcpy(c->orig, p + 0xC4, 6);
     c->have_orig = true;
 }
+#ifdef ARM9
+__asm__(".pushsection .text.gba_rtc_patch, \"ax\", %progbits\n .space 0xd4\n .popsection\n");
+#endif

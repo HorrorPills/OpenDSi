@@ -124,11 +124,12 @@ typedef enum {
 } stop_t;
 
 // Cartridge real-time clock (gba_rtc.c). Lives outside gba_t (DTCM is full):
-// the frontend gives the core a pointer for games with a clock (SIIRTC_V...).
+// the frontend always gives the core a pointer. lib: the game has the clock library (SIIRTC_V...).
+// T249: live: the clock is there; without the library from the moment the game drives its pins (romhacks with their own clock code: Pokemon Unbound).
 typedef struct gba_rtc {
     u8 data, dir, ctrl, chip_sio;      // port registers; SIO as driven by the RTC
     u8 state, bit, shift, cmd, idx, len, status;
-    bool cs, sck, have_orig;
+    bool cs, sck, have_orig, lib, live;
     u8 buf[7];
     u8 orig[6];                        // ROM bytes under the port registers
     s64 offset;                        // game clock - time source (s)

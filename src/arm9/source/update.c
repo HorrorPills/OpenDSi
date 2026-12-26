@@ -22,6 +22,7 @@
 #include "clock.h"
 #include "crash.h"
 #include "net.h"
+#include "report.h"
 #include "telemetry.h"
 #include "../../updater/upd.h"
 #include "../../common/odsi_shared.h"
@@ -170,6 +171,24 @@ static int install(upd_fn_t fn, upd_api_t *a)
     if (rename(PART, self)) { rename(OLD, self); return UE_CARD; }
     return UE_OK;
 }
+// The problem reports (report.c): after the check for an update, the same module and the same memory.
+#define RELAY "https://opendsi-reports.opendsi.workers.dev/r"
+__attribute__((noinline, section(".latez"))) static void reports(upd_fn_t fn, upd_api_t *a)
+{
+    char *o = malloc(1500); long end; int k = 0, sent = 0;
+    for (int i = 0; o && !stop && i < 40 && sent < 4 && (k = rep_next(o, 1500, &end)); i++, rest()) {
+        if (k > 0) {
+            u32 t0 = tm_ms(); a->url = RELAY; a->text = o;
+            int r = fn(a, UPD_REPORT);
+            a->text = NULL;
+            BOOTLOG("REPORT", "result=%d http=%d tls=%d bytes=%u ms=%lu", r, a->status, a->tls, (unsigned)strlen(o), (unsigned long)(tm_ms() - t0));
+            if (r && a->status != 400 && a->status != 413) break;        // not sent: at the next start
+            sent++;
+        }
+        rep_done(end);
+    }
+    free(o);
+}
 static int thread(void *arg)
 {
     bool inst = arg != NULL; int r = UE_STOP; void *mod = NULL; upd_api_t *a = NULL; upd_fn_t fn; u32 t0 = tm_ms();
@@ -184,10 +203,11 @@ static int thread(void *arg)
         *a = (upd_api_t){ .dial = u_dial, .send = u_send, .recv = u_recv, .hang = u_hang, .sink = u_sink, .back = u_back, .mem = a + 1, .repo = "/HorrorPills/OpenDSi" };
         for (int i = 0; i < 8; i++) { a->seed[i] = tm_us() * 2654435761u ^ (u32)time(NULL) ^ (u32)REG_VCOUNT << 20 ^ crash_main_beat << i; rest(); }
         t0 = tm_ms(); api_size = &a->size;
-        r = inst ? install(fn, a) : fn(a, UPD_LATEST);
+        r = inst ? install(fn, a) : upd_off ? UE_OK : fn(a, UPD_LATEST);
         upd_size = a->size;
         if (!inst && !r && newer(a->ver, ODSI_VERSION)) { strcpy(upd_ver, a->ver); upd_state = UPS_NEW; }
         BOOTLOG("UPDATE", "%s result=%d http=%d tls=%d version=%.15s bytes=%lu ms=%lu", inst ? "install" : "check", r, a->status, a->tls, a->ver, (unsigned long)upd_got, (unsigned long)(tm_ms() - t0));
+        if (!inst && rep_on == 1) reports(fn, a);
     } else BOOTLOG("UPDATE", "module=%d memory=%d self=%s", fn != NULL, a != NULL, self);
     api_size = NULL; free(a); free(mod);
 end:
@@ -206,7 +226,7 @@ static bool begin(void *arg)
 void upd_check(const char *path)
 {
     static bool once;
-    if (once || upd_off || !isDSiMode() || !path[0] || !net_ui_state()) return;      // Wi-Fi is off: nothing to ask
+    if (once || (upd_off && rep_on != 1) || !isDSiMode() || !path[0] || !net_ui_state()) return;      // Wi-Fi is off: nothing to ask
     self = path; once = begin(NULL);
 }
 bool upd_install(void) { upd_got = upd_size = 0; upd_state = UPS_LOAD; if (begin((void *)(uintptr_t)1)) return true; upd_err = UE_CARD; upd_state = UPS_FAIL; return false; }
