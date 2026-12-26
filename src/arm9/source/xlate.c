@@ -678,13 +678,22 @@ __attribute__((target("arm"), noinline)) static void drain_wb(void)
 static struct { u32 at, val; } lit[128];
 
 static int xl_nmax = AMAX;              // records per block now (halved for a retry after a cap overflow)
-__attribute__((target("arm"), optimize("O2"))) __attribute__((noinline)) static void E(u32 w)
+__asm__(".pushsection .text\n .section .text.emit_stubs,\"ax\",%progbits\n .section .text.gba_bus_fix,\"ax\",%progbits\n .section .text.gba_rdp,\"ax\",%progbits\n .section .text.vimm_ok,\"ax\",%progbits\n .section .text.drain_wb,\"ax\",%progbits\n .section .text.E,\"ax\",%progbits\n .section .text.ldr_g,\"ax\",%progbits\n .section .text.str_g,\"ax\",%progbits\n .section .text.b_word,\"ax\",%progbits\n .section .text.mark_base,\"ax\",%progbits\n .section .text.rm_lit,\"ax\",%progbits\n .section .text.emit_smc_chk,\"ax\",%progbits\n .section .text.fast_bias,\"ax\",%progbits\n .section .text.emit_rsmc_chk,\"ax\",%progbits\n .section .text.scratch_need,\"ax\",%progbits\n .section .text.dp_pc_reg,\"ax\",%progbits\n .section .text.dp_pc_imm,\"ax\",%progbits\n .section .text.count_uses,\"ax\",%progbits\n .section .text.tloop_has_counter,\"ax\",%progbits\n .section .text.thumb_seq,\"ax\",%progbits\n .space 120\n .section .text.set_seq,\"ax\",%progbits\n .section .text.ax_unswap,\"ax\",%progbits\n .section .text.dtab_clear,\"ax\",%progbits\n .section .text.dtab_x_clear,\"ax\",%progbits\n .section .text.dtab_a_clear,\"ax\",%progbits\n .section .text.shared_return,\"ax\",%progbits\n .section .text.tmul,\"ax\",%progbits\n .space 84\n .section .text.addsub_imm,\"ax\",%progbits\n .section .text.addsub_reg,\"ax\",%progbits\n .section .text.mem_kind,\"ax\",%progbits\n .section .text.get_reg,\"ax\",%progbits\n .space 332\n .section .text.src_ptr,\"ax\",%progbits\n .section .text.rom_span,\"ax\",%progbits\n .section .text.emit_link_irq_gate,\"ax\",%progbits\n .section .text.emit_tx,\"ax\",%progbits\n .section .text.mirror_check,\"ax\",%progbits\n .section .text.slot_note,\"ax\",%progbits\n .section .text.rd_drop,\"ax\",%progbits\n .section .text.vimm_cmp,\"ax\",%progbits\n .section .text.unlikely.xl_dma_store,\"ax\",%progbits\n .section .text.reach,\"ax\",%progbits\n .section .text.bad_gen,\"ax\",%progbits\n .section .text.rd_untarget,\"ax\",%progbits\n .space 36\n .section .text.slots_evict,\"ax\",%progbits\n .section .text.tier_room,\"ax\",%progbits\n .section .text.tier_mpu,\"ax\",%progbits\n .section .text.copy_xlink,\"ax\",%progbits\n .section .text.ximm_put,\"ax\",%progbits\n .section .text.add_miss,\"ax\",%progbits\n .section .text.emit_fast_prefix,\"ax\",%progbits\n .section .text.fast_ram_hit,\"ax\",%progbits\n .section .text.rom_arm,\"ax\",%progbits\n .section .text.areg_value,\"ax\",%progbits\n .space 432\n .section .text.rom_thumb,\"ax\",%progbits\n .section .text.emit_state_regs.constprop.0,\"ax\",%progbits\n .section .text.ax_b.constprop.0,\"ax\",%progbits\n .section .text.add_big.constprop.0,\"ax\",%progbits\n .space 24\n .section .text.emit_mark.constprop.0,\"ax\",%progbits\n .section .text.emit_mark2,\"ax\",%progbits\n .section .text.xl_hbl_lim.constprop.0,\"ax\",%progbits\n .section .text.is_ldr_pc,\"ax\",%progbits\n .section .text.tier_init.isra.0,\"ax\",%progbits\n .section .text.epi_branch.constprop.0,\"ax\",%progbits\n .section .text.fm_get,\"ax\",%progbits\n .section .text.emit_stub.constprop.0,\"ax\",%progbits\n .section .text.emit_rstub.constprop.0,\"ax\",%progbits\n .section .text.gw_ldmark,\"ax\",%progbits\n .section .text.exit_to.constprop.0,\"ax\",%progbits\n .section .text.exit_link,\"ax\",%progbits\n .section .text.exit_dyn,\"ax\",%progbits\n .section .text.emit_mul,\"ax\",%progbits\n .space 488\n .section .text.emit_mull,\"ax\",%progbits\n .section .text.emit_dp_vimm,\"ax\",%progbits\n .section .text.direct_ram,\"ax\",%progbits\n .section .text.emit_const,\"ax\",%progbits\n .section .text.due_check,\"ax\",%progbits\n .section .text.trefill_k.constprop.0,\"ax\",%progbits\n .section .text.exit_branch.constprop.0,\"ax\",%progbits\n .section .text.classify,\"ax\",%progbits\n .section .text.tier_move,\"ax\",%progbits\n .section .text.stubs_rebuild,\"ax\",%progbits\n .section .text.arena_reset,\"ax\",%progbits\n .section .text.epoch_new,\"ax\",%progbits\n .section .text.gba_xl_io_hbl,\"ax\",%progbits\n .section .text.jita_tier_log,\"ax\",%progbits\n .section .text.jita_alloc,\"ax\",%progbits\n .section .text.jita_mirror,\"ax\",%progbits\n .section .text.jita_init,\"ax\",%progbits\n .popsection\n"); // T236 gap
+// T236: small translator functions used for every instruction of a new block: they were in main RAM (a scene change spends 11 % of its time in these 2 KB).
+#ifndef ODSI_DEV
+#define XT_NW __attribute__((section(".nwtail02")))
+#define FM_NW __attribute__((noinline, section(".nwtail02"), target("thumb"), optimize("Os")))
+#else
+#define XT_NW
+#define FM_NW FM_FN
+#endif
+XT_NW __attribute__((target("arm"), optimize("O2"))) __attribute__((noinline)) static void E(u32 w)
 {
     if (cn >= climit || cn >= e_cap) { ovf = true; if (cn < climit) ovf_cap = true; return; }
     cb[cn++] = w;
 }
 
-static void ldr_const(u32 cond, u32 rd, u32 val)
+XT_NW static void ldr_const(u32 cond, u32 rd, u32 val)
 {
     if (nlit >= 128) { ovf = true; ovf_cap = true; return; }
     lit[nlit].at = cn; lit[nlit].val = val; nlit++;
@@ -752,7 +761,7 @@ static const u32 *reach(const u32 *to)
     IC_InvalidateRange(w, 8);
     return w;
 }
-static u32 bl_abs(const u32 *to) { to = reach(to); return 0xEB000000 | (((s32)(to - (cb + cn + 2))) & 0x00FFFFFF); }
+XT_NW static u32 bl_abs(const u32 *to) { to = reach(to); return 0xEB000000 | (((s32)(to - (cb + cn + 2))) & 0x00FFFFFF); }
 
 // -------------------------------------------------- other accesses -------
 // A load or store that is not RAM or Game Pak ROM (a stub jumps to
@@ -827,7 +836,7 @@ u32 xl_sgw[5];                          // DEV: v108 save gate: unknown exit, ev
 // v108: the checks of xl_io_do for a stub's native 0x0E byte access (no
 // event due at it, far from the next event); loads also set g->bus_pc (as
 // rd8). Returns 0 = the helper / interpreter. r10 = the block's counts.
-GBA_NWS(xl_save_gate) __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate(gba_t *g, u32 r10, const u32 *site, bool load)
+__attribute__((always_inline, target("arm"), optimize("O2"))) static inline u32 xl_save_gate(gba_t *g, u32 r10, const u32 *site, bool load)
 {
 #ifdef ODSI_DEV
     if (g->xvj_ptr) return 0;           // XLVERIFY: as xl_io_do
@@ -847,19 +856,44 @@ GBA_NWS(xl_save_gate) __attribute__((used, target("arm"), optimize("O2"))) stati
     if (load && !gba_xlnobuspc) g->bus_site = (u32)(uintptr_t)site;
     return 1;
 }
+#ifndef ODSI_DEV
+extern const u8 *gba_svb;                // T235: the save bytes of rs_svf / rs_svs (the bank), NULL: the C gate (chip ID mode, bank just changed)
+void rs_patch_sv(u32 *miss);
+void rs_patch_ss(u32 *miss);
+#endif
 // T163: loads: the host address of the byte (0 = the helper), flash too (Pokemon reads its 64 KB save byte by byte: the gate's checks
 // and then the whole helper for each one).
 GBA_NWS(xl_save_gate_ld) __attribute__((used, target("arm"), optimize("O2"))) static const u8 *xl_save_gate_ld(gba_t *g, u32 r10, const u32 *site, u32 a)
 {
     if (!xl_save_gate(g, r10, site, true)) return NULL;
     u32 ty = g->save_type;
-    if (ty == GBA_SAVE_SRAM) return &g->sram[a & 0x7FFF];
-    if (ty != GBA_SAVE_FLASH64 && ty != GBA_SAVE_FLASH128) return &g->xl_wsink[1];      // 0xFF
-    a &= 0xFFFF;
-    if (g->flash_id_mode && a < 2) return NULL;
-    return &g->sram[(u32)g->flash_bank << 16 | a];
+    if (ty > GBA_SAVE_SRAM) return &g->xl_wsink[1];               // 0xFF
+    const u8 *b = g->sram;
+    if (ty == GBA_SAVE_SRAM) a &= 0x7FFF;
+    else {
+        a &= 0xFFFF;
+        if (g->flash_id_mode) return a < 2 ? NULL : &b[(u32)g->flash_bank << 16 | a];
+        b += (u32)g->flash_bank << 16;
+    }
+#ifndef ODSI_DEV
+    gba_svb = b;                                                  // T235: the next time this site goes to rs_svf / rs_svs
+    u32 bl = site[-1];                                            // a call of the load stub (any mirror of the ITCM)
+    if ((bl >> 24) == 0xEB) { void (*f)(u32 *) = rs_patch_sv; __asm__("" : "+r"(f)); f((u32 *)(uintptr_t)site); }
+#endif
+    return &b[a];
 }
-GBA_NWS(xl_save_gate_st) __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate_st(gba_t *g, u32 r10, const u32 *site) { return xl_save_gate(g, r10, site, false); }
+GBA_NWS(xl_save_gate_st) __attribute__((used, target("arm"), optimize("O2"))) static u32 xl_save_gate_st(gba_t *g, u32 r10, const u32 *site)
+{
+    if (!xl_save_gate(g, r10, site, false)) return 0;
+#ifndef ODSI_DEV
+    if (g->save_type <= GBA_SAVE_SRAM) {                          // T235: as xl_save_gate_ld
+        if (g->save_type == GBA_SAVE_SRAM) gba_svb = g->sram;
+        u32 bl = site[-1];
+        if ((bl >> 24) == 0xEB && !(((u32)(uintptr_t)(site + 1) + (u32)((s32)(bl << 8) >> 6) - (u32)(uintptr_t)stub_st[0][0]) & ~0xFF8000u)) { void (*f)(u32 *) = rs_patch_ss; __asm__("" : "+r"(f)); f((u32 *)(uintptr_t)site); }
+    }
+#endif
+    return 1;
+}
 
 // TM2CNT_H / TM3CNT_H (16-bit), enable changing (start or stop), no
 // cascade (in it or in TM3 counting TM2). Stop: the timer first advances by
@@ -907,6 +941,19 @@ GBA_NWS(xl_io_rare) __attribute__((noinline)) static bool xl_lazy_st(gba_t *g, u
     if (off == 0x203) val <<= 8; else if (off < 0x202) val = os >> 16 == 4 ? val >> 16 : 0;
     return (ie | val) & ((u32)g->irq_lazy << 3);
 }
+// T236: LDRH of a serial register (Fortress: 2,200 per frame, ~500 cycles each): the next time this site goes to rs_ldt.
+#ifndef ODSI_DEV
+void rs_patch(u32 *miss, u32 a);
+#endif
+__attribute__((noinline, section(".late9"))) static s32 xl_sio_ld(gba_t *g, u32 off, const u32 *site)
+{
+    s32 v = (s32)gba_io_read_ns(g, 0x04000000 + off, 2);
+    g->io_reads--;                                              // the caller counts it
+#ifndef ODSI_DEV
+    if (((u32)(uintptr_t)site & 3) == 0 && site) rs_patch((u32 *)(uintptr_t)site, 0x04000000 + off);
+#endif
+    return v;
+}
 GBA_NWS(xl_io_rare) __attribute__((noinline)) static s32 xl_io_rare(gba_t *g, u32 os, const u32 *saved, const u32 *site)   // os: off | size << 24
 {
     u32 off = os & 0x00FFFFFE, sh = os >> 24 == 1 ? 8 * (os & 1) : 0, mk = os >> 24 == 1 ? 0xFF : 0xFFFF;   // T184: bytes (the serial library of Doom 2)
@@ -921,7 +968,9 @@ GBA_NWS(xl_io_rare) __attribute__((noinline)) static s32 xl_io_rare(gba_t *g, u3
         g->io_mask |= 4;
         return (s32)((v & 0xFFFF) >> sh & mk);
     }
-    if (!((off >= 0x100 && off < 0x110) || (off >= 0x120 && off < 0x12C) || off == 0x134 || (off >= 0x008 && off < 0x010))) return -1;
+    if (os - 0x02000120u < 12) { s32 (*f)(gba_t *, u32, const u32 *) = xl_sio_ld; __asm__("" : "+r"(f)); return f(g, off, site); }   // T236
+    u32 k = off >> 3;                                           // T236: 0x008-0x00F, 0x100-0x137, 0x204-0x207 (WAITCNT: the EEPROM library reads it before each transfer)
+    if (k - 0x20 >= 7 && k != 1 && k != 0x40) return -1;        // (0x200-0x203 do not come here)
     s32 v = (s32)gba_io_read_ns(g, 0x04000000 + off, 2);
     g->io_reads--;                                              // the caller counts it
     return (s32)((u32)v >> sh & mk);
@@ -1635,6 +1684,14 @@ static void save_time(bool load)
 // (r11 = host), or the helper jump (r0 free: odsi_xl_io reads r11).
 static void emit_save_access(bool load, u32 jr_at, u32 ret_at)
 {
+#ifndef ODSI_DEV
+    if (load) {                         // T235: the code is in NWRAM (rs_sv_code); sv_tr: the way there for a site in ITCM (too far for a BL)
+        extern const u32 rs_svgate[1], rs_svf[1], rs_svs[1], *sv_tr;
+        E(0xE51FF004); E((u32)(uintptr_t)rs_svgate);                    // ldr pc, [pc, #-4]
+        sv_tr = cb + cn; E(0xE51FF004); E((u32)(uintptr_t)(tg->save_type == GBA_SAVE_SRAM ? rs_svs : rs_svf));
+        return;
+    }
+#endif
     if (load) {                         // T163
         E(0xE92D500E);                  // stmfd sp!, {r1-r3, r12, lr}
         E(0xE1A0000C);                  // mov r0, r12       (g)
@@ -1699,6 +1756,10 @@ static void emit_save_access(bool load, u32 jr_at, u32 ret_at)
     cb[b2] = b_word(0x3, b2, cn);
     E(0xE49D1004);                      // ldr r1, [sp], #4
     E(0xE59CF000 | OFF_XLIO);           // ldr pc, [r12, #xl_io]
+#ifndef ODSI_DEV
+    extern const u32 rs_ssf[1], rs_sss[1], *ss_tr;
+    ss_tr = cb + cn; E(0xE51FF004); E((u32)(uintptr_t)(tg->save_type == GBA_SAVE_SRAM ? rs_sss : rs_ssf));     // T235: as sv_tr
+#endif
 }
 
 // v152b (review E5): r11 (canonical RAM address) in [xl_lo, xl_hi): a store into the
@@ -2625,7 +2686,7 @@ extern const u32 rs_ldt[1];
 __asm__(".pushsection .nwram.text.rs_ldt, \"ax\", %progbits\n .arm\n .balign 32\n .global rs_ldt\n"
     "rs_ldt:\n str r0, [sp, #-4]!\n push {r1-r9}\n mrs r1, cpsr\n ldr r2, [r12, #0x9c]\n sub r11, r11, #0x04000000\n subs r2, r2, r10\n ble 8f\n"
     "    add r9, r12, #0xa00\n cmp r11, #0\n ldreqh r5, [r9, #-0x5c]\n beq 6f\n"                       // DISPCNT
-    "    sub r3, r11, #0x100\n mov r4, r3, ror #2\n cmp r4, #3\n bhi 8f\n"                               // r4 = the timer
+    "    sub r3, r11, #0x100\n mov r4, r3, ror #2\n cmp r4, #3\n bhi rs_lds\n"                               // r4 = the timer
     "    add r9, r9, #0xa0\n add r9, r9, r3\n add r6, r12, #0x1600\n add r8, r6, r4, lsl #2\n ldrh r7, [r9, #6]\n ldr r5, [r8, #0x30]\n tst r7, #0x80\n beq 5f\n"
     "    ldr r2, [r6, #0xa4]\n ldr r3, [r6, #0xb0]\n add r2, r2, r3\n ldr r3, [r12, #0xb4]\n add r2, r2, r3\n ldr r3, [r6, #0x1a4]\n add r2, r2, r3\n"
     "    add r2, r2, r10, asr #16\n mov r3, r10, lsl #16\n add r2, r2, r3, lsr #16\n"                     // r2 = the cycles the timers have not got yet
@@ -2637,10 +2698,16 @@ __asm__(".pushsection .nwram.text.rs_ldt, \"ax\", %progbits\n .arm\n .balign 32\
     "3:  ldr r3, [r8, #0x2c]\n add r8, r6, r4, lsl #3\n ldr r4, [r8, #0x38]\n add r2, r2, r4\n ands r7, r7, #3\n movne r7, r7, lsl #1\n addne r7, r7, #4\n"
     "    add r3, r3, r2, lsr r7\n cmp r3, #0x10000\n bhs 8f\n"
     "5:  ldr r2, [r12, #0xf4]\n add r2, r2, #1\n str r2, [r12, #0xf4]\n"                                  // epoch (io_read16): timers only
-    "6:  ldr r11, =xl_sink\n str r5, [r11]\n ldr r2, [r12, #0xfc]\n ldr r3, [r12, #0x108]\n add r2, r2, #1\n orr r3, r3, #4\n str r2, [r12, #0xfc]\n str r3, [r12, #0x108]\n str lr, [r12, #0xec]\n"
+    ".global rs_ldt6\nrs_ldt6:\n6:  ldr r11, =xl_sink\n str r5, [r11]\n ldr r2, [r12, #0xfc]\n ldr r3, [r12, #0x108]\n add r2, r2, #1\n orr r3, r3, #4\n str r2, [r12, #0xfc]\n str r3, [r12, #0x108]\n str lr, [r12, #0xec]\n"
     "    add r10, r10, #0x20000\n msr cpsr_f, r1\n pop {r1-r9}\n ldr r0, [sp], #4\n add pc, lr, #4\n"
-    "8:  ldr r4, =rs_full + 8\n ldr r4, [r4]\n str r4, 9f\n add r11, r11, #0x04000000\n msr cpsr_f, r1\n pop {r1-r9}\n mrs r0, cpsr\n str r0, [sp, #-4]!\n ldr pc, 9f\n"
+    ".global rs_ldt8\nrs_ldt8:\n8:  ldr r4, =rs_full + 8\n ldr r4, [r4]\n str r4, 9f\n add r11, r11, #0x04000000\n msr cpsr_f, r1\n pop {r1-r9}\n mrs r0, cpsr\n str r0, [sp, #-4]!\n ldr pc, 9f\n"
     "9:  .word 0\n .ltorg\n .popsection\n");
+// T236: rs_ldt for the serial registers 0x120-0x12B: the stored value; the end of a transfer is an event (none due: tested above). r3 = offset - 0x100.
+__attribute__((section(".nwram.text.rs_ldt"), used, naked, target("arm"))) void rs_lds(void)
+{
+    __asm__("sub r4, r3, #0x20\n cmp r4, #12\n bhs rs_ldt8\n tst r3, #1\n bne rs_ldt8\n add r9, r9, r3\n ldrh r5, [r9, #0xa4]\n b rs_ldt6");
+}
+_Static_assert(offsetof(gba_t, io) == 0x9a4, "rs_lds");
 // T224: STRH / STRB to DISPSTAT and the timer registers: from the site to the routines of xl_io_do without its way there (stub -> kio -> odsi_xl_dma ->
 // xl_vbyte -> odsi_xl_io -> gba_xl_io: ~400 of 750-1,100 cycles; Corvette 555 per frame, Stuntman 160, Need for Speed 82).
 // os: offset | size << 24. The time (tn16, moves of the event), 0: the full stub.
@@ -2670,8 +2737,92 @@ __asm__(".pushsection .nwram.text.rs_ldt, \"ax\", %progbits\n .arm\n .balign 32\
     "    cmp r0, #0\n beq 8f\n add r10, r10, r0, lsl #16\n msr cpsr_f, r9\n pop {r1-r9}\n ldr r0, [sp], #4\n add pc, lr, #8\n"
     "8:  ldr r4, =rs_full\n tst r5, #0x04000000\n ldreq r4, [r4]\n ldrne r4, [r4, #16]\n str r4, 9f\n msr cpsr_f, r9\n pop {r1-r9}\n mrs r0, cpsr\n str r0, [sp, #-4]!\n ldr pc, 9f\n"
     "9:  .word 0\n .ltorg\n .popsection\n");
+// T235: LDRB / LDRSB of the save chip from the site (Pokemon reads its whole save at the start and after each save, 15,300 bytes per frame at 203 cycles
+// each: 40 fps for half a second). The checks of xl_save_gate: instruction form: at the patch. Far from the end of the budget (XL_IO_MARGIN); the
+// budget never ends after the next event, so no event is due either. flash_write clears gba_svb when the bank or the ID mode changes.
+_Static_assert(offsetof(gba_t, bus_site) == 0xec && XL_IO_MARGIN == 200 && GBA_SAVE_FLASH128 < 2 && GBA_SAVE_FLASH64 < 2 && GBA_SAVE_SRAM == 2, "rs_sv");
+extern const u32 rs_svf[1], rs_svs[1];
+extern u32 *rs_svfull;
+extern const u32 *sv_tr;                 // the jump to it in ITCM (emit_save_access)
+__asm__(".pushsection .text.emit_stubs, \"ax\", %progbits\n .space 0x78\n .popsection\n");     // the code behind keeps its place (cache sets)
+#define RS_SV(name, sh) #name ":\n str r0, [sp, #-4]!\n mrs r0, cpsr\n str r0, [sp, #-4]!\n mov r0, r11, lsr #24\n cmp r0, #0x0e\n bne 8f\n cmn r10, #0xc80000\n ldr r0, gba_svb\n bge 8f\n cmp r0, #0\n beq 8f\n" \
+    " mov r11, r11, lsl #" #sh "\n str lr, [r12, #0xec]\n add r11, r0, r11, lsr #" #sh "\n ldrb r0, [r12, %[tn]]\n add r10, r10, #0x10000\n add r10, r10, r0, lsl #16\n ldr r0, [sp], #4\n msr cpsr_f, r0\n ldr r0, [sp], #4\n add pc, lr, #4\n"
+__attribute__((used, section(".nwram.text.xl_save_gate"), naked, target("arm"))) static void rs_sv_code(void)
+{
+    __asm__(".balign 32\n .global rs_svf, rs_svs, gba_svb, rs_svfull, sv_tr\n" RS_SV(rs_svf, 16) "8: ldr pc, rs_svfull\ngba_svb: .word 0\nrs_svfull: .word 0\nsv_tr: .word 0\n" RS_SV(rs_svs, 17) "8: ldr pc, rs_svfull\n"
+            // from the dispatch of the load stub: the C gate
+            ".global rs_svgate\nrs_svgate: stmfd sp!, {r1-r3, r12, lr}\n mov r0, r12\n mov r1, r10\n mov r2, lr\n mov r3, r11\n bl xl_save_gate_ld\n ldmfd sp!, {r1-r3, r12, lr}\n cmp r0, #0\n"
+            " ldreq pc, [r12, %[io]]\n mov r11, r0\n ldrb r0, [r12, %[tn]]\n add r10, r10, #0x10000\n add r10, r10, r0, lsl #16\n ldr r0, [sp], #4\n msr cpsr_f, r0\n ldr r0, [sp], #4\n add pc, lr, #4\n"
+            : : [tn] "I"(offsetof(gba_t, tn16) + 14), [io] "I"(offsetof(gba_t, xl_io)));
+}
+// T235: STRB to the save chip from the site. Flash: a save writes 4 bytes per byte (555 AA, 2AAA 55, 555 A0, the byte), each by stub -> gate -> kio ->
+// gba_xl_io -> gba_write8 -> save_write8: ~75 cycles and more each, Pokemon saves 57 KB. The usual sequence only (flash_write's states 0-2 with these values
+// and the program byte), all other writes: the full stub. SRAM: the byte. Checks as rs_svf; effects as the stub: save_dirty, epoch, mem_writes += 2.
+extern const u32 rs_ssf[1], rs_sss[1], *ss_tr;
+__attribute__((used, section(".nwtail0"), naked, target("arm"))) static void rs_ss_code(void)
+{
+#define RS_SS0 " str r0, [sp, #-4]!\n mrs r0, cpsr\n str r0, [sp, #-4]!\n mov r0, r11, lsr #24\n cmp r0, #0x0e\n bne 8f\n cmn r10, #0xc80000\n ldr r0, =gba_svb\n bge 8f\n ldr r0, [r0]\n cmp r0, #0\n beq 8f\n"
+#define RS_SS1 " ldrb r4, [r12, %[tn]]\n ldr r5, [r12, %[ep]]\n ldr r6, [r12, %[mw]]\n add r10, r10, r4, lsl #16\n add r5, r5, #1\n add r6, r6, #2\n str r5, [r12, %[ep]]\n str r6, [r12, %[mw]]\n mov r4, #1\n strb r4, [r3, %[sd]]\n"
+    __asm__(".balign 32\n .global rs_ssf, rs_sss, ss_tr, rs_ssfull\nrs_ssf:\n" RS_SS0
+            " push {r1-r9}\n ldr r5, [lr, #4]\n add r3, r12, #0x1000\n mov r4, r5, lsr #12\n and r4, r4, #15\n subs r4, r4, #1\n addmi r4, r4, #11\n"
+            " ldr r7, [r3, %[fc]]\n ldr r2, [sp, r4, lsl #2]\n ldr r8, [r3, %[fs]]\n and r2, r2, #255\n mov r1, r11, lsl #16\n cmp r7, #0xa0\n bne 2f\n"
+            " ldrb r4, [r0, r1, lsr #16]\n mov r7, #0\n mov r8, #0\n and r4, r4, r2\n strb r4, [r0, r1, lsr #16]\n b 5f\n"      // the program byte
+            "2: cmp r7, #0\n bne 7f\n orr r1, r1, r2\n cmp r8, #1\n ldrlo r4, =0x555500aa\n ldreq r4, =0x2aaa0055\n ldrhi r4, =0x555500a0\n"
+            " cmp r1, r4\n bne 7f\n add r8, r8, #1\n cmp r8, #3\n moveq r8, #0\n moveq r7, #0xa0\n"
+            "5: str r7, [r3, %[fc]]\n str r8, [r3, %[fs]]\n" RS_SS1
+            " pop {r1-r9}\n ldr r0, [sp], #4\n msr cpsr_f, r0\n ldr r0, [sp], #4\n add pc, lr, #8\n"
+            "7: pop {r1-r9}\n8: ldr pc, rs_ssfull\nrs_ssfull: .word 0\nss_tr: .word 0\n"
+            ".balign 32\nrs_sss:\n" RS_SS0 " push {r3-r6}\n mov r11, r11, lsl #17\n add r3, r12, #0x1000\n add r11, r0, r11, lsr #17\n" RS_SS1
+            " pop {r3-r6}\n ldr r0, [sp], #4\n msr cpsr_f, r0\n ldr r0, [sp], #4\n add pc, lr, #4\n"
+            "8: ldr pc, rs_ssfull\n .ltorg\n"
+            : : [tn] "i"(offsetof(gba_t, tn16) + 14), [ep] "i"(offsetof(gba_t, epoch)), [mw] "i"(offsetof(gba_t, mem_writes)), [sd] "i"(offsetof(gba_t, save_dirty) - 4096),
+                [fc] "i"(offsetof(gba_t, flash_cmd) - 4096), [fs] "i"(offsetof(gba_t, flash_state) - 4096));
+}
+__attribute__((used, noinline, section(".late9"))) void rs_patch_ss(u32 *miss)
+{
+    extern u32 *rs_ssfull;
+    if ((miss[1] & 0xFFFF0FFF) != 0xE5CB0000 || ((miss[1] >> 12) & 15) > 9 || gba_xlnoio) return;
+    const u32 *t = xg->save_type == GBA_SAVE_SRAM ? rs_sss : rs_ssf;
+    if ((u32)(uintptr_t)miss < 0x02000000u) { if (ss_tr[1] != (u32)(uintptr_t)t) return; t = ss_tr; }
+    s32 d = (s32)(t - (miss + 1));
+    if (d < -0x800000 || d >= 0x800000) return;
+    rs_ssfull = stub_st[0][0] + 3;
+    miss[-1] = 0xEB000000 | ((u32)d & 0xFFFFFF);
+    DC_FlushRange(miss - 1, 4);
+    IC_InvalidateRange(miss - 1, 4);
+}
+__attribute__((used, noinline, section(".late9"))) void rs_patch_sv(u32 *miss)
+{
+    u32 op = miss[1], f = op & 0xFFFF0FFF;
+    if ((f != 0xE5DB0000 && f != 0xE1DB00D0) || ((op >> 12) & 15) > 9 || gba_xlnobuspc || gba_xlnoio) return;
+    u32 cur = (u32)(uintptr_t)(miss + 1) + (u32)((s32)(miss[-1] << 8) >> 6);          // the load stub or one of its front-ends
+    bool st = !((cur - (u32)(uintptr_t)stub_ld[0][0]) & ~0xFF8000u);
+    for (int i = 0; i < 3; i++) if (stub_ldf[i][0] && !((cur - (u32)(uintptr_t)stub_ldf[i][0]) & ~0xFF8000u)) st = true;
+    if (!st) return;
+    const u32 *t = xg->save_type == GBA_SAVE_SRAM ? rs_svs : rs_svf;
+    if ((u32)(uintptr_t)miss < 0x02000000u) { if (sv_tr[1] != (u32)(uintptr_t)t) return; t = sv_tr; }          // from ITCM: 32 MB and more
+    s32 d = (s32)(t - (miss + 1));
+    if (d < -0x800000 || d >= 0x800000) return;
+    rs_svfull = stub_ld[0][0] + 3;
+    miss[-1] = 0xEB000000 | ((u32)d & 0xFFFFFF);
+    DC_FlushRange(miss - 1, 4);
+    IC_InvalidateRange(miss - 1, 4);
+}
 extern const u32 rs_stwu[1];
 extern const u32 rs_ldh[1], rs_ldw[1], rs_end2[1];
+// T235: STRH to the reload register of TM2 / TM3 while that timer is stopped (Flash library: twice per byte of a save): only tm_reload, epoch and
+// mem_writes change (xl_io_last), no event moves. All else: rs_stx.
+_Static_assert(offsetof(gba_t, tm_reload) < 4096 + 4096 && offsetof(gba_t, xl_evl) == 0x9c && offsetof(gba_t, io) == 0x9a4, "rs_trl");
+extern const u32 rs_trl[1];
+__attribute__((used, section(".nwtail0"), naked, target("arm"))) static void rs_trl_code(void)
+{
+    __asm__(".balign 32\n .global rs_trl\nrs_trl: push {r0-r9}\n mrs r6, cpsr\n ldr r2, [r12, #0x9c]\n sub r1, r11, #0x04000000\n sub r1, r1, #0x108\n subs r2, r2, r10\n ble 8f\n"
+            " bics r2, r1, #4\n bne 8f\n ldr r5, [lr, #4]\n add r3, r12, r1\n add r3, r3, #0xa00\n ldrh r4, [r3, #0xae]\n and r5, r5, #0xf000\n tst r4, #0x80\n bne 8f\n"
+            " ldr r2, [sp, r5, lsr #10]\n add r3, r12, r1, lsr #1\n add r3, r3, #0x1600\n ldr r4, [r12, %[ep]]\n ldr r5, [r12, %[mw]]\n strh r2, [r3, %[rl]]\n"
+            " add r4, r4, #1\n add r5, r5, #1\n str r4, [r12, %[ep]]\n str r5, [r12, %[mw]]\n add r10, r10, #0x10000\n msr cpsr_f, r6\n pop {r0-r9}\n add pc, lr, #8\n"
+            "8: msr cpsr_f, r6\n pop {r0-r9}\n ldr pc, =rs_stx\n .ltorg\n"
+            : : [ep] "i"(offsetof(gba_t, epoch)), [mw] "i"(offsetof(gba_t, mem_writes)), [rl] "i"(offsetof(gba_t, tm_reload) + 4 - 0x1600));
+}
 __attribute__((used, noinline, section(".late9"))) void rs_patch(u32 *miss, u32 a)
 {
     extern u32 *gba_lnlog, gba_lnlog_n, gba_lnlog_max;
@@ -2680,15 +2831,15 @@ __attribute__((used, noinline, section(".late9"))) void rs_patch(u32 *miss, u32 
     if ((bl >> 24) != 0xEB || (rt > 9 && !un)) return;
     u32 cur = (u32)(uintptr_t)(miss + 1) + (u32)((s32)(bl << 8) >> 6);
     extern const u32 rs_dmw[30];
-    if (cur - (u32)(uintptr_t)rs_dmw < 120 || cur == (u32)(uintptr_t)rs_ldt || cur == (u32)(uintptr_t)rs_stx) return;
+    if (cur - (u32)(uintptr_t)rs_dmw < 120 || cur == (u32)(uintptr_t)rs_ldt || cur == (u32)(uintptr_t)rs_stx || cur == (u32)(uintptr_t)rs_trl) return;
     if (cur - (u32)(uintptr_t)rs_sth < (u32)((const u8 *)rs_end2 - (const u8 *)rs_sth)) return;   // done before
     if (io_st0 && cur < 0x02000000 && ((cur - (u32)(uintptr_t)io_st0) & 0x7FFF) < 136) return;   // an IRQ register site: no switching
     if (xg->tn16[4] != 1 || xg->tn32[4] != 1 || &gba_lnlog_n != &gba_lnlog_max + 1 || (u32 *)&gba_lnlog != &gba_lnlog_max + 2) return;
     u32 dw = (a - (u32)(uintptr_t)&xg->io[0xB0]) >> 2;        // T212: DMA source / destination (a: host address, from .Lstore only)
     const u32 *t = f == 0xE1CB00B0 ? rs_sth : f == 0xE58B0000 ? (dw < 12 && !(a & 3) && (0x6DBu >> dw & 1) ? rs_dmw : rs_stw) : NULL, *ld = f == 0xE1DB00B0 ? rs_ldh : f == 0xE59B0000 ? rs_ldw : NULL;
     if (un) ld = rs_stwu;
-    else if (f == 0xE1DB00B0 && !xg->pf_live && (a == 0x04000000 || a - 0x04000100u < 16)) ld = rs_ldt;      // T224 (from xl_vb_more: a = the GBA address)
-    else if ((f == 0xE1CB00B0 || f == 0xE5CB0000) && (a - 0x04000004 < 2 || a - 0x04000100u < 16)) { t = NULL; if ((a < 0x04000100u || a >= 0x04000104u) && !xg->pf_live) ld = rs_stx; }
+    else if (f == 0xE1DB00B0 && !xg->pf_live && (a == 0x04000000 || a - 0x04000100u < 16 || a - 0x04000120u < 12)) ld = rs_ldt;      // T224 (from xl_vb_more: a = the GBA address)
+    else if ((f == 0xE1CB00B0 || f == 0xE5CB0000) && (a - 0x04000004 < 2 || a - 0x04000100u < 16)) { t = NULL; if ((a < 0x04000100u || a >= 0x04000104u) && !xg->pf_live) ld = f == 0xE1CB00B0 && (a == 0x04000108 || a == 0x0400010C) ? rs_trl : rs_stx; }
     if (!t && !ld) return;
     s32 d = (s32)((t ? t + 3 * rt : ld) - (miss + 1));
     if (d < -0x800000 || d >= 0x800000) return;
@@ -3507,7 +3658,7 @@ static void cnt_join(u32 *n, u32 *x)    // n + x in the x word (<= 255; the rest
     u32 s = *n + *x;
     *n = s > 255 ? s - 255 : 0; *x = s - *n;
 }
-static void flush(void)
+XT_NW static void flush(void)
 {
     if (ONE_CNT) { px += pn; pn = 0; }
     // Release segments have a 128-cycle limit. A larger DEV segment
@@ -3538,7 +3689,7 @@ static void add_miss(u32 pc)            // the next word: branch to the miss exi
     miss[nmiss].at = cn; miss[nmiss].pc = pc; miss[nmiss].n = pn; miss[nmiss].x = px; miss[nmiss].fm = 0; nmiss++;
     E(0);
 }
-static void add_tex(u32 pc)             // M3: the next word: branch to a taken-branch exit to pc (counts flushed)
+XT_NW static void add_tex(u32 pc)             // M3: the next word: branch to a taken-branch exit to pc (counts flushed)
 {
     if (ntex >= 3 * AMAX) { ovf = true; ovf_cap = true; return; }
     tex[ntex].at = cn; tex[ntex].pc = pc; ntex++;
@@ -3554,7 +3705,7 @@ static const u32 due_code[5] = {
     0xE1E0BFCB,            // mvn r11, r11, asr #31
     0xE04EF10B             // sub pc, lr, r11, lsl #2
 };
-static bool short_due(void) { return tier_base && !gba_xloldchk && !(astra_layout & 4); }
+XT_NW static bool short_due(void) { return tier_base && !gba_xloldchk && !(astra_layout & 4); }
 static u32 thumb_seq(void) { return short_due() ? XL_BIAS ? 3 : 2 : 6; }
 
 // M3: the event is due after this taken branch (used > lim): leave to target.
@@ -3594,7 +3745,7 @@ static void set_seq(void)               // M3: this exit is sequential (no event
 static bool T_PF, T_ROMNP, T_THUMB, T_CZERO;
 static u32 T_SM1, T_K, T_CAP, T_NX, T_DW, T_RMAX;   // T_DW / T_RMAX: worst data access / refill (budget)
 
-static void tseg(u32 add)
+XT_NW static void tseg(u32 add)
 {
     if (!T_PF) return;
     flush();
@@ -3711,6 +3862,57 @@ static u8 ax_sw[5][2];
 static u32 ax_nsw;
 static u32 ax_dmiss;
 static u32 *ax_plain, *ax_leave, *ax_dyn, *ax_go, *ax_entry, *ax_reval;
+// T235: out of xtranslate (its place in NWRAM is full): the page tests of a linked Thumb RAM block and its own range (store helpers).
+static void gw_ldmark(u32 cond, u32 rd, u32 p);
+__attribute__((section(".late9"), long_call, noinline)) static void rv_tests(int *gl, u32 lent, u32 ap0, u32 anp, u32 start, u32 end)
+{
+    for (u32 k = 0; k < anp; k++) {
+        gw_ldmark(0xE, SB, ap0 + k);
+        gl[k] = (int)(cn - lent);
+        E(0xE22EE000 | (u8)rpage_gen(ap0 + k));  // eor lr, lr, #generation
+        E(0xE16FEF1E);                           // clz lr, lr
+        E(0xE1A0E2AE);                           // lsr lr, lr, #5          (1: not written since)
+        E(0xE08FF10E);                           // add pc, pc, lr, lsl #2
+        E(0xE1A00000);                           // nop
+        add_tex(start);                          // b <leave> (0: changed)   (T235: rv_out changes it)
+    }
+    ldr_const(0xE, SA, start & ~3u);
+    str_g(0xE, SA, OFF_XLLO);
+    ldr_const(0xE, SA, end);
+    str_g(0xE, SA, OFF_XLHI);
+}
+#ifndef ODSI_DEV
+// T235: the page test of a linked Thumb RAM block failed (r11 = its descriptor; r0-r10, r12 and the flags live). Mostly data beside the code: the
+// Flash library runs its poll loop from the stack, its pushes write the same 256 bytes: 2-3 rounds through xlate_enter and get_block per byte of a save.
+// Compare the source here and run it; the marks stay "written" (no cache maintenance). A block that is written once and then runs often needs them clean:
+// the C way (it cleans them) after 4 compares, then after 8, 16 .. 64 more in the same frame (word 4: frame << 16 | reload << 8 | count).
+extern const u32 tx_reval[1];
+extern u32 *rv_plain;
+__attribute__((used, section(".nwtail01"), naked, target("arm"))) static void tx_reval_code(void)
+{
+    __asm__(".balign 32\n .global tx_reval, rv_plain\n"
+    "tx_reval: push {r0-r6}\n mrs r6, cpsr\n add r3, r12, %[fh]\n ldr r0, [r11, #16]\n ldr r3, [r3, %[fl]]\n ldmia r11, {r1, r2}\n mov r3, r3, lsl #16\n eor r4, r0, r3\n"
+    " cmp r4, #0x10000\n orrhs r0, r3, #0x400\n orrhs r0, r0, #4\n sub r0, r0, #1\n tst r0, #0xff\n beq 7f\n str r0, [r11, #16]\n"
+    " mov r3, r2, lsl #16\n movs r2, r2, lsr #17\n add r3, r11, r3, lsr #16\n ldrcs r4, [r1], #4\n ldrcs r5, [r3], #4\n bcc 1f\n cmp r4, r5\n bne 8f\n"
+    "1: subs r2, r2, #1\n bmi 2f\n ldr r4, [r1], #4\n ldr r5, [r3], #4\n ldr r0, [r1], #4\n cmp r4, r5\n ldr r5, [r3], #4\n bne 8f\n cmp r0, r5\n beq 1b\n"
+    "8: msr cpsr_f, r6\n pop {r0-r6}\n ldr r11, [r11, #8]\n ldr pc, rv_plain\n"
+    "7: and r1, r0, #0x7f00\n cmp r1, #0x4000\n movlo r1, r1, lsl #1\n mov r0, r0, lsr #16\n orr r1, r1, r1, lsr #8\n orr r0, r1, r0, lsl #16\n str r0, [r11, #16]\n b 8b\n"
+    "2: ldr r0, [r11, #12]\n msr cpsr_f, r6\n add r11, r11, r0\n pop {r0-r6}\n mov pc, r11\n"
+    "rv_plain: .word 0\n" : : [fh] "I"(offsetof(gba_t, frames) & ~0xFFFu), [fl] "i"(offsetof(gba_t, frames) & 0xFFF));
+}
+// The end of a block (its source copy comes next, at code word cn + 8): the descriptor and the way to tx_reval; the page tests' branches go there.
+__attribute__((section(".late9"), long_call, noinline)) static void rv_out(const int *gl, u32 lent, u32 np, u32 start, const void *src, u32 nw)
+{
+    u32 at = cn;
+    if (ovf || nw > 0x7FFF) return;
+    E((u32)(uintptr_t)src & ~3u); E(32 | nw << 16); E(start); E((lent + (u32)gl[np - 1] + 6 - at) * 4); E(0);     // source, its copy, pc, the code after the tests, count
+    E(0xE24FB000 | 28);                                      // sub r11, pc, #28     (= the descriptor)
+    E(0xE51FF004); E((u32)(uintptr_t)tx_reval);              // ldr pc, [pc, #-4]
+    if (ovf) return;
+    rv_plain = tx_plain;
+    for (u32 k = 0; k < np; k++) { u32 w = lent + (u32)gl[k] + 5; cb[w] = b_word(0xE, w, at + 5); }          // (eor, clz, lsr, add pc, nop, b)
+}
+#endif
 static u32 ax_desc;                      // T105: index of the block's ax_reval words (0: none)
 static void ax_unswap(void)
 {
@@ -3770,9 +3972,9 @@ static void exit_link(u32 t)
 // Entry: Thumb target pc, its linked entry. xlate_enter fills it; every
 // eviction (slots_evict) and arena_reset clears what it removes.
 #define DT_N 1024                       // v151k: entries (was 256: capacity misses, > 256 hot return targets)
-static u32 dtab[2 * DT_N] GBA_NWB __attribute__((aligned(32)));     // v150g: NWRAM
+static u32 dtab[2 * DT_N + 8] GBA_NWB __attribute__((aligned(32)));     // v150g: NWRAM
 // v123: empty entries hold pc 1 (never a Thumb r11: bit 0 clear); 0 is a real target (bx to 0).
-static void dtab_clear(void) { for (u32 i = 0; i < DT_N; i++) { dtab[2 * i] = 1; dtab[2 * i + 1] = 0; } }
+static void dtab_clear(void) { for (u32 i = 0; i < DT_N + 4; i++) { dtab[2 * i] = 1; dtab[2 * i + 1] = 0; } }
 // v148u: own table for the ARM->Thumb cross-state link (filled after its misses, read only by it).
 // Sharing dtab with the Thumb dynamic exits crashed (lazarus frame 16, IRQ stack); see TEST_LOG v148u.
 static u32 dtab_x[2 * 256] __attribute__((aligned(32)));
@@ -3798,8 +4000,42 @@ static inline void dtab_put(u32 pc, const u32 *lent) { u32 *e = &dtab[dtab_ix(pc
 static inline u32 dtab_a_ix(u32 pc) { return 2 * (((pc >> 2) ^ (pc >> 10)) & 255); }   // T91: hashed (1942: 0x03000910 / 0x03001510 shared an entry)
 // T191: two ways: an entry that has to go moves to the other slot of its pair (the same cache line); ax_dyn and atx_dyn look there after a miss.
 // Madden 2002: its hot functions share slots in pairs (0x03005448 / 0x03004854, 0x03000120 / 0x03002504, ..): 1,000 misses per frame, 1,200 cycles each.
-static void dtab_a_put(u32 pc, const u32 *lent)
+// T239: a second, larger table behind dtab_a (main RAM): every fill goes to both. Madden 2002 has more than 256 hot ARM targets: 305 misses per picture,
+// ~1,000 cycles each through xlate_enter and get_block. A hit here is a hit in dtab_a: the target's linked entry tests budget, events and source pages.
+// Cleared where dtab_a is cleared. 1 of 16 hits misses on purpose: xlate_enter and get_block must go on seeing hot blocks (T149: thunks are translated again).
+#define DB_N 1024
+static u32 dtab_b[2 * DB_N] __attribute__((aligned(32), section(".bzz,\"aw\",%nobits@")));
+static inline u32 dtab_b_ix(u32 pc) { return 2 * (((pc >> 2) ^ (pc >> 12)) & (DB_N - 1)); }
+extern const u32 dtb_tmpl[], dtb_tmpl_end[];              // the search, copied to NWRAM with its two addresses (dtb_code)
+static u32 dtb_code[48] __attribute__((section(".nwz"), aligned(32)));
+__asm__(".pushsection .latez, \"ax\", %%progbits\n .arm\n .balign 4\n .global dtb_tmpl\n .global dtb_tmpl_end\n"
+    // from atx_dyn after a miss in dtab_a: r11 = target, r12 = g, r10 = cycles; the GBA registers are in g, the frame of xlink is on the stack
+    "dtb_tmpl:\n ldr r2, 8f\n eor r1, r11, r11, lsr #10\n mov r1, r1, lsl #20\n mov r1, r1, lsr #22\n add r2, r2, r1, lsl #3\n ldmia r2, {r3, r4}\n"
+    " cmp r3, r11\n bne 1f\n tst r10, #0xF0000\n beq 1f\n"
+    " eor r5, r11, r11, lsr #8\n and r5, r5, #0x3FC\n ldr r6, 7f\n add r6, r6, r5, lsl #1\n ldmia r6, {r7, r8}\n cmp r7, #1\n eorne r9, r6, #8\n stmneia r9, {r7, r8}\n"   // as dtab_a_put
+    " stmia r6, {r3, r4}\n mov r11, r4\n ldr pc, 9f\n"
+    "1: str r10, [r12, #%c0]\n mov r0, r11\n pop {r4-r11, pc}\n"
+    "7: .word 0x01007800\n8: .word 0\n9: .word 0\ndtb_tmpl_end:\n .popsection\n" : : "i"(OFF_DN));
+// all changes of dtab_b, away from the hot code: lent: put; hi: entries into [lo, hi) go (pc = lo); else: clear
+__attribute__((noinline, long_call, section(".latez"))) static void dtb_op(u32 pc, const u32 *lent, const u32 *hi)
 {
+    if (lent) { u32 *q = &dtab_b[dtab_b_ix(pc)]; q[0] = pc; q[1] = (u32)(uintptr_t)lent; return; }
+    for (u32 i = 0; i < DB_N; i++) if (!hi || (dtab_b[2 * i + 1] >= pc && dtab_b[2 * i + 1] < (u32)(uintptr_t)hi)) { dtab_b[2 * i] = 1; dtab_b[2 * i + 1] = 0; }
+}
+static void dtb_emit(void);
+// the search to NWRAM; go: ax_go
+__attribute__((noinline, long_call, section(".latez"))) static void dtb_install(const u32 *go)
+{
+    u32 nw = (u32)(dtb_tmpl_end - dtb_tmpl);
+    for (u32 k = 0; k < nw; k++) dtb_code[k] = dtb_tmpl[k];
+    dtb_code[nw - 2] = (u32)(uintptr_t)dtab_b; dtb_code[nw - 1] = (u32)(uintptr_t)go;
+    DC_FlushRange(dtb_code, sizeof dtb_code); IC_InvalidateRange(dtb_code, sizeof dtb_code);
+    dtb_op(0, NULL, NULL);
+    dtb_emit();
+}
+__attribute__((noinline, long_call, section(".latez"))) static void dtab_a_put(u32 pc, const u32 *lent)
+{
+    dtb_op(pc, lent, NULL);
     u32 i = dtab_a_ix(pc), *e = &dtab_a[i], *o = &dtab_a[i ^ 2];
     if (e[0] != pc) {
         if (e[0] != 1) { o[0] = e[0]; o[1] = e[1]; }
@@ -3811,7 +4047,7 @@ static inline bool dtab_a_has(u32 pc) { u32 i = dtab_a_ix(pc); return dtab_a[i] 
 static void dtab_a_clear(void) { for (u32 i = 0; i < 256; i++) { dtab_a[2 * i] = 1; dtab_a[2 * i + 1] = 0; } }
 // Shared Thumb return. LR points to the site's dynamic marker, cached
 // guest PC and link. Both exits preserve the guest flags and the stack.
-static u32 return_stub[40] GBA_NWB __attribute__((aligned(32)));
+static u32 return_stub[44] GBA_NWB __attribute__((aligned(32)));
 static bool shared_return(void)
 {
     return tier_base && !gba_astra_off && !(gba_astra2_off & 16) &&
@@ -3832,6 +4068,10 @@ static void build_return_stub(void)
         0xE52DE004,                         // push {lr}
         0xE59F0000, 0xEA000000, (u32)(uintptr_t)dtab,
         0xE02BE5AB, 0xE1A0EA8E, 0xE1A0EB2E, 0xE080018E, // dtab_ix
+        // T236: about 1 of 256 table hits (the low bits of the cycle count are 0) reads another entry and misses: xlate_enter then gives the site's own
+        // one-entry cache this caller. A site kept its first caller for ever; with a rare one every return came here (Circle of the Moon: 3,500
+        // per frame, 11 % of the time, by luck of the start). Frequent callers win by their number.
+        0xE1A0E40A, 0xE16FEF1E, 0xE1A0E1AE, 0xE080018E, // lr = r10 << 8; clz; >> 3 (0 or 1-4); r0 += 8 * lr
         0xE590E000, 0xE04EE00B,
         0xE16FEF1E, 0xE1A0E2AE, 0xE08FF10E, 0xE1A00000,
         0xEA000003,                         // b 34 (unlinked)
@@ -3941,7 +4181,7 @@ static void trefill_dyn(void)
 
 // Opcode fetch(es) after a record. data: it accessed memory (prefetch off:
 // the next fetch is N).
-static void tpost(u32 n, bool data)
+XT_NW static void tpost(u32 n, bool data)
 {
     pn += n;
     px += n * T_SM1;
@@ -3998,7 +4238,7 @@ static void tmul(u32 cond, u32 hs, bool sgn, u32 extra, bool always)
     }
 }
 
-static u32 src_reg(u32 r, u32 pcval, u32 *used, u32 *cache_r, u32 *cache_h)
+XT_NW static u32 src_reg(u32 r, u32 pcval, u32 *used, u32 *cache_r, u32 *cache_h)
 {
     if (mapped(r)) return hmap[r];
     for (int i = 0; i < 2; i++) if (cache_r[i] == r) return cache_h[i];
@@ -4013,7 +4253,7 @@ static u32 src_reg(u32 r, u32 pcval, u32 *used, u32 *cache_r, u32 *cache_h)
 
 static u32 inv(u32 cond) { return cond ^ 1; }
 
-static void emit_dp(const rec_t *rc)
+XT_NW static void emit_dp(const rec_t *rc)
 {
     u32 op = rc->op, cond = op >> 28, opc = (op >> 21) & 15;
     bool I = op & (1 << 25), regsh = !I && (op & 0x10);
@@ -4135,7 +4375,7 @@ static int mem_kind(u32 op, bool half)
 // register from its observed value at translation time. A label, a call
 // or an unmodelled instruction kills all facts.
 typedef struct { u32 valid, v[16]; } addr_facts;
-static void addr_note(addr_facts *f, const rec_t *r)
+XT_NW static void addr_note(addr_facts *f, const rec_t *r)
 {
     u32 op = r->op, rd = (op >> 12) & 15, rn = (op >> 16) & 15;
     if (r->kind == K_CONST) {
@@ -4279,7 +4519,7 @@ FM_FN static bool fm_osok(void) { return os_iw && T_S0 - 0x03000000u < 0x8000 &&
 static u8 ev_gr[AMAX]; static u32 ev_start, ev_sh;
 static s8 rec_at[2 * AMAX + 2];
 static bool code_word(const gba_t *g, u32 a, u32 *v);
-FM_FN static u32 ev_rg(u32 pc, u32 rn)                       // region of the access at pc (unknown: the base at the entry)
+FM_NW static u32 ev_rg(u32 pc, u32 rn)                       // region of the access at pc (unknown: the base at the entry)
 {
     u32 k = (pc - ev_start) >> ev_sh;
     int i = k < 2 * AMAX + 2 ? rec_at[k] : -1;
@@ -4382,7 +4622,7 @@ FM_FN static int fm_pick(u32 pc, u32 rn, bool store)   // the region to translat
     if (gr == 8 && fm_rom && !store) return 2;
     return gr >= 4 && gr <= 14 ? -1 : 0;
 }
-FM_FN static bool fm_note(u32 at, u32 pc, u32 reg, u32 grd, u32 res, u32 range)
+FM_NW static bool fm_note(u32 at, u32 pc, u32 reg, u32 grd, u32 res, u32 range)
 {
     if (nmiss >= 3 * AMAX) { ovf = true; ovf_cap = true; return false; }
     miss[nmiss].at = at; miss[nmiss].pc = pc; miss[nmiss].n = pn; miss[nmiss].x = px;
@@ -5122,7 +5362,7 @@ static bool aloop_has_work(const u32 *src, int from, int to)
 }
 
 // v115: the word at a code address (ROM or RAM), for literal pools; false if unknown.
-static bool code_word(const gba_t *g, u32 a, u32 *v)
+XT_NW static bool code_word(const gba_t *g, u32 a, u32 *v)
 {
     if (a & 3) return false;
     if ((a >> 24) >= 8) return rom_arm(g, a, v, 1) == 1;
@@ -5311,7 +5551,7 @@ GBA_NWS(scan) static int scan(const gba_t *g, u32 start, bool thumb, bool rom, c
 #define CUT_MIN 8                       // shortest piece in front of the cut (Thumb), shortest rest
 #define CUT_MINA 32                     // the same, ARM (mean of 4 runs: Driver 2: 24: +2.7 %, 32: -1.0 % against no cut; NFS, Doom 2 keep their gain)
 static u32 xl_has(u32 key);
-__attribute__((noinline, long_call, section(".late9"), target("thumb"), optimize("Os"))) static int xl_cut(u32 start, u32 th, int nr)
+FM_NW static int xl_cut(u32 start, u32 th, int nr)
 {
     for (int i = th ? CUT_MIN : CUT_MINA; i + CUT_MIN <= nr; i++) {
         u32 a = rec[i].pc;
@@ -5721,20 +5961,7 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
                 }
             }
             if (!rom) {                                      // v124: source pages unchanged (as the ARM linked entry)
-                for (u32 k = 0; k < anp; k++) {
-                    gw_ldmark(0xE, SB, ap0 + k);
-                    gw_lit[k] = (int)(cn - (u32)(b->lent - cb));
-                    E(0xE22EE000 | (u8)rpage_gen(ap0 + k));  // eor lr, lr, #generation
-                    E(0xE16FEF1E);                           // clz lr, lr
-                    E(0xE1A0E2AE);                           // lsr lr, lr, #5          (1: not written since)
-                    E(0xE08FF10E);                           // add pc, pc, lr, lsl #2
-                    E(0xE1A00000);                           // nop
-                    add_tex(start);                          // b <leave> (0: changed)
-                }
-                ldr_const(0xE, SA, start & ~3u);
-                str_g(0xE, SA, OFF_XLLO);
-                ldr_const(0xE, SA, end);
-                str_g(0xE, SA, OFF_XLHI);
+                rv_tests(gw_lit, (u32)(b->lent - cb), ap0, anp, start, end);
             }
             // Only RAM needs a live sequential marker through the page
             // checks. A failed check must still return as sequential.
@@ -6229,6 +6456,9 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
         if ((pos - (at + 2)) * 4 > 4095) { ovf = true; ovf_cap = true; }   // v123: a size problem (halve, no reset)
         cb[at] |= (pos - (at + 2)) * 4;
     }
+#ifndef ODSI_DEV
+    if (thumb && !rom && b->lent) rv_out(gw_lit, (u32)(b->lent - cb), anp, start, src, (end - start + (start & 2) + 3) / 4);     // T235
+#endif
     u32 code_words = cn, nsrc = 0;
     if (!rom) {                                                  // RAM source copy (aligned words)
         const u32 *s = (const u32 *)((uintptr_t)src & ~(uintptr_t)3);
@@ -6823,6 +7053,7 @@ static void emit_ax(void)
     ax_dmiss = cn; E(0);                                     // b atx_dyn (patched when it is known)
 }
 
+__attribute__((noinline, section(".latez"))) static void dtb_emit(void) { E(0xE51FF004); E((u32)(uintptr_t)dtb_code); }   // T239: ldr pc, =dtb_code
 static void pool_flush(void);
 // T146: the pool = ITCM after the emitted helpers (arena_reset, after them).
 __attribute__((long_call, noinline, section(".late9"), target("thumb"), optimize("Os"))) static void pool_set(void)
@@ -7037,10 +7268,18 @@ again:;
         E(0x1151000B);                                       // cmpne r1, r11
         E(0x0590B004);                                       // ldreq r11, [r0, #4]    (hit: linked entry)
         E(b_word(0x0, cn, (u32)(ax_go - cb)));               // T103: its registers and flags are live
+#ifndef ODSI_DEV
+        {                                                    // T239: then dtab_b (no hit: it leaves as below)
+            dtb_install(ax_go);                              // (clears dtab_b, emits ldr pc, =dtb_code)
+            __asm__ volatile("b 1f\n .space 14\n .balign 2\n1:");      // the size of T236
+        }
+#endif
     }
+#ifdef ODSI_DEV                                              // T239: else dtb_code leaves this way
     str_g(0xE, RC, OFF_DN);
     E(0xE1A0000B);                                           // mov r0, r11
     E(0xE8BD8FF0);                                           // pop {r4-r11, pc}
+#endif
     u32 thumb_start = cn;
     cb[bth] = b_word(0x1, bth, cn);                          // thumb:
     E(0xE3CBB001);                                           // bic r11, r11, #1
@@ -7531,10 +7770,11 @@ __attribute__((noinline, section(".late9"), target("arm"), optimize("O2"))) stat
     for (; i < end; i++) if ((u32)(uintptr_t)l[i] - lo < n || t[i] - lo < n) break;
     return i;
 }
+__attribute__((noinline, section(".latez"))) static void dtb_drop(const u32 *lo, const u32 *hi) { gw_drop(lo, hi); dtb_op((u32)(uintptr_t)(lo - ev_margin), NULL, hi + ev_margin); }
 static void slots_evict(const u32 *lo, const u32 *hi)
 {
     if (xg) gba_bus_fix(xg);                                 // v109: before the code of a pending bus_site goes
-    gw_drop(lo, hi);
+    dtb_drop(lo, hi);                                        // T239: gw_drop, and dtab_b
     lo -= ev_margin; hi += ev_margin;                        // T196
     for (u32 i = 0; i < DT_N; i++) {                                // shared dynamic-exit table: entries into the range go
         const u32 *t = (const u32 *)(uintptr_t)dtab[2 * i + 1];
@@ -8429,6 +8669,7 @@ static ablock_t *get_block(gba_t *g, u32 key, bool hot)
     return b->code ? b : NULL;
 }
 
+__attribute__((noinline, section(".latez"))) static void dtb_clear(void) { dtab_a_clear(); dtb_op(0, NULL, NULL); }
 // T103: a page generation's low byte wrapped: no link stays (a block gets links again after get_block checked it).
 __attribute__((noinline, section(".late9"))) static void links_drop(void)
 {
@@ -8441,15 +8682,17 @@ __attribute__((noinline, section(".late9"))) static void links_drop(void)
         *sl = (u32)(uintptr_t)(((uintptr_t)e & 1) ? atx_exit : tx_exit);
     }
     nslots = 0; slot_nfree = 0; slot_nocache = false;
-    dtab_clear(); dtab_a_clear();
+    dtab_clear(); dtb_clear();
     if (!gba_xlnoxlink) dtab_x_clear();
 }
 
 // After a dynamic exit that missed its table (cold: once per new target).
 // v100: ARM target (atx_dyn; v146b: also a Thumb BX to ARM) -> dtab_a;
 // v146b: ARM BX to Thumb -> dtab.
+#define DYF_PAD 72
 GBA_NWT2 static void xl_dyn_fill(gba_t *g, u32 pc, u32 t, ablock_t *b, u32 dyn)
 {
+    __asm__ volatile("b 1f\n .space %c0\n1:" : : "i"(DYF_PAD));    // T239: the size of T236: the code behind it stays
     if (!b->lent || g->on_trace || gba_xlnolink) return;
 #ifdef ODSI_DEV
     if (gba_xlverify) return;
@@ -8515,12 +8758,34 @@ __attribute__((optimize("Os"))) GBA_M4AFAST static bool m4a_try(gba_t *g, u32 *p
 // of s->b ended in another way than a taken branch without a link slot (s->npc): to the code after the run; 2: the event
 // needs gba_run.
 typedef struct { u32 pc, t, tn, tx, avail, iret; ablock_t *b; u32 npc; } xf_t;
+// T241: no block starts at a Thumb SWI (the target of a bl to "swi; bx lr", or the next instruction), so xl_fast ended there: the SWI
+// and the event point here, as xlate_enter does them (gba_xl_swi, gba_xl_swiwait, gba_xl_event), without the way out and back
+// (FF VI: 246 per frame, CpuSet and Halt). s as xl_fast leaves it with 1. NWRAM (.nwtail5, a gap before rs_sth): in main RAM the calls for nothing cost 0.5 %.
+// 1: not such a case, nothing done; 0: done, on with the block at s->pc; 2: the event needs gba_run.
+__attribute__((section(".nwtail5"), long_call, noinline, target("thumb"), optimize("Os"), aligned(32))) static u32 xl_fast_swi(gba_t *g, xf_t *s)
+{
+    u32 gba_xl_swi(gba_t *g, u32 pc, u32 *tn, u32 *tx), gba_xl_event(gba_t *g, u32 *ppc, u32 n, u32 x, bool due), x;
+    u32 tn = s->tn, tx = s->tx, n = XL_CNT(g->jit_dyn_n) + (XL_BIAS ? g->xl_used - tn - tx : 0);
+    if (!s->t || !n || (s->npc & 1) || !(g->cpsr & 0x20)) return 1;
+    tn += n;
+    if (g->xl_seq != 1 && (g->xl_seq || tn + tx >= s->avail - xl_avcut)) return 1;      // after a taken branch a due event comes first
+    u32 op = gba_xl_swi(g, s->npc, &tn, &tx);
+    if (!op) return 1;
+    xl_avcut = 0;                                                // the next event is new
+    s->pc = gba_xl_swiwait(g, s->npc, op, &x);
+    u32 a = gba_xl_event(g, &s->pc, tn + 1, tx + x, true);
+    g->xl_seq = 0;
+    s->t = (g->cpsr >> 5) & 1; s->tn = s->tx = 0; s->avail = a; s->iret = 1;
+    return a ? 0 : 2;
+}
 __attribute__((section(".itcm.text.jita"), target("arm"), noinline, optimize("O2")))
 static u32 xl_fast(gba_t *g, xf_t *s)
 {
     extern u8 *gba_rdirty, *gba_rdirty_iw; extern u32 gba_wait_pc;
     u32 gba_xl_event(gba_t *g, u32 *ppc, u32 n, u32 x, bool due);
-    u32 pc = s->pc, t = s->t, tn = 0, tx = 0, avail = s->avail, iret = 1, ret;
+    u32 pc, t, tn, tx, avail, iret, ret;
+again:
+    pc = s->pc; t = s->t; tn = 0; tx = 0; avail = s->avail; iret = 1;
     for (;;) {
         u32 r = pc >> 24;
         ret = 0;
@@ -8530,7 +8795,7 @@ static u32 xl_fast(gba_t *g, xf_t *s)
         ablock_t *b = aset(key);
         if (b->key == key) b->mru = 0;
         else { if (b[1].key != key) break; b->mru = 1; b++; }
-        if (!b->code || !b->itcm || rp_wrapped || (SAMP_ON && jita_samp_w != jita_samp_r)) break;
+        if (!b->code || !b->itcm || g->h_rpw || (SAMP_ON && jita_samp_w != jita_samp_r)) break;
         u32 ns = b->nsrc;
         if (ns) {
             u32 m = r == 2 ? 0x3FFFFu : 0x7FFFu, o0 = pc & m, o1 = o0 + ns - 1, p = o0 >> 8;
@@ -8581,6 +8846,7 @@ static u32 xl_fast(gba_t *g, xf_t *s)
         avail = a; iret = 1; g->xl_seq = 0;
     }
     s->pc = pc; s->t = t; s->tn = tn; s->tx = tx; s->avail = avail; s->iret = iret;
+    if (ret == 1 && !(ret = xl_fast_swi(g, s))) goto again;     // T241
     return ret;
 }
 #endif
@@ -8774,7 +9040,7 @@ static u32 xlate_enter(gba_t *g, u32 key, u32 avail, u32 left, u32 *n_out, u32 *
 #endif
             xl_link(b, pc, t, link_slot, link_pcw, link_arm, link_seq);
         }
-        if (__builtin_expect(rp_wrapped, 0)) links_drop();
+        if (__builtin_expect(g->h_rpw, 0)) links_drop();            // T240: g, not xg (main RAM: a cache miss per pass)
         if (__builtin_expect(dyn, 0)) xl_dyn_fill(g, pc, t, b, dyn);   // v100 / v146b: dtab_a / dtab (cold)
         dyn = 0;
         link_slot = NULL; link_pcw = NULL; link_arm = false; link_seq = false;
@@ -9228,6 +9494,9 @@ bool jita_alloc(void)
 // (Re)emit the memory stubs into ITCM (their costs depend on WAITCNT).
 __attribute__((long_call, noinline)) static void stubs_rebuild(gba_t *g)
 {
+#ifndef ODSI_DEV
+    gba_svb = NULL;                                              // T235: another game, another pool
+#endif
     tg = g;
     if (!itcm_base) return;                                  // stubs in the arena: arena_reset emits them
     cb = itcm_base; cn = 0; nlit = 0; ovf = false; climit = itcm_words - 8;

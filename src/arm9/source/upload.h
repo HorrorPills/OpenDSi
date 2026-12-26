@@ -16,6 +16,8 @@ extern up_state_t up;
 bool up_open(const char *ip, int port, bool (*tick)(void));
 void up_poll(void);             // one round, never waits (but a file is received to its end)
 void up_close(void);
+int up_delete(const char *path, bool save);  // a game or save goes, save: also the save of this game. 0: good, 1: the file stays, 2: only its save stays
+bool up_has_save(const char *game);
 void up_moved(const char *from, const char *to);   // ui_upload.h: a file has a new name or (to: NULL) is gone: favorites and recent games follow
 extern const unsigned char up_page[];   // upload_page.c: the page, gzip
 extern const unsigned int up_page_n;

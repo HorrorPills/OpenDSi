@@ -18,7 +18,7 @@
 |---|---|
 | `src/arm9/source/ui.c` | Drawing, start animation, home screen, game browser |
 | `src/arm9/source/ui_setup.h` | Lists, questions, keyboard, settings, Wi-Fi, SD card test, first setup |
-| `src/arm9/source/ui_upload.h` | The screen of the upload mode |
+| `src/arm9/source/ui_upload.h` | The screen of the upload mode; Y in the game list: delete a game |
 | `src/arm9/source/upload.c`, `upload_page.c` | The web server of the upload mode and its page. `src/tools/mkupload.py` makes the page from `src/tools/ui_assets/upload.html` |
 | `src/arm9/source/ui_gfx.c`, `ui_gfx.h` | Logo, icons, fonts and jingle. Made by `src/tools/mkui.py` from `src/tools/ui_assets/`: do not edit |
 | `src/arm9/source/clock.c` | Internet clock (NTP), regions and summer time |

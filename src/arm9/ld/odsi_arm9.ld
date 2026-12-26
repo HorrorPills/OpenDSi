@@ -122,7 +122,7 @@ SECTIONS
         . = ALIGN(32); __hm_19 = .; *(.text.do_swi) . = MAX(., __hm_19 + 0x120);
         . = ALIGN(32); __hm_20 = .; *(.text.rot_read32) . = MAX(., __hm_20 + 0x100);
         . = ALIGN(32); __hm_21 = .; *(.text.lz77) . = MAX(., __hm_21 + 0x320);
-        . = ALIGN(32); __hm_22 = .; *(.text.gba_hle_swi) . = MAX(., __hm_22 + 0xe20);
+        . = ALIGN(32); __hm_22 = .; *(.text.gba_hle_swi) . = MAX(., __hm_22 + 0x1180);   /* T243: huff moved out: what follows stays */
         . = ALIGN(32); __hm_23 = .; *(.text.cothread_yield_irq) . = MAX(., __hm_23 + 0xe0);
         . = ALIGN(32); __hm_24 = .; *(.text.cothread_start) . = MAX(., __hm_24 + 0x1a0);
         . = ALIGN(32); __hm_25 = .; *(.text.timerStart) . = MAX(., __hm_25 + 0xa0);
@@ -264,6 +264,8 @@ SECTIONS
         *(.late9x .late9x.*)
         . = ALIGN(4);
         *source/ui.c.o(.text.*) *source/upload.c.o(.text.*) *source/update.c.o(.text.*) *source/nds_patch.c.o(.text_sdk5)
+        *(.latez)                   /* T239: after all: nothing moves */
+        *swiIntrWait.c.o(.itcm .itcm.*)   /* T245: the VBlank wait of the menu: its ITCM room is for hot game code */
     } >ewram :main = 0xff
     ASSERT(__cold_end <= __cold_start + 0x1000, "OpenDSi: .coldtail is over 4 KB (raise the area by 4 KB)")
 
@@ -449,7 +451,7 @@ SECTIONS
         . = ALIGN(32); __nw_15 = .; *(.nwram.text.xv_miss) . = MAX(., __nw_15 + 0x2e0);
         . = ALIGN(32); __nw_16 = .; *(.nwram.text.xl_save_gate_ld) . = MAX(., __nw_16 + 0x160);
         . = ALIGN(32); __nw_17 = .; *(.nwram.text.xl_save_gate_st) . = MAX(., __nw_17 + 0x160);
-        . = ALIGN(32); __nw_18 = .; *(.nwram.text.xtranslate) . = MAX(., __nw_18 + 0x2fc0);
+        . = ALIGN(32); __nw_18 = .; *(.nwram.text.xtranslate) . = MAX(., __nw_18 + 0x31a0);
         . = ALIGN(32); __nw_19 = .; *(.nwram.text.samp_promote) . = MAX(., __nw_19 + 0x120);
         . = ALIGN(32); __nw_20 = .; *(.nwram.text.xl_save_gate) . = MAX(., __nw_20 + 0x1c0);
         . = ALIGN(32); __nw_21 = .; *(.nwram.text.gba_xl_io) *(.nwram.text.rs_irq) . = MAX(., __nw_21 + 0x8c0);
@@ -491,6 +493,7 @@ SECTIONS
         . = ALIGN(32); __nw_52 = .; *(.nwram.text.gba_m4a_at) . = MAX(., __nw_52 + 0x280);
         /* NW_END */
         *(.nwram .nwram.*)
+        . = . + 0x58;               /* T245: one more long jump; T236: 12 fewer long jumps behind this section: .nwtail and the tier keep their addresses */
         . = ALIGN(32);              /* .nwtail (32-byte aligned) starts here: same distance in both copies */
     } >nwram AT>ewram :nwram = 0xff
     /* v144: new or grown cold NWRAM code after .nwram and its call stubs:
@@ -501,6 +504,7 @@ SECTIONS
         __nwtail_start = .;
         *source/xl_io.s.o(.nwtail)
         *source/gba_video.c.o(.nwtail)
+        *(.nwtail0) *(.nwtail01) *(.nwtail02)                 /* T235: in the space before xlate.c's part */
         /* T70: the line-table builders at most the v152/T66 span (ln_build_old + ln_build):
            the cold NWRAM code after them (xl_has, dma_disp, ...) keeps its address. */
         . = MAX(., __nwtail_start + 0x1260);
@@ -525,10 +529,14 @@ SECTIONS
         . = MAX(., __nwtail_start + 0x2c00);    /* gbaa_run */
         *source/gba_audio.c.o(.nwtail3)
         *source/gba_video.c.o(.nwtail3)
+        *(.nwtail5)                             /* T241: 228 free bytes here */
         . = MAX(., __nwtail_start + 0x3e00);    /* rs_sth */
-        *(.nwtail3) *(.nwtail4)                 /* T110: later additions: the hot code above keeps its addresses */
+        *(.nwtail3)
+        *gbacore/gba_mem.c.o(.nwtail4)
+        . = MAX(., __nwtail_start + 0x8ac0);    /* T243: dma_run got 264 bytes smaller; gba_cpu.c's part (gba_run) stays. 280 bytes free here */
+        *(.nwtail4)                 /* T110: later additions: the hot code above keeps its addresses */
         /* T107: hot functions that were in main RAM; + 4 KB: the later tables keep their cache sets */
-        . = MAX(., __nwtail_start + 0xa6e0);   /* T146: + 12 KB (.nwtail4) */
+        . = MAX(., __nwtail_start + 0xa6a0);   /* T146: + 12 KB (.nwtail4) */
         __nwram_end = ABSOLUTE(.);
     } >nwram AT>ewram :nwram = 0xff
     /* v150g: hot zero-init GBA/translator tables in NWRAM (cached; D-fill ~25 cycles vs ~80 in main RAM).
@@ -547,6 +555,8 @@ SECTIONS
         *(.nwend)                   /* T95: EWRAM page marks (the tier starts 4 KB later) */
         . = ALIGN(32);
         *(.nwrec)                   /* T211: lrec, dma_latch */
+        . = ALIGN(32);
+        *(.nwz)                     /* T239: after all: nothing moves */
         . = ALIGN(32);
         __nwbss_end = ABSOLUTE(.);
         __nwfree = ABSOLUTE(.);
@@ -622,6 +632,7 @@ SECTIONS
         . = 0x9a47c;    /* T225: gba_video.c keeps its cache sets */
         *(EXCLUDE_FILE(*.twl*) .bss*)
         *(EXCLUDE_FILE(*.twl*) COMMON)
+        *(.bzz)                     /* T239: dtab_b */
         . = ALIGN(4);    /* REQUIRED. LD is flaky without it. */
         __bss_end__ = ABSOLUTE(.);
     } >ewram :NONE

@@ -107,6 +107,9 @@ GBA_STFN int gba_state_load_fn(gba_t *g, u32 (*rd)(void *ctx, void *dst, u32 n),
     if (hdr[0] != ST_MAGIC) return -1;
     if (hdr[1] != ST_VERSION) return -2;
     if (hdr[2] != gba_rom_id(g)) return -3;
+#if defined(ARM9) && defined(__NDS__) && !defined(ODSI_DEV)
+    { extern const u8 *gba_svb; gba_svb = NULL; }                 // T235: the bank and the ID mode can change
+#endif
     io_t s = { NULL, sizeof(hdr), hdr[3], NULL, false, rd, ctx };
     items(g, &s, 0);
     if (s.bad || s.n != hdr[3]) return -4;

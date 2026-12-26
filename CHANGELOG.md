@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.3
+
+**Nintendo DS**
+- **More of the newer DS games start.** Games made with version 5 of the DS library showed a white screen, unless they were also made for the DSi. Examples: Plants vs. Zombies, Zuma's Revenge, Bookworm, Bejeweled 3.
+- Bejeweled 3 can read its save.
+
+**Game Boy Advance**
+- Bubble Bobble Old & New starts (it showed an empty screen).
+- James Pond Codename Robocod no longer stays black after the language choice.
+- Shorter pauses when a game unpacks or copies data, for example in Army Men Advance, Atlantis, Bomberman Tournament and Super Monkey Ball Jr.
+- A little faster in busy scenes, for example in Final Fantasy VI.
+
+**Menu**
+- **Delete a game on the DSi:** press Y in the game list. If the game has a save, OpenDSi asks if you want to keep it.
+
 ## 0.5.2
 
 - **Dark mode:** Settings, Dark mode: Off, On, or At night (19:00 to 7:00).

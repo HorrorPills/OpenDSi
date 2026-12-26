@@ -437,6 +437,20 @@ bool gba_mem_alloc(gba_t *g);
 // IWRAM 1024..1151; gba_rdp(p) gives the mark byte of page p.
 #define GBA_RPAGES ((GBA_EWRAM_SIZE + GBA_IWRAM_SIZE) >> 8)
 extern u8 *gba_rdirty, *gba_rdirty_iw;
+// T245: an IRQ during IntrWait: the BIOS has r12 = 04000000h then, and handlers use it (Bubble Bobble Old & New: strh r0, [r12, #-8] = the
+// flag at 03007FF8h). The game's own r12 is on the IRQ stack and comes back. The address of the waiting SWI is kept in the FIQ bank's r12 (a
+// GBA has no FIQ). ret: where the IRQ returns to; a second IRQ inside the handler is not in the wait.
+#define GBA_IRQ_LINE(g) (*(u16 *)&(g)->io[0x200] & *(u16 *)&(g)->io[0x202] & 5)     // a VBlank or VCOUNT IRQ
+#if defined(ARM9)
+__attribute__((long_call))
+#endif
+void gba_irq_poll(gba_t *g, u32 *ppc);
+#if defined(ARM9)
+__attribute__((long_call))
+#endif
+u32 gba_irq_pre(gba_t *g, u32 *ppc);
+#define GBA_WAIT_PC(g) ((g)->fiq_r8_12[4])
+static inline bool gba_in_wait(const gba_t *g, u32 ret) { return __builtin_expect(g->intrwait_active, 0) && GBA_WAIT_PC(g) == ret; }
 extern const u8 *gba_iw_host;                  // T95: = g->iwram (the two mark arrays are separate blocks)
 static inline u8 *gba_rdp(u32 p)
 {

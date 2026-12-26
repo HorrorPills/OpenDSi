@@ -267,8 +267,9 @@ void boot9_stub(const boot9_params_t *pp)
         *(volatile uint32_t *)0x027FF850u = 0x5835; *(volatile uint32_t *)0x027FFC10u = 0x5835;
         *(volatile uint32_t *)0x027FFC30u = 0xFFFF; *(volatile uint32_t *)0x027FFC40u = 1;
         wcopy(0x027FFC80u, 0x02FFFC80u, 0x70);
-        // SDK 5 (unit code 2: also for the DSi) reads all this 8 MB higher. On a DS that is the same memory; here 16 MB are open.
-        if (*(volatile uint32_t *)(p.hdr_src + 0x10) & 0x20000u) wcopy(0x02FFF000u, 0x027FF000u, 0xE00);
+        // SDK 5 can read all this 8 MB higher (seen in games also for the DSi, unit code 2). On a DS that is the same memory for every
+        // game; here 16 MB are open: always a copy (T243).
+        wcopy(0x02FFF000u, 0x027FF000u, 0xE00);
         // DS clock (67 MHz), DS hardware; 16 MB of RAM stay open. No new shared WRAM in the DS memory map.
         *(volatile uint32_t *)0x04004054u = 0; *(volatile uint32_t *)0x04004058u = 0; *(volatile uint32_t *)0x0400405Cu = 0;
         // The clock change: this code runs in ITCM, and no other memory or register may be used for some cycles after the write (GBATEK, SCFG_CLK).

@@ -379,6 +379,7 @@ static uint32_t t_spi7(ndspatch_t *p, uint8_t *b, uint32_t len)
         for (uint32_t k = 0; k < 6 && s >= 2; k++) {
             uint32_t w = T16(s - 2);
             if (w == 0x4770 || w == 0x46C0 || w == 0 || w == 0x0400 || w == 0x0380) break;
+            if (!(s & 3) && s >= 8 && A9W(s - 8) == 0xE51FF004u) break;                                              // the linker's long jump and its address (Bejeweled 3)
             s -= 2;
         }
         s = (s + 3) & ~3u;

@@ -414,7 +414,7 @@ static void draw_status(u16 *fb, u32 ga, bool browse)   // the four corners
     int w = text_w(&ui_font_s, sd_txt);
     if (w) draw_tint(fb, &ui_sdg, 256 - 8 - w - 13, 4, C_CYAN, ga);
     draw_text(fb, &ui_font_s, 256 - 8 - w, cap_y(&ui_font_s, 4, 12), sd_txt, C_SOFT, ga);
-    struct { char k; const char *t; } h2[3] = { { 'A', "Open" }, { browse ? 'X' : 'Y', browse ? "Favorite" : "Tools" }, { 'B', "Back" } };
+    struct { char k; const char *t; } h2[3] = { { 'A', "Open" }, { browse ? 'X' : 'Y', browse ? "Favorite" : "Tools" }, { 'Y', "Delete" } };
     int n = ui_hints == 0 ? 0 : browse ? 3 : net_dev() ? 2 : 1, x = 250;                                  // Tools: development consoles only
     for (int i = n - 1; i >= 0; i--) {                                                // right-aligned
         x -= text_w(&ui_font_s, h2[i].t);
@@ -1145,6 +1145,7 @@ static void bro_scroll(int top)                                                 
     bot_rows(21, 192);
 }
 
+static int game_delete(int cur);                                                   // ui_upload.h
 int ui_browse(int what, char *out, int out_n)
 {
     ui_open0 = tm_us();
@@ -1242,6 +1243,11 @@ int ui_browse(int what, char *out, int out_n)
             char p[256];
             if (star) snprintf(p, sizeof(p), "%s", star_path(cur)); else ent_path(p, cur);
             fav_toggle(p); all = redraw_top = true;
+        }
+        if ((d & KEY_Y) && cnt && (star || !ent_isdir[cur])) {
+            if ((tab = game_delete(cur)) < 0) return UI_POLL;
+            all = redraw_top = redraw_tabs = true;                                  // part is 0 or 1: "all" starts again
+            continue;
         }
         if (d & KEY_B) {
             if (!strcmp(bdir, root)) return UI_BACK;

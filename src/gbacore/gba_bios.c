@@ -174,9 +174,139 @@ static void lz77(gba_t *g, u32 src, u32 dst, bool vram)
     GBA_CYC(g, size * 3);
 }
 
+// T243: RLE, difference filters and Huffman straight into the target memory, as lz77_direct (they went through the bus for every
+// unit). Same bytes, marks and write counts. false: nothing done, the loops below do it.
+#ifdef __NDS__
+#define BIOS_COLD __attribute__((section(".latez"), noinline, target("arm")))
+#define BIOS_BSS __attribute__((section(".bzz,\"aw\",%nobits@")))
+#else
+#define BIOS_COLD __attribute__((noinline))
+#define BIOS_BSS
+#endif
+typedef struct { gba_t *g; const u8 *p; u32 left, a; } in_t;
+static inline u8 in_byte(in_t *s)
+{
+    if (!s->left && !(s->p = gba_in_seg(s->g, s->a, &s->left))) { s->left = 0; return gba_read8(s->g, s->a++); }
+    s->left--; s->a++;
+    return *s->p++;
+}
+// Source of at most `most` bytes: Game Pak, or RAM in one piece that the target does not touch.
+static bool in_plain(gba_t *g, u32 src, u32 most, const u8 *dh, u32 size)
+{
+    u32 r = src >> 24, left;
+    if (r - 8 <= 4) return true;
+    if (r != 2 && r != 3) return false;
+    const u8 *s = gba_in_seg(g, src, &left);
+    return most <= left && !(s < dh + size && dh < s + most);
+}
+BIOS_COLD static bool rle_direct(gba_t *g, u32 src, u32 dst, bool vram)
+{
+    u32 size = gba_read32(g, src) >> 8;
+    src += 4;
+    u8 *const dh = gba_out_span(g, dst, size, vram);
+    if (!dh || !size || !in_plain(g, src, 2 * size + 2, dh, size)) return false;
+    in_t s = { g, NULL, 0, src };
+    u8 *d = dh, *const end = dh + size, last = end[-1];
+    u32 beat = 0;
+    while (d < end) {
+        LONG_BEAT(beat);
+        u32 f = in_byte(&s), len = (f & 0x7F) + 1;
+        if (f & 0x80) {
+            u8 v = in_byte(&s);
+            len += 2;
+            if (len > (u32)(end - d)) len = (u32)(end - d);
+            for (; len; len--) *d++ = v;
+        } else {
+            if (len > (u32)(end - d)) len = (u32)(end - d);
+            for (; len; len--) *d++ = in_byte(&s);
+        }
+    }
+    if (vram && (size & 1)) { end[-1] = last; size--; }             // 16-bit writes: an odd last byte is never written
+    gba_out_done(g, dst, size, vram ? size >> 1 : size);
+    return true;
+}
+BIOS_COLD static bool diff_direct(gba_t *g, u32 src, u32 dst, int unit, bool vram)
+{
+    u32 size = gba_read32(g, src) >> 8;
+    src += 4;
+    u32 n = unit == 1 ? size : (size + 1) & ~1u, prev = 0, beat = 0;
+    if (unit != 1 && ((src | dst) & 1)) return false;
+    u8 *const dh = gba_out_span(g, dst, n, vram || unit != 1);
+    if (!dh || !size || !in_plain(g, src, n, dh, n)) return false;
+    in_t s = { g, NULL, 0, src };
+    if (unit == 1) {
+        u8 *d = dh, *const end = dh + n, last = end[-1];
+        while (d < end) { LONG_BEAT(beat); prev += in_byte(&s); *d++ = (u8)prev; }
+        if (vram && (n & 1)) { end[-1] = last; n--; }
+        gba_out_done(g, dst, n, vram ? n >> 1 : n);
+        GBA_CYC(g, size * 3);
+        return true;
+    }
+    for (u32 i = 0; i < n; i += 2) {
+        LONG_BEAT(beat);
+        if (s.left < 2) s.p = gba_in_seg(g, s.a, &s.left);
+        if (s.p && s.left >= 2) { prev += *(const u16a *)(const void *)s.p; s.p += 2; s.left -= 2; }
+        else { prev += gba_read16(g, s.a); s.left = 0; }
+        s.a += 2;
+        *(u16a *)(void *)(dh + i) = (u16)prev;
+    }
+    gba_out_done(g, dst, n, n >> 1);
+    GBA_CYC(g, size * 3);
+    return true;
+}
+// Huffman: a table for the next 8 bits (value | bits << 8; 0: a longer code or a node outside the tree: bit by bit).
+BIOS_COLD static bool huff_direct(gba_t *g, const u8 *tb, u32 tree, u32 tree_size, u32 data, u32 dst, u32 size, u32 bits)
+{
+    static u16 tab[256] BIOS_BSS;
+    u32 words = (size + 3) >> 2, beat = 0;
+    u8 *dh = (dst & 3) || size < 64 || (data >> 24) > 0x0B ? NULL : gba_out_span(g, dst, words * 4, true);
+    if (!dh) return false;
+    for (u32 i = 0; i < 256; ) {
+        u32 at = 1, nv = tb[1], e = 0, n = 0, w = i << 24;
+        while (n < 8) {
+            u32 right = w >> 31, leaf = nv & (0x80u >> right);
+            w <<= 1; n++;
+            at = (at & ~1u) + ((nv & 0x3F) + 1) * 2 + right;
+            if (at >= tree_size) { n = 8; break; }
+            nv = tb[at];
+            if (leaf) { e = nv | n << 8; break; }
+        }
+        for (u32 k = 256u >> n; k; k--) tab[i++] = (u16)e;
+    }
+    u32 w = 0, b = 0, nx = 0, out = 0, outbits = 0;                 // w: b bits left, from the top; nx: the word after it
+    bool have = false;
+    #define NEXTW() do { LONG_BEAT(beat); nx = gba_read32(g, data); data += 4; have = true; } while (0)
+    for (u32 left = words; left; ) {
+        if (b < 8 && !have) NEXTW();
+        u32 e = tab[(b < 8 ? w | nx >> b : w) >> 24], n = e >> 8, nv;
+        if (n) {
+            nv = e & 0xFF;
+            if (n <= b) { w <<= n; b -= n; }
+            else { n -= b; w = nx << n; b = 32 - n; have = false; }
+        } else {
+            u32 at = 1, leaf;
+            nv = tb[1];
+            do {
+                if (!b) { if (!have) NEXTW(); w = nx; b = 32; have = false; }
+                u32 right = w >> 31;
+                w <<= 1; b--;
+                leaf = nv & (0x80u >> right);
+                at = (at & ~1u) + ((nv & 0x3F) + 1) * 2 + right;
+                nv = at < tree_size ? tb[at] : gba_read8(g, tree + at);
+            } while (!leaf);
+        }
+        out |= nv << outbits;
+        outbits += bits;
+        if (outbits == 32) { *(u32a *)(void *)dh = out; dh += 4; left--; out = 0; outbits = 0; }
+    }
+    #undef NEXTW
+    gba_out_done(g, dst, words * 4, words * 3);
+    return true;
+}
+
 // Difference filters (GBATEK "BIOS Decompression Functions"): the first unit
 // as it is, then each output = previous output + difference.
-static void diff_unfilter(gba_t *g, u32 src, u32 dst, int unit, bool vram)
+__attribute__((noinline)) static void diff_unfilter(gba_t *g, u32 src, u32 dst, int unit, bool vram)
 {
     u32 size = gba_read32(g, src) >> 8;
     src += 4;
@@ -217,7 +347,10 @@ static void rle(gba_t *g, u32 src, u32 dst, bool vram)
     }
 }
 
-static void huff(gba_t *g, u32 src, u32 dst)
+#ifdef __NDS__
+__attribute__((naked, used, noinline, section(".text.gba_bios_init"))) static void rle_pad(void) { __asm__(".space 48"); }     // T243: rle is 48 bytes smaller: what follows stays
+#endif
+BIOS_COLD static void huff(gba_t *g, u32 src, u32 dst)
 {
     u32 hdr = gba_read32(g, src);
     int bits = hdr & 15;
@@ -232,6 +365,7 @@ static void huff(gba_t *g, u32 src, u32 dst)
     if ((src >> 24) - 8 <= 4 && !(src & 1) && size) {           // T162: data in ROM: the tree is read once (one node per bit went through the bus)
         static u8 tb[512];
         for (u32 i = 0; i < tree_size; i++) tb[i] = gba_read8(g, tree + i);
+        if (huff_direct(g, tb, tree, tree_size, data, dst, size, (u32)bits)) return;
         #define TREE(o) ((o) < tree_size ? tb[o] : gba_read8(g, tree + (o)))
         u32 at = 1, nv = TREE(1);
         const u32 top = nv;
@@ -507,11 +641,8 @@ bool gba_hle_swi(gba_t *g, u32 n)
     case 0x11: lz77(g, r[0], r[1], false); return true;
     case 0x12: lz77(g, r[0], r[1], true); return true;
     case 0x13: huff(g, r[0], r[1]); return true;
-    case 0x14: rle(g, r[0], r[1], false); return true;
-    case 0x15: rle(g, r[0], r[1], true); return true;
-    case 0x16: diff_unfilter(g, r[0], r[1], 1, false); return true;
-    case 0x17: diff_unfilter(g, r[0], r[1], 1, true); return true;
-    case 0x18: diff_unfilter(g, r[0], r[1], 2, false); return true;
+    case 0x14: case 0x15: if (!rle_direct(g, r[0], r[1], n & 1)) rle(g, r[0], r[1], n & 1); return true;
+    case 0x16: case 0x17: case 0x18: if (!diff_direct(g, r[0], r[1], n == 0x18 ? 2 : 1, n == 0x17)) diff_unfilter(g, r[0], r[1], n == 0x18 ? 2 : 1, n == 0x17); return true;
     case 0x27: g->halted = true; return true;               // CustomHalt (Halt or Stop)
     case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E:    // BIOS sound driver: not
     case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:    // implemented. These only

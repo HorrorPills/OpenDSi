@@ -427,8 +427,14 @@ GBA_NWS(pc_valid) static bool pc_valid(u32 pc)
 }
 
 extern u32 gba_irq_count;
-GBA_NWT3 static void enter_irq(gba_t *g, u32 next_pc)
+#if defined(ARM9) && defined(__NDS__)
+// T245: enter_irq is rare (gba_irq_go takes nearly all) and in main RAM now; this space keeps the code after it at its place.
+__attribute__((section(".nwtail3"), used, naked, noinline, target("arm"))) static void enter_irq_pad(void) { __asm__ volatile(".space 0xe0"); }
+__attribute__((noinline, long_call, optimize("Os"), section(".latez")))
+#endif
+static void enter_irq(gba_t *g, u32 next_pc)
 {
+    if (GBA_IRQ_LINE(g)) gba_irq_poll(g, &next_pc);          // T245
     if (g->on_trace) { gba_fold(g); g->on_trace(g->ctx, 1, next_pc, (u32)g->cycles, g->r[13]); }
     g->epoch++;
     gba_irq_count++;
@@ -463,7 +469,7 @@ static u32 do_swi(gba_t *g, u32 num, u32 pc, u32 next, u32 op)
     // arrives. Only these two: an IRQ handler may call other SWIs while the
     // main thread waits (found with Seaglass: CpuSet looped forever).
     if ((num == 0x04 || num == 0x05) && g->intrwait_active)
-        return pc;
+        return GBA_WAIT_PC(g) = pc;                          // T245
     return g->r[15];
 }
 
@@ -583,6 +589,12 @@ __attribute__((noinline, cold)) static void pipe_save(gba_t *g, u32 lo, bool thu
     g->pipe_pc = lo; g->pipe_n = 2; g->brk = 1;
 }
 static inline void pipe_guard(gba_t *g, u32 pc, u32 a, u32 len, bool thumb)
+{
+    u32 unit = thumb ? 2 : 4, lo = pc + unit;
+    if (__builtin_expect(a - lo + len - 1 < 2 * unit + len - 1, 0)) pipe_save(g, lo, thumb);
+}
+// T245: for bios_irq_hle (-Os there would make a call of it in main RAM and move the code after it)
+__attribute__((always_inline)) static inline void pipe_guard_i(gba_t *g, u32 pc, u32 a, u32 len, bool thumb)
 {
     u32 unit = thumb ? 2 : 4, lo = pc + unit;
     if (__builtin_expect(a - lo + len - 1 < 2 * unit + len - 1, 0)) pipe_save(g, lo, thumb);
@@ -1340,6 +1352,7 @@ LATE9_FN void gba_spin_late_reset(gba_t *g)
     idle_C = 0;
 }
 
+static void wait_idle_set(gba_t *g, u32 head, const u16a *w, u32 C);
 LATE9_FN static bool spin_idlecnt(gba_t *g, u32 npc, u64 max_instructions, const u16a *sop)
 {
     if (gba_spin_noidle) return false;
@@ -1370,6 +1383,7 @@ LATE9_FN static bool spin_idlecnt(gba_t *g, u32 npc, u64 max_instructions, const
     if (idle_pc != npc) idle_C = 0;
     else if (clean) idle_C = C;                              // the last clean pass of this loop (an event pass does not reset it: v139 rule)
     idle_pc = npc; idle_cyc = g->cycles; idle_ins = g->instructions; idle_tp = tp; idle_ep = g->epoch;
+    if (one && (npc >> 24) - 8 <= 4) wait_idle_set(g, npc, sop, C);   // T236: from now on wait_go skips it, across the events
     if (!one || tp + C >= g->next_event) return true;
     u32 k = (g->next_event - 1 - tp) / C;                    // up to the event: pass k ends before it (the next real pass meets it)
     u64 room = max_instructions - g->instructions;
@@ -2056,8 +2070,51 @@ GBA_NWT4 static bool w2_go(gba_t *g, u32 *ppc, u64 max_instructions, u64 room)
     return true;
 }
 
+// T236 (path 5): the idle counter loop of spin_idlecnt (ldr rd, [ra, #i]; adds rd, #1; str rd, [ra, #i]; ldr rd, [rb, #j]; cmp rd, rc / #k; b<cond> head)
+// as a known wait loop: the word it tests changes only at events, so an event costs this call (Magi Nation: 370 interpreted passes with their checks per
+// frame, one or two after each event, 40 % of the time). t_ep never matches: wait_go calls wait_learn, which
+// comes here (the NWRAM code of wait_go has no room for one more test); vt: the timing epoch. l[0] the counter, l[1] the tested word; keep: rc or 16 + #k; nl: the condition; out: rd.
+LATE9_FN static void wait_idle_set(gba_t *g, u32 head, const u16a *w, u32 C)
+{
+    u32 o0 = w[0], o3 = w[3], o4 = w[4], ra = (o0 >> 3) & 7, rb = (o3 >> 3) & 7, rc = (o4 >> 3) & 7;
+    u32 A = g->r[ra] + ((o0 >> 6) & 31) * 4, F = g->r[rb] + ((o3 >> 6) & 31) * 4;
+    bool im = (o4 >> 12) == 2;
+    wt.C = C; wt.n = 6; wt.t_ep = 0x100; wt.vt = g->t_epoch; wt.path = 5; wt.stale = 0;
+    wt.in = 1u << ra | 1u << rb | (im ? 0 : 1u << rc); wt.out = o0 & 7; wt.keep = im ? 16 + (o4 & 0xFF) : rc; wt.nl = (w[5] >> 8) & 15; wt.vk = A;
+    wt.l[0].p = (const u32 *)(const void *)((A >> 24) == 2 ? &g->ewram[A & 0x3FFFC] : &g->iwram[A & 0x7FFC]);
+    wt.l[1].p = (const u32 *)(const void *)((F >> 24) == 2 ? &g->ewram[F & 0x3FFFC] : &g->iwram[F & 0x7FFC]);
+    for (int i = 0; i < 8; i++) wt.r[i] = g->r[i];
+    for (int i = 0; i < 2; i++) if (wait_nope[i] == head) wait_nope[i] = 1;
+    wait_pc = head;
+}
+LATE9_FN static bool wait_idle(gba_t *g, u64 room)
+{
+    u32 a = *wt.l[1].p, b = wt.keep < 16 ? g->r[wt.keep] : wt.keep - 16, v = a - b, p = g->tick_pending, e = g->next_event, C = wt.C;
+    u32 f = (g->nzcv & 0x0FFFFFFF) | (v & F_N) | (v ? 0 : F_Z) | (a >= b ? F_C : 0) | (((a ^ b) & (a ^ v)) >> 31 ? F_V : 0);
+    if (!cond_ok(f, wt.nl)) return false;                    // the loop ends in this pass: it runs
+    u32 k = (p < e ? (e - p - 1) / C : 0) + 1;               // passes up to the taken branch that meets the event
+    if ((u64)k * 6 + 64 >= room) return false;
+    W_TRACE(wait_pc, k, C);
+    *(u32 *)(uintptr_t)wt.l[0].p += k;
+    gba_rmark(wt.vk);
+    g->mem_writes += k;
+    g->r[wt.out] = a;
+    g->nzcv = f;
+    g->cycles += k * C;
+    g->instructions += k * 6;
+    g->tick_pending = p + k * C;
+    g->spin_skipped += k * 6;
+    if (g->tick_pending >= e) loop_sync(g);
+    return true;
+}
+
 LATE9_FN static bool wait_learn(gba_t *g, u32 *ppc, u64 max_instructions)
 {
+    if (*ppc == wait_pc && wt.path == 5 && wt.vt == g->t_epoch) {
+        u32 d = 0;
+        for (int i = 0; i < 8; i++) if (wt.in >> i & 1) d |= g->r[i] ^ wt.r[i];
+        if (!d) return wait_idle(g, max_instructions - g->instructions);
+    }
     { const u16a *w = spin_code(g, *ppc); if (w && wait_vc_learn(g, *ppc, w)) return false; }
     void (*volatile rt)(gba_t *, rstate_t *) = run_thumb;    // through a register: no new veneer
     const u32 head = *ppc, ep = g->epoch;
@@ -2755,6 +2812,41 @@ u32 gba_xlnoev;                         // A/B: every event goes through gba_run
 // gba_run (brk set) for everything rare: frame end, stop, wait loops, a stack outside IWRAM.
 static u64 run_max;                                          // T107: gba_run's instruction limit
 u32 gba_hbi(gba_t *g, u32 p, u32 adv), gba_irq_go(gba_t *g, u32 *ppc);
+// T245: a GBA takes an IRQ some cycles after its cause, and the instruction at work ends first. Here an IRQ comes at once, always before the
+// next instruction. A loop that waits for one line (VCOUNT = 160) with a VBlank handler longer than this line then never saw it (James Pond
+// Codename Robocod: black after the language choice). So: a load of VCOUNT that is next still runs before a VBlank or VCOUNT IRQ.
+#if defined(ARM9)
+#define IRQ_COLD __attribute__((noinline, long_call, optimize("Os"), section(".latez")))
+#else
+#define IRQ_COLD __attribute__((noinline))
+#endif
+IRQ_COLD static void irq_r12(gba_t *g) { if (gba_in_wait(g, g->r[14] - 4)) g->r[12] = 0x04000000; }   // in the stub, before its lr is set
+IRQ_COLD void gba_irq_poll(gba_t *g, u32 *ppc)
+{
+    u32 pc = *ppc, rd, a, n, hr = (pc >> 24) & 15;
+    if (g->pipe_n || (hr != 3 && hr != 2 && hr < 8)) return;
+    if (g->cpsr & F_T) {
+        u32 op = rd16(g, pc, pc);
+        if ((op & 0xF800) != 0x8800) return;                 // ldrh rd, [rb, #n]
+        rd = op & 7; a = g->r[op >> 3 & 7] + (op >> 5 & 62); n = 2;
+    } else {
+        u32 op = rd32(g, pc, pc);
+        if ((op & 0xFF7000F0) != 0xE15000B0) return;         // ldrh rd, [rn, #+-n]
+        u32 o = (op >> 4 & 0xF0) | (op & 15), rn = op >> 16 & 15;
+        rd = op >> 12 & 15; if (rd == 15 || rn == 15) return;
+        a = g->r[rn] + (op >> 23 & 1 ? o : 0u - o); n = 4;
+    }
+    if (a != 0x04000006) return;
+    g->r[rd] = g->vcount;
+    g->instructions++;                                       // no time: it is part of the delay
+    *ppc = pc + n; g->r[15] = pc + 3 * n;
+}
+// gba_irq_go, for a VBlank or VCOUNT IRQ or in a wait: the load above, then r12 as the handler sees it.
+IRQ_COLD u32 gba_irq_pre(gba_t *g, u32 *ppc)
+{
+    if (GBA_IRQ_LINE(g)) gba_irq_poll(g, ppc);
+    return gba_in_wait(g, *ppc) ? 0x04000000 : g->r[12];
+}
 GBA_HOTREL __attribute__((noinline)) u32 gba_xl_event(gba_t *g, u32 *ppc, u32 n, u32 x, bool due)
 {
     u32 fr = g->frames;
@@ -2842,11 +2934,15 @@ u32 gba_noirqhle GBA_DTCMB;                        // A/B: the interpreter runs 
 #if defined(ARM9) && !defined(ODSI_DEV)
 #define gba_noirqhle 0
 #endif
+#if defined(ARM9) && defined(__NDS__)
+// T245: bios_irq_hle is small now (-Os): this space (free) keeps the code after it at its place (cache sets).
+__attribute__((section(".nwram.text.bios_irq_hle"), used, naked, noinline, target("arm"))) static void irq_hle_pad(void) { __asm__ volatile(".space 0x4d4"); }
+#endif
 // v133: in ITCM (release), ARM, -Os: the IRQ path ran it cold from NWRAM (I-cache
 // misses after the game's native code: DSi DEV Jimmy Neutron ~450 cycles per BIOS step).
 // v149k: the step-by-step stub is the rare path now (bios_irq_fast takes ~all IRQs): NWRAM;
 // bios_irq_fast has its ITCM place (DSi A/B v149i: the fast path from NWRAM gained nothing).
-GBA_NWS(bios_irq_hle) __attribute__((noinline)) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32 left)
+GBA_NWS(bios_irq_hle) __attribute__((noinline, optimize("Os"))) static u32 bios_irq_hle(gba_t *g, u32 *ppc, u32 left)
 {
     static const u8 rl[6] = { 0, 1, 2, 3, 12, 14 };
     u32 pc = *ppc, n = 0;
@@ -2864,11 +2960,11 @@ GBA_NWS(bios_irq_hle) __attribute__((noinline)) static u32 bios_irq_hle(gba_t *g
                     *(u32a *)&g->iwram[a & 0x7FFC] = g->r[rl[i]]; gba_rmark(a); a += 4;
                 }
             } else
-            for (int i = 0; i < 6; i++) { pipe_guard(g, pc, a, 4, false); wr32(g, a, g->r[rl[i]]); a += 4; }
+            for (int i = 0; i < 6; i++) { pipe_guard_i(g, pc, a, 4, false); wr32(g, a, g->r[rl[i]]); a += 4; }
             GBA_CYC(g, t_data(g, start, 6, true, 0, pc));
             break;
         }
-        case 0x12C: g->r[0] = 0x04000000; break;
+        case 0x12C: g->r[0] = 0x04000000; if (g->intrwait_active) irq_r12(g); break;
         case 0x130: g->r[14] = 0x138; break;
         case 0x134: {
             u32 a = 0x03FFFFFC, v = *(const u32a *)&g->iwram[0x7FFC];   // v134: = rot_read32 (IWRAM, aligned); r0 = 0x04000000 (gba_run's entry check)
@@ -2971,6 +3067,7 @@ static u32 bios_irq_fast(gba_t *g, u32 *ppc, u32 left)
         for (u32 i = 0; i < 6; i++) CSIM(start + 4 * i, 1);
 #endif
         g->r[0] = 0x04000000;
+        if (__builtin_expect(g->intrwait_active, 0)) irq_r12(g);  // T245
         g->r[14] = 0x138;
         CSIM(0x03FFFFFC, 0);
         g->r[15] = left > n ? h + 8 : v;                          // bios_irq_hle: the loop top at h, or the stop

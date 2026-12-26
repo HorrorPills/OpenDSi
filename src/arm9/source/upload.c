@@ -235,17 +235,39 @@ static void do_list(conn_t *c, const char *q)
     free(b);
 }
 static void done(conn_t *c) { char s[48]; up.changed = true; snprintf(s, sizeof(s), "{\"ok\":1,\"free\":%llu}", (unsigned long long)card_free()); json(c, "200 OK", s); }
+#ifdef ARM9
+#define COLD __attribute__((noinline, section(".latez")))
+#else
+#define COLD
+#endif
+COLD static bool drop_save(const char *s)                                                // also the copies of an interrupted save (gba_run.c): they would come back
+{
+    char x[LONGP + 4];
+    journal_fix(s, NULL);
+    if (is_file(s) && remove(s)) return false;
+    snprintf(x, sizeof(x), "%s.new", s); remove(x);
+    snprintf(x, sizeof(x), "%s.old", s); remove(x);
+    return true;
+}
+COLD bool up_has_save(const char *game) { char s[LONGP]; return strlen(game) < LONGP && type_of(game) && save_of(game, s) && is_file(s); }
+COLD int up_delete(const char *p, bool save)                                             // from the page and from the game list
+{
+    char s[LONGP];
+    if (strlen(p) >= LONGP) return 1;
+    bool game = !type_of(p) || save_of(p, s);
+    if (!game) return drop_save(p) ? 0 : 1;
+    if (is_file(p) && remove(p)) return 1;
+    up_moved(p + sizeof(UP_ROOT) - 1, NULL);
+    BOOTLOG("UPLOAD", "deleted game=1 save=%d", save);
+    return save && type_of(p) && !drop_save(s) ? 2 : 0;
+}
 static void do_delete(conn_t *c, const char *q)
 {
-    char p[LONGP], s[LONGP], v[4];
+    char p[LONGP], v[4];
     if (!path_ok(q, false, p)) { fail(c, "name"); return; }
     if (!is_file(p)) { fail(c, "gone"); return; }
-    bool game = save_of(p, s);
-    if (!game) journal_fix(p, NULL);
-    if (remove(p)) { fail(c, "card"); return; }
-    up_moved(p + sizeof(UP_ROOT) - 1, NULL);
-    if (game && arg_get(q, "save", v, sizeof(v)) && v[0] == '1' && is_file(s)) { journal_fix(s, NULL); if (remove(s)) { up.changed = true; fail(c, "card"); return; } }
-    BOOTLOG("UPLOAD", "deleted game=%d", game);
+    int r = up_delete(p, arg_get(q, "save", v, sizeof(v)) && v[0] == '1');
+    if (r) { up.changed |= r == 2; fail(c, "card"); return; }
     done(c);
 }
 static void do_rename(conn_t *c, const char *q)

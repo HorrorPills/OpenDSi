@@ -24,6 +24,57 @@ void up_moved(const char *from, const char *to)                         // favor
     if (to) snprintf(recs[j], 256, "%s", to); else { memmove(recs[j], recs[j + 1], (size_t)(nrec - j - 1) * 256); nrec--; }
     list_save(REC_FILE, recs, nrec);
 }
+#define COLD __attribute__((noinline, section(".latez")))
+// 1: the game is gone, 0: it stays, -2: the caller of the UI has work.
+COLD static int delete_ask(const char *p)
+{
+    char nm[256];
+    snprintf(nm, sizeof(nm), "%s", base(p));
+    char *dot = strrchr(nm, '.'); if (dot) *dot = 0;
+    fit(&ui_font_s, nm, 216);
+    const char *ln[3] = { nm, "", "" };
+    int r = 0; bool save = false;
+    ui_hints = 0; top_status(true);
+    if (strrchr(p, '/') == p || !strncasecmp(p, ODSI_DIR "/", sizeof(ODSI_DIR)) || !strncasecmp(p, "/_nds/", 6)) {   // OpenDSi itself, other loaders
+        ln[1] = "This file is not in a game folder."; ln[2] = "OpenDSi does not delete it.";
+        r = ask("Not deleted", ln, 3, "OK", NULL) == -2 ? -2 : 0;
+    } else {
+        ln[1] = "It is removed from the SD card.";
+        r = ask("Delete this game?", ln, 2, "Keep", "Delete");
+        if (r == 1 && up_has_save(p)) {                                             // both questions come before the first change
+            ln[1] = "Your progress in this game."; 
+            r = ask("Delete its save too?", ln, 2, "Keep save", "Delete");
+            save = r == 1;
+            if (r == 0) r = 1;
+        }
+        if (r == -1) r = 0;
+    }
+    if (r == 1) {
+        pre_drop();                                                                 // the lists read in the background: old now
+        int e = up_delete(p, save);
+        if (e != 1) for (int i = 0; i < nent; i++) {
+            char q[256]; ent_path(q, i);
+            if (strcmp(q, p)) continue;
+            memmove(ent + i, ent + i + 1, (size_t)(nent - i - 1) * sizeof(ent[0])); memmove(ent_isdir + i, ent_isdir + i + 1, (size_t)(nent - i - 1)); nent--;
+            tabs_make(); break;
+        }
+        if (e) {
+            ln[1] = e == 1 ? "The file is still on the card." : "The game is gone, its save is not."; ln[2] = "Is the SD card locked?";
+            r = ask("The card said no", ln, 3, "OK", NULL) == -2 ? -2 : e == 2;
+        }
+    }
+    ui_hints = 1;
+    return r;
+}
+COLD static int game_delete(int cur)                                                // Y in the game list: the tab after it, -1: the caller of the UI has work
+{
+    char p[256]; bool star = bro_star;
+    if (star) snprintf(p, sizeof(p), "%s", star_path(cur)); else ent_path(p, cur);
+    int r = delete_ask(p);
+    ui_where = 2; ti_look = -1; bro_panel = false; top_status(true);
+    if (r == -2) return -1;
+    return !nent || (star && star_n()) ? 0 : tab_of(cur < nent ? cur : nent - 1);      // the last game of a letter can be gone
+}
 static bool u_pressed(void)
 {
     if (kd & (KEY_A | KEY_B)) return true;

@@ -233,15 +233,14 @@ GBA_NWT4 static void dma_run(gba_t *g, int n)
     u32 s = g->dma_src[n], d = g->dma_dst[n], s0 = s, d0 = d;
     bool bulk = !fifo && dma_fast(g, &s, &d, count, word, sctl, dctl);   // same result, no bus calls
     if (bulk) {                                             // latch: the last unit moved (plain memory)
+moved:
         u32 last = sctl == 0 ? s - step : sctl == 1 ? s + step : s;
         if (word) dma_latch[n] = gba_read32(g, last & ~3u);
         else { u32 v = ee_last ? ee_last - 1u : gba_read16(g, last & ~1u); ee_last = 0; dma_latch[n] = v | v << 16; }
     }
     for (u32 i = 0; !bulk && i < count; i++) {
-        if (__builtin_expect((d & 0xFF0003FC) == 0x04000008, 0) && i && dma_fast(g, &s, &d, count - i, word, sctl, dctl)) {   // T206: behind DISPCNT / DISPSTAT
-            u32 last = sctl == 0 ? s - step : s;
-            if (word) dma_latch[n] = gba_read32(g, last & ~3u); else { u32 v = gba_read16(g, last & ~1u); dma_latch[n] = v | v << 16; }
-            break;
+        if (__builtin_expect((d & 0xFF0003FC) == 0x04000008 || d >> 28, 0) && i && dma_fast(g, &s, &d, count - i, word, sctl, dctl)) {   // T206: behind DISPCNT / DISPSTAT; T243: past the last area
+            bulk = true; goto moved;
         }
         // A source the DMA cannot read (BIOS, unused areas; DMA0: the
         // cartridge, its address is cut to 27 bits): the channel's latch.
@@ -1527,6 +1526,8 @@ GBA_HOTREL __attribute__((noinline, optimize("Os"))) u32 gba_irq_go(gba_t *g, u3
     u32 s32c = g->ts32[0], fx = s32c > 1 ? s32c - 1 : 0;
     u32 c = g->tick_pending + 2 * g->tn32[3] + 5 * g->ts32[3] + 3 * fx + 2 * s32c + g->tn32[hr] + g->ts32[hr] + g->tn32[0] + g->ts32[0] - 1 + 5;
     if (c >= g->next_event) return 0;
+    u32 r12 = g->r[12];
+    if (GBA_IRQ_LINE(g) | g->intrwait_active) r12 = gba_irq_pre(g, ppc);   // T245
     g->epoch++;                                              // enter_irq
     gba_irq_count++;
     g->bios_last = 0xE25EF004;
@@ -1540,6 +1541,7 @@ GBA_HOTREL __attribute__((noinline, optimize("Os"))) u32 gba_irq_go(gba_t *g, u3
     gba_rdirty_iw[o >> 8] = 0;
     gba_rdirty_iw[(o + 20) >> 8] = 0;
     g->r[0] = 0x04000000;
+    g->r[12] = r12;                                          // T245
     g->r[13] = start; g->r[14] = 0x138; g->r[15] = h + 8;
     g->instructions += 5;
     g->cycles += c - g->tick_pending;
@@ -1858,6 +1860,13 @@ GBA_NWS(io_write16) GBA_ARMFN static void io_write16(gba_t *g, u32 off, u16 v)
 #undef io_write16                // T70j: the callers below use the entry (asm above)
 #endif
 
+#if defined(ARM9) && defined(__NDS__) && !defined(ODSI_DEV)
+extern const u8 *gba_svb;                // xlate.c (T235): the save bank for native loads, NULL: not valid now
+#define SVB_OFF() (gba_svb = NULL)
+#else
+#define SVB_OFF() ((void)0)
+#endif
+
 // ----------------------------------------------------------- flash -----
 static u8 flash_read(gba_t *g, u32 a)
 {
@@ -1882,7 +1891,7 @@ GBA_NWS(flash_write) static void flash_write(gba_t *g, u32 a, u8 v)
         return;
     }
     if (g->flash_cmd == 0xB0 && a == 0) {                   // bank switch (128 KB only)
-        g->flash_bank = g->save_type == GBA_SAVE_FLASH128 ? (v & 1) : 0;
+        g->flash_bank = g->save_type == GBA_SAVE_FLASH128 ? (v & 1) : 0; SVB_OFF();
         g->flash_cmd = 0;
         g->flash_state = 0;
         return;
@@ -1893,7 +1902,7 @@ GBA_NWS(flash_write) static void flash_write(gba_t *g, u32 a, u8 v)
     case 2:
         g->flash_state = 0;
         if (a == 0x5555) {
-            if (v == 0x90) g->flash_id_mode = true;
+            if (v == 0x90) { g->flash_id_mode = true; SVB_OFF(); }
             else if (v == 0xF0) g->flash_id_mode = false;
             else if (v == 0x80) g->flash_cmd = 0x80;
             else if (v == 0xA0 || v == 0xB0) g->flash_cmd = v;
@@ -2211,6 +2220,33 @@ GBA_NWS(dma_fast) __attribute__((noinline, target("arm"))) static bool dma_quick
 
 static bool ee_dma(gba_t *g, u32 *ps, u32 *pd, u32 count, int sctl, int dctl);
 #ifdef __NDS__
+#define GBA_LATEZ __attribute__((section(".latez"), noinline, target("arm")))
+#else
+#define GBA_LATEZ
+#endif
+// T243: a target past the last area (10000000h and up: a DMA that ran on from the save area; Super Monkey Ball Jr: 17,000 units per
+// picture, one by one): nothing is there, only the write count and the addresses move.
+GBA_LATEZ static bool dma_nowhere(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl, int dctl)
+{
+    s32 step = word ? 4 : 2, ds = sctl == 0 ? step : 0, dd = (dctl == 0 || dctl == 3) ? step : dctl == 1 ? -step : 0;
+    u32 s = *ps, d = *pd, s_end = s + (u32)ds * (count - 1), r = s >> 24;
+    if (sctl == 1 || gba_dma_slow || !((d + (u32)dd * (count - 1)) >> 28) || r != s_end >> 24) return false;
+    if (r < 2 || r == 4 || r > 0x0D) return false;              // as dma_plain
+    g->mem_writes += count * (word ? 3u : 1u);
+    *ps = s + (u32)ds * count; *pd = d + (u32)dd * count;
+    return true;
+}
+// T243: a fixed source in whole words (memcpy of 4 bytes was a call that copied byte by byte: Army Men Advance, a million per minute).
+GBA_LATEZ static void dma_fill(u8 *p, const u8 *sh, u32 n, bool word, u32 da)
+{
+    u32 v = word ? *(const u32a *)sh : *(const u16a *)sh * 0x10001u;
+    if (da & 2 && !word) { *(u16a *)p = (u16)v; p += 2; n -= 2; }
+    for (; n >= 16; n -= 16, p += 16) { ((u32a *)p)[0] = v; ((u32a *)p)[1] = v; ((u32a *)p)[2] = v; ((u32a *)p)[3] = v; }
+    for (; n >= 4; n -= 4, p += 4) *(u32a *)p = v;
+    if (n) *(u16a *)p = (u16)v;
+}
+#ifdef __NDS__
+__attribute__((naked, used, section(".late9.dma"), noinline)) static void dma_fast_pad(void) { __asm__(".space 68"); }   // T243: dma_fast is smaller: what follows stays
 __attribute__((section(".late9.dma"), noinline))            // T102: rare now (page crossing, overlap, descending)
 #endif
 static bool dma_fast(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl, int dctl)
@@ -2227,6 +2263,7 @@ static bool dma_fast(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl,
     s32 dd = (dctl == 0 || dctl == 3) ? step : dctl == 1 ? -step : 0;
     u32 s = *ps, d = *pd;
     u32 s_end = s + (u32)(ds * (s32)(count - 1)), d_end = d + (u32)(dd * (s32)(count - 1));
+    if (d >> 28) return dma_nowhere(g, ps, pd, count, word, sctl, dctl);
     if (!dma_plain(s, true) || (s >> 24) != (s_end >> 24) || !dma_plain(d, false) || (d >> 24) != (d_end >> 24))
         return false;
     // Contiguous case (ascending destination; ascending or fixed source, no
@@ -2256,8 +2293,7 @@ static bool dma_fast(gba_t *g, u32 *ps, u32 *pd, u32 count, bool word, int sctl,
                         done += n;
                     }
                 } else if (ds) memcpy(dh, sh, bytes);
-                else if (word) { u32 v; memcpy(&v, sh, 4); for (u32 i = 0; i < count; i++) memcpy(dh + 4 * i, &v, 4); }
-                else { u16 v; memcpy(&v, sh, 2); for (u32 i = 0; i < count; i++) memcpy(dh + 2 * i, &v, 2); }
+                else dma_fill(dh, sh, bytes, word, da);
                 g->mem_writes += count * (word ? 3u : 1u);
                 if ((da >> 24) == 2 || (da >> 24) == 3) gba_rmark_host(g->ewram, dh, bytes);
                 if ((da >> 24) == 0x06)
@@ -2485,11 +2521,9 @@ __attribute__((noinline)) static void ee_command(gba_t *g)
             ee.raddr = (u16)addr; ee.reading = 1; ee.rpos = 0;
             continue;
         }
-        for (u32 b = 0; b < 8; b++) {               // "10": write
-            u8 v = 0;
-            for (u32 i = 0; i < 8; i++) v = (u8)(v << 1 | ee.in[p + 2 + w + 8 * b + i]);
-            g->sram[(addr * 8 + b) & 0x1FFF] = v;
-        }
+        const u8 *q = &ee.in[p + 2 + w]; u8 *d = &g->sram[(addr * 8) & 0x1FFF];
+        for (u32 b = 0; b < 8; b++, q += 8)         // "10": write (T236: unrolled)
+            *d++ = (u8)(q[0] << 7 | q[1] << 6 | q[2] << 5 | q[3] << 4 | q[4] << 3 | q[5] << 2 | q[6] << 1 | q[7]);
         g->save_dirty = 1;
     }
 }
@@ -2533,7 +2567,14 @@ static bool ee_dma(gba_t *g, u32 *ps, u32 *pd, u32 count, int sctl, int dctl)
         if (ee.reading && !ee.rpos && count >= 68) {    // the whole answer: 4 zeros, 8 bytes, MSB first
             const u8 *b = &g->sram[(ee.raddr * 8) & 0x1FFF]; u16a *q = m;
             *q++ = 0; *q++ = 0; *q++ = 0; *q++ = 0;
-            for (u32 k = 0; k < 8; k++) for (u32 x = b[k], j = 0; j < 8; j++, x <<= 1) *q++ = (x >> 7) & 1;
+            if (!((u32)(uintptr_t)q & 2)) {         // T236: two units per word
+                u32a *z = (u32a *)(void *)q;
+                for (u32 k = 0; k < 8; k++, z += 4) {
+                    u32 x = b[k];
+                    z[0] = (x >> 7) | (x << 10 & 0x10000); z[1] = (x >> 5 & 1) | (x << 12 & 0x10000);
+                    z[2] = (x >> 3 & 1) | (x << 14 & 0x10000); z[3] = (x >> 1 & 1) | (x << 16 & 0x10000);
+                }
+            } else for (u32 k = 0; k < 8; k++) for (u32 x = b[k], j = 0; j < 8; j++, x <<= 1) *q++ = (x >> 7) & 1;
             v = b[7] & 1; i = 68; ee.rpos = 68; ee.reading = 0;
         }
         for (; i < count; i++) {
@@ -2547,8 +2588,13 @@ static bool ee_dma(gba_t *g, u32 *ps, u32 *pd, u32 count, int sctl, int dctl)
         }
         gba_rmark_host(g->ewram, (const u8 *)m, by);
     } else {
-        u32 k = ee.n;
-        for (u32 i = 0; i < count; i++) {
+        u32 k = ee.n, i = 0;
+        if (k + count <= sizeof(ee.in)) {           // T236: no wrap
+            const u16a *q = m, *z = m + count; u8 *d = &ee.in[k];
+            while (q < z) { v = *q++; *d++ = (u8)(v & 1); }
+            k += count; i = count;
+        }
+        for (; i < count; i++) {
             v = m[i];
             if (k >= sizeof(ee.in)) k = 0;
             ee.in[k++] = (u8)(v & 1);
