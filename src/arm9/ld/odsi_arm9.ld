@@ -227,7 +227,7 @@ SECTIONS
         *source/main.c.o(.text.*)
         *source/ui.c.o(.text.ui_* .text.bro_* .text.home_*)
         . = 0x20914;    /* 0x02025434 */
-        *(EXCLUDE_FILE(*.itcm* *.twl* *source/ui.c.o *source/upload.c.o) .text.*)
+        *(EXCLUDE_FILE(*.itcm* *.twl* *source/ui.c.o *source/upload.c.o *source/update.c.o) .text.*)
         /* .gnu.warning sections are handled specially by elf32.em.  */
         *(EXCLUDE_FILE(*.twl*) .gnu.warning)
         *(EXCLUDE_FILE(*.twl*) .gnu.linkonce.t*)
@@ -263,7 +263,7 @@ SECTIONS
         . = MAX(., __cold_start + 0x1918);
         *(.late9x .late9x.*)
         . = ALIGN(4);
-        *source/ui.c.o(.text.*) *source/upload.c.o(.text.*)
+        *source/ui.c.o(.text.*) *source/upload.c.o(.text.*) *source/update.c.o(.text.*) *source/nds_patch.c.o(.text_sdk5)
     } >ewram :main = 0xff
     ASSERT(__cold_end <= __cold_start + 0x1000, "OpenDSi: .coldtail is over 4 KB (raise the area by 4 KB)")
 
@@ -293,8 +293,8 @@ SECTIONS
         __ui_0_pad = (0x298 - ABSOLUTE(.)) & 0x7FF; . = . + __ui_0_pad;
         *source/psg.c.o(.rodata.*)
         __ui_1_pad = (0x3c0 - ABSOLUTE(.)) & 0x7FF; . = . + __ui_1_pad;
-        *(EXCLUDE_FILE(*.twl* *source/ui.c.o *source/ui_gfx.c.o *source/net.c.o *source/clock.c.o *source/upload.c.o *source/upload_page.c.o) .rodata.*)
-        *source/clock.c.o(.rodata.*) *source/net.c.o(.rodata.*) *source/ui.c.o(.rodata.*) *source/ui_gfx.c.o(.rodata.*) *source/upload.c.o(.rodata.*) *source/upload_page.c.o(.rodata.*)
+        *(EXCLUDE_FILE(*.twl* *source/ui.c.o *source/ui_gfx.c.o *source/net.c.o *source/clock.c.o *source/upload.c.o *source/upload_page.c.o *source/update.c.o) .rodata.*)
+        *source/clock.c.o(.rodata.*) *source/net.c.o(.rodata.*) *source/ui.c.o(.rodata.*) *source/ui_gfx.c.o(.rodata.*) *source/upload.c.o(.rodata.*) *source/upload_page.c.o(.rodata.*) *source/update.c.o(.rodata.*)
         *(EXCLUDE_FILE(*.twl*) .gnu.linkonce.r*)
         SORT(CONSTRUCTORS)
         . = ALIGN(4);   /* REQUIRED. LD is flaky without it. */
@@ -617,7 +617,7 @@ SECTIONS
         *source/xlate.c.o(.bss .bss.*)       /* frontend variables cannot move their cache sets */
         *(EXCLUDE_FILE(*.twl*) .dynbss)
         *(EXCLUDE_FILE(*.twl*) .gnu.linkonce.b*)
-        *source/crash.c.o(.bss .bss.*) *source/telemetry.c.o(.bss .bss.*) *source/clock.c.o(.bss .bss.*) *source/nds_loader.c.o(.bss .bss.*) *source/main.c.o(.bss .bss.*) *source/gba_run.c.o(.bss .bss.*) *source/nwcode.c.o(.bss .bss.*) *source/net.c.o(.bss .bss.*)
+        *source/crash.c.o(.bss .bss.*) *source/telemetry.c.o(.bss .bss.*) *source/clock.c.o(.bss .bss.*) *source/nds_loader.c.o(.bss .bss.*) *source/main.c.o(.bss .bss.*) *source/gba_run.c.o(.bss .bss.*) *source/nwcode.c.o(.bss .bss.*) *source/net.c.o(.bss .bss.*) *source/update.c.o(.bss .bss.*)
         *source/ui.c.o(.bss.bg_top .bss.bg_bot .bss.bot_buf .bss.ent* .bss.fav* .bss.rec* .bss.bdir)
         . = 0x9a47c;    /* T225: gba_video.c keeps its cache sets */
         *(EXCLUDE_FILE(*.twl*) .bss*)

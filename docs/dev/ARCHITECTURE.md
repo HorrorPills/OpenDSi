@@ -25,6 +25,7 @@ There are no rules for single games: functions are found by what they do, never 
  │ hang.s       hang reporter entry            │
  │ telemetry.c  logs + screen state            │──> SD: /OpenDSi/logs/*.LOG
  │ net.c        Wi-Fi debug link              │──> TCP to Mac:7777
+ │ update.c     updates from GitHub         │──> updater/ (module in the .nds file: TLS, signature)
  └─────────────────────────────────────────────┘
 ```
 

@@ -34,6 +34,7 @@ static uint32_t fn_props(const uint8_t *b, uint32_t s, uint32_t e)
         uint32_t w = A9W(o), v = armimm(w), op = (w >> 21) & 15;
         if (!is_imm(w)) continue;
         if ((w & 0xFFFF0FFFu) == 0xE3A000B7u) p |= P_RAW;                    // mov rX, #B7h: a command made byte by byte
+        if ((w & 0xFFFF0FFFu) == 0xE3A000B8u) p |= P_B8;                     // SDK 5: the number of the command, for a helper
         if (v == 0xB7000000u) p |= P_B7;
         if (v == 0xB8000000u) p |= P_B8;
         if (v == 0xA1000000u) p |= P_A1;
@@ -90,11 +91,12 @@ static void each_fn(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t v, fnfun_t
         }
     }
 }
+static bool sdk5(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t s, uint32_t e, bool th);
 static void sort9(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t s, uint32_t e, uint32_t *out)
 {
-    (void)p; (void)len;
     uint32_t k = fn_props(b, s, e);
     if ((k & (P_B7 | P_RDY | P_BUSY)) == (P_B7 | P_RDY | P_BUSY)) out[0] = s;        // the CPU read
+    else if ((k & (P_B7 | P_RAW | P_B8 | P_RDY | P_BUSY)) == (P_RDY | P_BUSY)) { if (!(p->found & NP_PIO)) sdk5(p, b, len, s, e, false); }
     else if ((k & (P_RAW | P_RDY | P_BUSY)) == (P_RAW | P_RDY | P_BUSY)) {           // the direct reader
         if (e - s >= p->raw9_words * 4) { memcpy(b + s, p->raw9, p->raw9_words * 4); p->found |= NP_RAW; }
     } else if ((k & (P_B7 | P_RDY)) == P_B7) out[1] = s;                               // starts a DMA page
@@ -134,8 +136,90 @@ static uint32_t spi7(ndspatch_t *p, uint8_t *b, uint32_t len)
     }
     return done;
 }
-// ---- the same functions in games whose SDK is Thumb code ----
 #define T16(o) (*(uint16_t *)(void *)(b + (o)))
+// ---- SDK 5 (the time of the DSi; Pokemon Black): a helper makes the page command ("mov rX, #B7h"); one function says if a read can use DMA ----
+// ARM: Pokemon Black. Thumb: Pokemon Black 2.
+#ifdef __arm__
+#define LATE __attribute__((section(".text_sdk5"), noinline))                       // rare code: no hot code moves (odsi_arm9.ld)
+#else
+#define LATE
+#endif
+static LATE uint32_t bl_to(const uint8_t *b, uint32_t len, uint32_t o, bool th)      // target of the call at o
+{
+    uint32_t t;
+    if (!th) { if ((A9W(o) >> 24) != 0xEB) return NOFN; t = b_target(o, A9W(o)); }
+    else {
+        uint32_t w = T16(o), x = T16(o + 2), d = (w & 0x7FF) << 12 | (x & 0x7FF) << 1;
+        if ((w >> 11) != 30 || (x >> 11) != 31) return NOFN;
+        t = o + 4 + (d & 0x400000u ? d | 0xFF800000u : d);
+    }
+    return t < len - 0x40 ? t : NOFN;
+}
+static LATE bool page_cmd(const uint8_t *b, uint32_t t, bool th)                     // the helper: B7h in its first instructions
+{
+    for (uint32_t o = t; o < t + 0x10; o += th ? 2 : 4) if (th ? (T16(o) & 0xF8FFu) == 0x20B7u : (A9W(o) & 0xFFFF0FFFu) == 0xE3A000B7u) return true;
+    return false;
+}
+static LATE bool sdk5(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t s, uint32_t e, bool th)        // s..e: a function that reads the data port
+{
+    uint32_t z = th ? 2 : 4, c = NOFN, g = 0, rd = 16, i1 = NOFN;
+    for (uint32_t o = s + z; o < e; o += z) {
+        uint32_t w = th ? T16(o) : A9W(o), to = NOFN, t;
+        if (c == NOFN) { t = bl_to(b, len, o, th); if (t != NOFN && page_cmd(b, t, th)) { c = o; g = t; } continue; }
+        if (th) {
+            if ((w & 0xFE00u) == 0x5000u) rd = (w >> 3) & 7;                     // str rX, [rD, rI]
+            if ((w & 0xFF00u) == 0xD100u) to = o + 4 + (uint32_t)(int32_t)(int8_t)(w & 0xFF) * 2;
+        } else {
+            if ((w & 0x0FF00FF0u) == 0x07800100u) rd = (w >> 16) & 15;           // str rX, [rD, rI, lsl #2]
+            if ((w >> 24) == 0x1A) to = b_target(o, w);
+        }
+        if (rd < 16 && to > c && to < o) { i1 = o + z; break; }                  // bne: the transfer is not at its end
+    }
+    uint32_t i0 = th ? c : c - 4;                                                // ARM: mov r0, rP before the call
+    if (c == NOFN || i1 == NOFN || i1 - i0 < 16 || (!th && (A9W(i0) & 0xFFFFFFF0u) != 0xE1A00000u)) return false;
+    // The start of a DMA read calls the helper too. Its caller asks before: "bl can_dma; cmp r0, #0; beq (behind the start)".
+    uint32_t lo = s > 0x1000 ? s - 0x1000 : 0, hi = s + 0x1000 < len ? s + 0x1000 : len - 4, f = NOFN;
+    for (uint32_t o = lo; o < hi && f == NOFN; o += z) {
+        if ((o >= s && o < e) || bl_to(b, len, o, th) != g) continue;
+        uint32_t d = th ? NOFN : fn_start(b, o);
+        if (th) for (uint32_t k = 0; k < 0x200 && o >= k; k += 2) if ((T16(o - k) & 0xFF00u) == 0xB500u) { d = o - k; break; }
+        if (d == NOFN) continue;
+        for (uint32_t q = lo; q < hi && f == NOFN; q += z) {
+            if (bl_to(b, len, q, th) != d) continue;
+            for (uint32_t k = q - 12; k + 0x100 > q && k > lo; k -= z) {
+                uint32_t t = bl_to(b, len, k, th), x;
+                if (t == NOFN) continue;
+                if (th) { if (T16(k + 4) != 0x2800 || (T16(k + 6) & 0xFF00u) != 0xD000u) continue; x = k + 10 + (uint32_t)(int32_t)(int8_t)(T16(k + 6) & 0xFF) * 2; }
+                else { if (A9W(k + 4) != 0xE3500000u || (A9W(k + 8) >> 24) != 0x0A) continue; x = b_target(k + 8, A9W(k + 8)); }
+                if (x > q && x < q + 0x200) { f = t; break; }
+            }
+        }
+    }
+    if (f == NOFN) return false;
+    uint32_t room = 0, eng = (f + 8 + 3) & ~3u, need = eng - f + p->eng9_words * 4; bool al = false;
+    for (uint32_t o = f; o < f + 0x100; o += z) {                                // up to its return; it looks at the alignment to 32 bytes
+        uint32_t w = th ? T16(o) : A9W(o);
+        if (th ? (w & 0xF8FFu) == 0x201Fu : (w & 0xFFF0F0FFu) == 0xE310001Fu) al = true;
+        if (o > f && (th ? (w & 0xFF00u) == 0xBD00u : (w & 0xFFFF8000u) == 0xE8BD8000u)) { room = o + z - f; break; }
+    }
+    if (!al || room < need) return false;
+    if (th) {
+        T16(f) = 0x2000; T16(f + 2) = 0x4770;                                    // "no DMA": the CPU read does it, in the card thread
+        T16(i0) = (uint16_t)(0x1C01u | rd << 3);                                 // mov r1, rD (r0: the page, set for the helper)
+        uint32_t d = eng - ((i0 + 2 + 4) & ~3u);
+        T16(i0 + 2) = (uint16_t)(0xF000u | ((d >> 12) & 0x7FF)); T16(i0 + 4) = (uint16_t)(0xE800u | ((d >> 1) & 0x7FE));
+        T16(i0 + 6) = (uint16_t)(0xE000u | (((i1 - (i0 + 6) - 4) >> 1) & 0x7FF));
+    } else {
+        A9W(f) = 0xE3A00000u; A9W(f + 4) = 0xE12FFF1Eu;
+        A9W(i0 + 4) = 0xE1A01000u | rd;
+        A9W(i0 + 8) = arm_b(i0 + 8, eng, true);
+        A9W(i0 + 12) = arm_b(i0 + 12, i1, false);
+    }
+    memcpy(b + eng, p->eng9, p->eng9_words * 4);
+    p->pio_at = p->a9_ram + s; p->dma_at = p->a9_ram + f; p->found |= NP_PIO | NP_DMA;
+    return true;
+}
+// ---- the same functions in games whose SDK is Thumb code ----
 static bool t_isb(uint32_t w, uint32_t o, uint32_t *to)                      // conditional branch
 {
     if ((w & 0xF000u) != 0xD000u || (w & 0x0F00u) >= 0x0E00u) return false;
@@ -251,12 +335,13 @@ static void thumb_card(ndspatch_t *p, uint8_t *b, uint32_t len, bool arm9)
             for (uint32_t q = s; q < l; q += 2) {
                 uint32_t w = T16(q), to;
                 if (w == 0x202E && T16(q + 2) == 0x0680) id = true;          // B8000000h
+                if ((w & 0xF8FFu) == 0x20B8u) id = true;                     // SDK 5
                 if ((w >> 11) == 9) { uint32_t a = ((q + 4) & ~3u) + (w & 0xFF) * 4; if (a + 4 <= len && A9W(a) == 0xB8000000u) id = true; }
                 if ((w & 0xFFC0u) == 0x0A00u) pg = true;                     // lsr rX, rY, #8: the address
                 if (t_isb(w, q, &to) && to < q && to >= s) loop = true;
             }
             if (id && !pg) { t_const(b, s, p->chip_id); p->found |= arm9 ? NP_ID9 : NP_ID7; }
-            else if (arm9 && pg && loop) { if (t_pio(b, s, l, p)) { p->found |= NP_PIO; p->pio_at = p->a9_ram + s; } }
+            else if (arm9 && pg && loop) { if (t_pio(b, s, l, p)) { p->found |= NP_PIO; p->pio_at = p->a9_ram + s; } else sdk5(p, b, len, s, l, true); }
             else if (arm9 && pg) page = s;
         }
     }
@@ -375,7 +460,10 @@ void nds_patch(ndspatch_t *p)
     // The start code looks for a mirror of the RAM 4 MB lower; none (16 MB open): "8 MB developer console". Say 4 MB.
     for (uint32_t o = 0; o + 64 <= len && o < 0x1000; o += 4)
         if (A9W(o) == 0xE2423501u)                                           // sub r3, r2, #400000h
-            for (uint32_t k = o + 4; k < o + 60; k += 4) if (A9W(k) == 0x13A00002u) { A9W(k) = 0x13A00001u; p->found |= NP_MEM; }
+            for (uint32_t k = o + 4; k < o + 96; k += 4) {
+                if (k < o + 60 && A9W(k) == 0x13A00002u) { A9W(k) = 0x13A00001u; p->found |= NP_MEM; }
+                if (A9W(k) == 0xE3A00004u && A9W(k - 4) == 0xE282340Bu) { A9W(k) = 0xE3A00001u; p->found |= NP_MEM; }   // SDK 5: "16 MB, a DSi"
+            }
 }
 
 uint32_t *nds_modparams(uint8_t *b, uint32_t len)

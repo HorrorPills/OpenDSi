@@ -14,6 +14,8 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include "update.h"
+#include "../../updater/upd.h"
 #include "ui.h"
 #include "ui_gfx.h"
 #include "net.h"
@@ -695,6 +697,7 @@ void ui_close(void)                     // before a game or the text console: al
 {
     if (ui_stat.frames > 60) BOOTLOG("UI", "frames=%lu missed=%lu worst_us=%lu screen=%lu", (unsigned long)ui_stat.frames, (unsigned long)ui_stat.missed, (unsigned long)ui_stat.worst, (unsigned long)ui_stat.at);
     memset(&ui_stat, 0, sizeof(ui_stat));
+    upd_stop();
     pre_drop();
     if (ui_own) { free(sel_buf); free(home_top); }
     sel_buf = top_buf = home_top = NULL;
@@ -715,13 +718,16 @@ static void jingle(void)
 // ------------------------------------------------------------- home ----
 static const char *const tile_name[3] = { "NDS", "GBA", "SD Card" };
 static const ui_img_t *const tile_img[3] = { &ui_icon_nds, &ui_icon_gba, &ui_icon_sd };
-#define HN 5                            // three tiles, Upload, Settings
-static box_t home_box(int i) { return i < 3 ? (box_t){ 8 + i * 82, 30, 76, 98 } : (box_t){ i == 3 ? 8 : 131, 138, 117, 34 }; }
+#define HN 6                            // three tiles, Upload, Settings, the update (only when there is one)
+static bool home_new;                   // the update button is shown
+static box_t home_box(int i) { return i == 5 ? (box_t){ 217, 3, 32, 25 } : i < 3 ? (box_t){ 8 + i * 82, 30, 76, 98 } : (box_t){ i == 3 ? 8 : 131, 138, 117, 34 }; }
 static char clk[32];
+static void upd_icon(u16 *fb, box_t b, bool sel, u16 c);
 static void home_item(u16 *fb, int i, bool sel)
 {
     box_t b = home_box(i);
     u16 ic = sel ? C_WHITE : C_CYAN, tc = sel ? C_WHITE : C_TEXT;
+    if (i == 5) { if (home_new) upd_icon(fb, b, sel, ic); return; }
     card(fb, b.x, b.y, b.w, b.h - 2, i < 3 ? 14 : 16, sel);
     if (i < 3) {
         draw_tint(fb, tile_img[i], b.x + 12, b.y + 13, ic, 31);
@@ -746,28 +752,32 @@ static void home_clock(void)
 {
     memcpy(bot_buf + 4 * 256, bg_bot + 4 * 256, 20 * 512);
     clock_text(clk, sizeof(clk));
+    if (home_new) home_item(bot_buf, 5, false);
     text_mid(bot_buf, &ui_font_s, 128, 7, 14, clk, C_SOFT);
     bot_rows(4, 24);
 }
 static void home_bot(int sel)
 {
     memcpy(bot_buf, bg_bot, sizeof(bg_bot));
+    home_new = upd_state == UPS_NEW || upd_state == UPS_FAIL;
     home_clock();
     for (int i = 0; i < HN; i++) home_item(bot_buf, i, false);
     home_rdy = 0; home_sel(sel);
-    char v[24];
-    snprintf(v, sizeof(v), "OpenDSi %s", ODSI_VERSION);                              // quiet, light gray
-    text_mid(bot_buf, &ui_font_xs, 128, 177, 11, v, RGB(19, 22, 24));
+    char v[56];
+    snprintf(v, sizeof(v), home_new ? "OpenDSi %s - version %s is available" : "OpenDSi %s", ODSI_VERSION, upd_ver);     // quiet, light gray
+    text_mid(bot_buf, &ui_font_xs, 128, 177, 11, v, home_new ? C_CYAN : RGB(19, 22, 24));
     sel_box = home_box(sel); bot_rows(0, 192);                                       // on the screen in the next VBlank
 }
 
 static int home_touch(void)
 {
     touchPosition t; touchRead(&t);
-    for (int i = 0; i < HN; i++) { box_t b = home_box(i); if (t.px >= b.x && t.px < b.x + b.w && t.py >= b.y && t.py < b.y + b.h) return i; }
+    for (int i = 0; i < HN - !home_new; i++) { box_t b = home_box(i); if (t.px >= b.x && t.px < b.x + b.w && t.py >= b.y && t.py < b.y + b.h) return i; }
     return -1;
 }
 
+static char self_path[200];
+static int ui_update(bool test);
 static bool setup_needed(void);
 static void pre_begin(void);
 static int ui_setup(void);
@@ -821,6 +831,8 @@ int ui_home(bool intro)
     if (!sd_started) { sd_started = true; cothread_create(sd_thread, NULL, 8192, COTHREAD_DETACHED); }
     if (intro && setup_needed()) { ui_hints = 0; int r = ui_setup(); ui_hints = 1; if (r == UI_POLL) return UI_POLL; }
     clock_start();                     // internet clock: background, once per boot
+    upd_check(self_path);
+    if (fd.sel == 5) fd.sel = 0;
     pre_begin();
     ui_where = 1; sel_box.h = 0;
     home_bot(fd.sel);
@@ -834,14 +846,19 @@ int ui_home(bool intro)
         int s = fd.sel, n = s;
         if (k & KEY_LEFT) n = s > 2 ? 3 : (s + 2) % 3;
         if (k & KEY_RIGHT) n = s > 2 ? 4 : (s + 1) % 3;
+        if (s == 5) { n = k & (KEY_DOWN | KEY_LEFT) ? 2 : 5; }
+        else if (k & KEY_UP && s < 3 && home_new) n = 5;
         if (k & KEY_DOWN && s < 3) { was = s; n = s ? 4 : 3; }
-        if (k & KEY_UP && s > 2) n = (was ? 4 : 3) == s ? was : s == 3 ? 0 : 2;
+        if (k & KEY_UP && s > 2 && s < 5) n = (was ? 4 : 3) == s ? was : s == 3 ? 0 : 2;
         int hit = (k & KEY_TOUCH) ? home_touch() : -1;
         if (hit >= 0) n = hit;
         home_sel(n); sel_box = home_box(n);
         PT(7, fade_go(&fd, n, home_box));
-        if (hit >= 0 || (k & KEY_A)) { while (fd.t < FADE) { vb_wait(); fade_go(&fd, n, home_box); } return n == 3 ? UI_UPLOAD : n == 4 ? UI_SETTINGS : n; }   // one touch opens
+        if (hit >= 0 || (k & KEY_A)) { while (fd.t < FADE) { vb_wait(); fade_go(&fd, n, home_box); }
+            if (n == 5) { if (ui_update(false) == -2) return UI_POLL; fd.sel = fd.old = 0; fd.t = FADE; sel_box.h = 0; ui_where = 1; home_bot(0); top_home(); continue; }
+            return n == 3 ? UI_UPLOAD : n == 4 ? UI_SETTINGS : n; }   // one touch opens
         if (k & KEY_START) return UI_SETTINGS;
+        if (!home_new && upd_state == UPS_NEW) { home_bot(n); continue; }            // an update was found: its button appears
         if (home_rdy != (1u << HN) - 1 && fd.t >= FADE) for (int i = 0; i < HN; i++) if (!(home_rdy >> i & 1)) { home_sel(i); break; }   // the others, one per picture
         if ((k & KEY_Y) && net_dev()) return UI_TOOLS;
         if (tick % 30 == 15) { char c[32]; clock_text(c, sizeof(c)); if (strcmp(c, clk)) PT(9, home_clock()); }   // the minute changed
@@ -1229,3 +1246,4 @@ int ui_browse(int what, char *out, int out_n)
 #define SD_SLOW_US 6000
 #include "ui_setup.h"
 #include "ui_upload.h"
+#include "ui_update.h"

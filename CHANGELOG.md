@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- **Updates from the console.** With Wi-Fi on, OpenDSi looks for a new version at each start. If there is one, a button with a red mark appears on the home screen. OpenDSi loads the new version, checks its signature, installs it and restarts. Your games and saves stay.
+- **Pokémon Black, White, Black 2 and White 2 start** and save. They use a newer library than the other DS games, and their cartridges are larger than 128 MB.
+
 ## 0.5.0 (first public beta)
 
 **Game Boy Advance**

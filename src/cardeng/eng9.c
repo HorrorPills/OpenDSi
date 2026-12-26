@@ -147,9 +147,9 @@ __attribute__((used)) void page(uint32_t rom, uint32_t *dst)
     R32(0x04004F00) = rom | 1; uint32_t *dst0 = dst;                                 // test build: the emulator writes these to a file (what came out of each call)
 #endif
     if ((uint32_t)(uintptr_t)dst < 0x01000000) return;                               // a game reads to address 0: the card DMA writes nowhere there, the CPU would write the game's ITCM
-    uint32_t b = rom / CARD_BLK, off = rom & (CARD_BLK - 1), x = off / 512, s = b < 4096 ? MAP[b] : 0, follow = rom / 512 == lastp + 1;
+    uint32_t b = rom / CARD_BLK, off = rom & (CARD_BLK - 1), x = off / 512, s = b < CARD_BLKS ? MAP[b] : 0, follow = rom / 512 == lastp + 1;
     lastp = rom / 512;
-    if (!s || !(W->have[s - 1][x >> 5] >> (x & 31) & 1)) s = fetch(s, b < 4096 ? b : 4095, x, follow);
+    if (!s || !(W->have[s - 1][x >> 5] >> (x & 31) & 1)) s = fetch(s, b < CARD_BLKS ? b : CARD_BLKS - 1, x, follow);
     W->used[s - 1] = 1;
     const uint32_t *p = (const uint32_t *)(uintptr_t)(CARD_SLOT(s - 1) + off), *e = p + 128;
     __asm__ volatile("1: ldmia %0!, {r2-r6, r8, r9, r12}\n stmia %1!, {r2-r6, r8, r9, r12}\n cmp %0, %2\n bne 1b"

@@ -11,7 +11,8 @@
 #define CARD_ENG7_N  0x4000u
 #define CARD_SH      0x02FB0000u
 #define CARD_BOOT    0x02FB7C00u           // 1 KB for 02000800h at the restart: Unlaunch starts OpenDSi again (ui_setup.h restart_block)
-#define CARD_MAP     0x02FB8000u           // uint16_t [4096]: ROM block (32 KB) -> slot + 1
+#define CARD_MAP     0x02FB8000u           // uint16_t [16384]: ROM block (32 KB) -> slot + 1; 512 MB, up to CARD_TRACE
+#define CARD_BLKS    16384u
 #define CARD_SLOTS_A 120u                  // 02400000h-027BFFFFh
 #define CARD_SLOTS_B 224u                  // 02800000h-02EFFFFFh
 #define CARD_SLOTS   (CARD_SLOTS_A + CARD_SLOTS_B)

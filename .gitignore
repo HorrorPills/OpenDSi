@@ -20,3 +20,4 @@ emu/
 *.sav
 *.gba
 .DS_Store
+src/updater/fs/

@@ -31,7 +31,7 @@ SDIMAGE		?= image.bin
 # -----------------
 
 # List of folders to combine into the root of NitroFS:
-NITROFSDIR	?=
+NITROFSDIR	?= updater/fs
 
 # Tools
 # -----
@@ -116,7 +116,10 @@ ifneq ($(strip $(NITROFSDIR)),)
 NDSTOOL_ARGS	:= -d $(NITROFSDIR)
 
 # Make the NDS ROM depend on the filesystem only if it is needed
-$(ROM): $(NITROFSDIR)
+$(ROM): updater/fs/upd.bin
+updater/fs/upd.bin: $(filter-out updater/fs updater/test_host.c,$(wildcard updater/*)) $(wildcard ../third_party/bearssl/src/*)
+	@echo "  UPDATER $@"
+	$(V)PATH="$(WONDERFUL_TOOLCHAIN)/toolchain/gcc-arm-none-eabi/bin:$$PATH" sh updater/build.sh >/dev/null
 endif
 
 # Combine the title strings

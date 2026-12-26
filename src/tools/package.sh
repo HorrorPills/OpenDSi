@@ -13,3 +13,5 @@ cp LICENSE "$O/OpenDSi/LICENSE.txt"
 for d in gba nds; do echo "Put your .$d games here." > "$O/roms/$d/put_games_here.txt"; done
 Z="$PWD/dist/OpenDSi.zip"; [ ! -e "$Z" ] || { echo "FAIL: $Z exists"; exit 1; }
 (cd "$O" && zip -qrX "$Z" .); unzip -l "$Z"; shasum -a 256 "$Z"
+# The signed file for the updater of the console (the key is not in the repository)
+[ -z "${KEY:-}" ] || python3 src/tools/mkupd.py "$KEY" "$V" "$N" dist/OpenDSi.upd

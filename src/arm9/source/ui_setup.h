@@ -389,7 +389,6 @@ static int ui_setup(void)
 // A restart (after a GBA game or a crash) goes through Unlaunch. It would start the file that starts at power-on, or show its list. This block
 // tells it to start OpenDSi again (GBATEK, "2000800h - Unlaunch Auto-load feature"). The 1 KB is the start code of this program (crt0): its
 // work is done. Without Unlaunch nothing reads it.
-static char self_path[200];
 void ui_self(int argc, char **argv)
 {
     const char *p = argc > 0 && argv && argv[0] ? argv[0] : "", *c = strchr(p, ':');
@@ -454,9 +453,11 @@ static void test_wifi(void)                                              // UITE
     BOOTLOG("UITEST", "join again online=%d ms=%lu", net_online(), (unsigned long)(tm_ms() - t));
     ui_close(); BOOTLOG("UITEST", "end");
 }
-void ui_test(int n)
+static void test_update(void);
+__attribute__((section(".text.test_ui"))) void ui_test(int n)
 {
     if (n == 3) { int r = ui_upload(240); BOOTLOG("UITEST", "upload end=%d files=%d", r, up.files); tm_flush(); ui_close(); systemReboot(); for (;;) { crash_main_beat++; swiWaitForVBlank(); } }     // back to the installed version
+    if (n == 4) { test_update(); return; }
     if (n == 2) { ui_restart_self(); BOOTLOG("UITEST", "restart self=%s", self_path); tm_flush(); systemReboot(); for (;;) { crash_main_beat++; swiWaitForVBlank(); } }
     if (!n) { test_t0 = tm_ms(); test_wifi(); BOOTLOG("UITEST", "restart"); tm_flush(); systemReboot(); }      // always back to the installed version
     char p[256];
