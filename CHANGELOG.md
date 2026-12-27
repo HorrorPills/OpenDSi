@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.7
+
+- Fixed Mario & Luigi: Bowser's Inside Story.
+- Fixed Pokémon Dash and Tropix! Your Island Getaway.
+- Fixed black screens in several newer Nintendo DS games.
+- Fixed a rare freeze while connecting to Wi-Fi.
+- Clearer messages for files that cannot run.
+
 ## 0.5.6
 
 - Fixed DK: King of Swing: stuck world map and incomplete bosses.

@@ -183,6 +183,7 @@ int step(void)
     static uint32_t lines;
     static uint32_t ready, note, tst;                                  // tst: a copy: this runs at each wake-up of the ARM7, and main RAM is the ARM9's
     steps++;
+    R32(0x04000214) = 0x100000;                                   // see irq_tick()
     if (tst) {                                                    // test: pictures counted here too (no interrupts yet, or never)
         uint32_t v = R16(0x04000006);
         if (v < lines) SH->polls++;
@@ -315,6 +316,7 @@ __attribute__((used)) void crash(uint32_t lr) { SH->p1[0] = 0xDEAD7; SH->p1[1] =
 void irq_tick(const uint32_t *bios)
 {
     static uint32_t out, want;
+    R32(0x04000214) = 0x100000;                                        // "card pulled out": the games look at it and then stop for ever. The slot has nothing to do with this game
     if (out || SH->test == 902) return;                                // 902: test of the other way (the game's interrupts never come)
     if (!(R32(0x04000214) & R32(0x04000210) & 1)) return;
     if (SH->log_exts) {

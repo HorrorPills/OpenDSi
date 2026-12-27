@@ -1,0 +1,118 @@
+diff --git a/source/arm7/access_point.c b/source/arm7/access_point.c
+index 8763bf9..fa00994 100644
+--- a/source/arm7/access_point.c
++++ b/source/arm7/access_point.c
+@@ -19,8 +19,8 @@ void Wifi_AccessPointClearAll(void)
+ 
+     for (int i = 0; i < WIFI_MAX_AP; i++)
+     {
+-        while (Spinlock_Acquire(WifiData->aplist[i]) != SPINLOCK_OK)
+-            ;
++        // OpenDSi: not for ever (this runs in an interrupt); the release below frees the lock in any case
++        Spinlock_AcquireWait(WifiData->aplist[i]);
+ 
+         volatile Wifi_AccessPoint *ap = &(WifiData->aplist[i]);
+ 
+@@ -96,6 +96,7 @@ void Wifi_AccessPointAdd(const void *bssid, const void *sa,
+ 
+     // Replace the chosen slot by the new AP (or update it)
+ 
++    int old_ime = enterCriticalSection(); // OpenDSi: no interrupt while the lock is held (a join in the frame interrupt takes 5 seconds)
+     if (Spinlock_Acquire(WifiData->aplist[chosen_slot]) != SPINLOCK_OK)
+     {
+         // Don't wait to update the AP data. There'll be other beacons in the
+@@ -193,6 +194,7 @@ void Wifi_AccessPointAdd(const void *bssid, const void *sa,
+ 
+         Spinlock_Release(WifiData->aplist[chosen_slot]);
+     }
++    leaveCriticalSection(old_ime);
+ }
+ 
+ void Wifi_AccessPointTick(void)
+diff --git a/source/arm9/access_point.c b/source/arm9/access_point.c
+index 3c3b134..e97ddfa 100644
+--- a/source/arm9/access_point.c
++++ b/source/arm9/access_point.c
+@@ -74,8 +74,9 @@ int Wifi_GetAPData(int apnum, Wifi_AccessPoint *apdata)
+     {
+         if (WifiData->aplist[found_index].flags & WFLAG_APDATA_ACTIVE)
+         {
+-            while (Spinlock_Acquire(WifiData->aplist[found_index]) != SPINLOCK_OK)
+-                ;
++            // OpenDSi: not for ever. The ARM7 holds it for some microseconds; once it was held for seconds (at the start of a join) and the
++            // program stood still. After some milliseconds the entry is read anyway, and the lock is free again.
++            Spinlock_AcquireWait(WifiData->aplist[found_index]);
+ 
+             *apdata = WifiData->aplist[found_index]; // Struct copy
+ 
+diff --git a/source/common/spinlock.h b/source/common/spinlock.h
+index 7f63c0f..3363fb0 100644
+--- a/source/common/spinlock.h
++++ b/source/common/spinlock.h
+@@ -18,5 +18,7 @@
+ 
+ u32 SLasm_Acquire(volatile u32 *lockaddr, u32 lockvalue);
+ u32 SLasm_Release(volatile u32 *lockaddr, u32 lockvalue);
++void SLasm_AcquireWait(volatile u32 *lockaddr, u32 lockvalue); // OpenDSi: waits some milliseconds at most
++#define Spinlock_AcquireWait(structtolock) SLasm_AcquireWait(&((structtolock).spinlock), SPINLOCK_VALUE)
+ 
+ #endif // DSWIFI_COMMON_SPINLOCK_H__
+diff --git a/source/common/spinlock.s b/source/common/spinlock.s
+index f48babd..5627428 100644
+--- a/source/common/spinlock.s
++++ b/source/common/spinlock.s
+@@ -22,6 +22,9 @@
+     .text
+     .arm
+ 
++// OpenDSi: the first version could lock for ever. The other processor put its own value into a lock that was in use, for the time
++// of two instructions; a release in that time found a wrong owner and did nothing. Now each value but "nobody" means "in use",
++// nothing is put back, and the owner always frees the lock.
+ BEGIN_ASM_FUNC SLasm_Acquire
+ 
+     ldr     r2, [r0]
+@@ -29,27 +32,29 @@ BEGIN_ASM_FUNC SLasm_Acquire
+     movne   r0, #SPINLOCK_INUSE
+     bxne    lr
+ 
+-    mov     r2, r1
+-    swp     r2, r2, [r0]
++    swp     r2, r1, [r0]
+     cmp     r2, #SPINLOCK_OWNER_NOBODY
+-    cmpne   r2, r1
+     moveq   r0, #SPINLOCK_OK
+-    bxeq    lr
+-
+-    swp     r2, r2, [r0]
+-    mov     r0, #SPINLOCK_INUSE
++    movne   r0, #SPINLOCK_INUSE
+     bx      lr
+ 
+ BEGIN_ASM_FUNC SLasm_Release
+ 
+-    ldr     r2, [r0]
+-    cmp     r2, r1
+-    movne   r0, #SPINLOCK_ERROR
+-    bxne    lr
+-
+     mov     r2, #SPINLOCK_OWNER_NOBODY
+     swp     r2, r2, [r0]
+-    cmp     r2, r1
+-    moveq   r0, #SPINLOCK_OK
+-    movne   r0, #SPINLOCK_ERROR
++    mov     r0, #SPINLOCK_OK
++    bx      lr
++
++BEGIN_ASM_FUNC SLasm_AcquireWait
++
++    mov     r3, #0x5000
++1:
++    ldr     r2, [r0]
++    cmp     r2, #SPINLOCK_OWNER_NOBODY
++    swpeq   r2, r1, [r0]
++    cmpeq   r2, #SPINLOCK_OWNER_NOBODY
++    bxeq    lr
++    subs    r3, r3, #1
++    bne     1b
+     bx      lr
++    .space  4                           // the three functions have the size of the first two before

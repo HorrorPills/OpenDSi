@@ -56,8 +56,40 @@ static void ask(uint32_t k, uint32_t b, uint32_t s, uint32_t c1)
     if (F.live) { wait(0); dc_inval((uint32_t)(uintptr_t)&SH->fin); settle(SH->fin); }
     F.live = 1; F.k = k; F.s = s; F.n = 64 - s; F.d = 0; F.c1 = c1;
 }
+// The same without waiting. A request that the ARM7 has not taken yet (it ends the one before first): N.
+static struct { uint32_t on, k, s, n, c1; } N;
+static uint32_t taken(void)
+{
+    if (!N.on) return 1;
+    dc_inval((uint32_t)(uintptr_t)&SH->cur);
+    if (SH->cur != seq) return 0;
+    if (F.live) { dc_inval((uint32_t)(uintptr_t)&SH->fin); settle(SH->fin); }
+    F.live = 1; F.k = N.k; F.s = N.s; F.n = N.n; F.d = 0; F.c1 = N.c1; N.on = 0;
+    return 1;
+}
+static __attribute__((noinline)) uint32_t want(uint32_t rom)                         // 1: this page is there. 0: it is on its way
+{
+    uint32_t b = rom / CARD_BLK, x = rom % CARD_BLK / 512, k;
+    if (b >= CARD_BLKS) b = CARD_BLKS - 1;
+    if (!taken()) return 0;
+    if (F.live) settle(progress());
+    k = MAP[b];
+    if (k && (W->have[k - 1][x >> 5] >> (x & 31) & 1)) return 1;
+    if (F.live && k && F.k == k - 1 && x >= F.s) {                                    // it comes with the command that runs now
+        uint32_t t = F.c1;
+        while (t <= F.d) t += PIECE;
+        if (x - F.s < t) return 0;
+    }
+    if (!k) k = slot_for(b);
+    N.c1 = rom / 512 == lastp + 1 ? 64 : 8; N.k = k - 1; N.s = x; N.n = 64 - x; N.on = 1;
+    SH->sector = b * (CARD_BLK / 512) + x; SH->dst = CARD_SLOT(k - 1) + x * 512; SH->count = (64 - x) | N.c1 << 8 | PIECE << 16; SH->req = ++seq;
+    dc_clean((uint32_t)(uintptr_t)&SH->req); drain();
+    *(volatile uint16_t *)0x04000180 |= 0x2000;
+    return 0;
+}
 static __attribute__((noinline)) uint32_t fetch(uint32_t k, uint32_t b, uint32_t s, uint32_t follow)    // k: slot + 1 or 0; returns it when sector s is there
 {
+    if (N.on) { wait(0); taken(); k = MAP[b]; }
     if (F.live) {
         settle(progress());
         if (k && (W->have[k - 1][s >> 5] >> (s & 31) & 1)) return k;
@@ -84,7 +116,7 @@ static void clean9(void)
 {
     R32(0x04000208) = 0; R32(0x04000210) = 0; R16(0x04000004) = 0; R16(0x04000132) = 0;
     for (uint32_t i = 0; i < 4; i++) { R32(0x040000B8 + i * 12) = 0; R32(0x04000100 + i * 4) = 0; }
-    R32(0x04000064) = 0; R32(0x04000600) = 0x8000;                                   // capture off; no 3D command interrupt
+    R32(0x0400411C) = 0; R32(0x04000064) = 0; R32(0x04000600) = 0x8000;                                   // capture off; no 3D command interrupt
     R16(0x04000180) = 0; R16(0x04000184) = 0xC408; R16(0x04000184) = 0;
     R32(0x04000214) = ~0u;
     SH->p0[1] = 3; dc_clean((uint32_t)(uintptr_t)&SH->p0[1]); drain();
@@ -107,13 +139,233 @@ __attribute__((naked, used)) void crash9(void)
 {
     __asm__("ldr r12, =0x02FB7A84\n stmia r12!, {r0-r11}\n msr cpsr_c, #0xDF\n str sp, [r12]\n str lr, [r12, #4]\n ldr sp, =0x02F9FFF0\n b crash9_c\n .ltorg");
 }
+// ---- direct card access (GitHub #11) ----
+// Some games read the card with the card registers themselves, around the card library, and look how a real card answers (reads below 8000h). For that a game takes the bus
+// (EXMEMCNT bit 11 = 0) with one small SDK function. That function calls lock(): MPU region 3 (GBA slot) then lies over 04000000h-041FFFFFh without access. The data abort of
+// each access comes to trap9: the card registers are answered here, everything else is done as it is. It ends with the first page of the card library, with the bus
+// given back, after many other accesses, or at an instruction that is not known here (then the access runs again without the block).
+#define WIN 0x04000029u
+static uint32_t old_r3, old_ap;
+static struct { uint32_t ctl, left, at, kind, other, off; uint8_t cmd[8]; uint32_t irq, direct, miss, dma; } C;   // other: accesses that are not for the card (irq: in an interrupt); miss: how often the bus was held for long without a card access
+static uint32_t cbuf[128] __attribute__((aligned(32)));
+extern uint32_t fr9[17];
+extern void trap9(void);
+void page(uint32_t rom, uint32_t *dst);
+static inline uint32_t rg3(void) { uint32_t v; __asm__ volatile("mrc p15, 0, %0, c6, c3, 0" : "=r"(v)); return v; }
+static inline void rg3_set(uint32_t v) { __asm__ volatile("mcr p15, 0, %0, c6, c3, 0" :: "r"(v)); }
+static inline uint32_t ap(void) { uint32_t v; __asm__ volatile("mrc p15, 0, %0, c5, c0, 2" : "=r"(v)); return v; }
+static inline void ap_set(uint32_t v) { __asm__ volatile("mcr p15, 0, %0, c5, c0, 2" :: "r"(v)); }
+static void win_end(void) { ap_set((ap() & ~0xF000u) | (old_ap & 0xF000u)); rg3_set(old_r3); }
+static inline void win_off(void) { if (rg3() == WIN) win_end(); }
+static void vec9_set(void) { if (R32(VEC9) != (uint32_t)(uintptr_t)trap9) { R32(VEC9) = (uint32_t)(uintptr_t)trap9; dc_clean(VEC9); drain(); } }
+__attribute__((used)) void lock(void)                                                // in place of the SDK function: "the bus to the ARM9"
+{
+    uint32_t c;
+    win_off();
+    R16(0x04000204) &= (uint16_t)~0x800;
+    __asm__ volatile("mrc p15, 0, %0, c1, c0, 0" : "=r"(c));
+    if (!(c & 1)) return;
+    vec9_set();
+    C.ctl = R32(0x040001A4) & 0x7F7FFFFFu; C.left = C.other = C.off = C.irq = C.direct = 0;
+    old_r3 = rg3(); old_ap = ap(); rg3_set(WIN); ap_set(old_ap & ~0xF000u);
+}
+// ---- card reads by DMA (GitHub #15, #16) ----
+// Some games need the end of a card read to come later, as the card interrupt: they start a read and only then note "loading". The page goes to the place of the DMA channel
+// that waits for the card (start mode 5, from the data port); its destination register then says where the next page goes (the hardware has its own copy).
+static uint32_t *cdma(void)                                                          // the registers of that DMA channel, or 0
+{
+    for (uint32_t a = 0x040000B0; a < 0x040000E0; a += 12) if ((R32(a + 8) & 0xB8000000u) == 0xA8000000u && R32(a) == 0x04100010) return (uint32_t *)(uintptr_t)a;
+    return 0;
+}
+// The interrupt does not come from the card slot: a card can be in it, or it has no power. The delay comes from channel 0 of the DSi's new DMA (not open for DS games): two words with an interval between them, the time of a page on the fastest card; at its end interrupt 28.
+#define ND_IRQ (1u << 28)
+// Time in 33.5 MHz steps (measured on the console: one interval, none after the last word):
+#define ND_FIRST 2600u                                                               // 78 us, a page on the fastest card: the game notes "loading" only after the start of a read
+#define ND_NEXT 670u                                                                 // 20 us: the next pages start inside the card interrupt, so nothing can come too early
+#define ND_LOOK 1000u                                                                // 30 us: the page is still on its way from the SD card
+static uint32_t due, nd_to __attribute__((aligned(32)));
+static void nd_arm(uint32_t t)
+{
+    R32(0x0400411C) = 0;
+    R32(0x04004108) = (uint32_t)(uintptr_t)&nd_to; R32(0x0400410C) = 2; R32(0x04004110) = 2; R32(0x04004114) = t; R32(0x04004118) = 0;
+    R32(0x0400411C) = 0xD0006800u;                                                   // on, interrupt, at once, blocks of one word, fill, fixed destination
+    uint32_t c; __asm__ volatile("mrs %0, cpsr\n orr r12, %0, #0x80\n msr cpsr_c, r12" : "=r"(c) :: "r12");
+    R32(0x04000210) |= ND_IRQ;
+    __asm__ volatile("msr cpsr_c, %0" :: "r"(c));
+}
+static void hook9(void);
+static uint32_t enter9;                                                              // where irq9 enters the game's dispatcher; 0: not the known one
+static void card_irq(void)
+{
+    hook9();
+    uint32_t m; __asm__ volatile("mrs %0, cpsr" : "=r"(m));
+    if (enter9) { due = 1; nd_arm((m & 0x1F) == 0x12 ? ND_NEXT : ND_FIRST); return; }
+    R16(0x040001A0) = (uint16_t)((R16(0x040001A0) & 3) | 0xC000);                    // an empty transfer in the card slot
+    R32(0x040001A8) = 0x9F; R32(0x040001AC) = 0; R32(0x040001A4) = 0xA0000000u | 520;
+}
+static void to_dma(volatile uint32_t *d, uint32_t rom, uint32_t n)                   // n: a multiple of 512, as the address
+{
+    uint32_t a = d[1];
+    for (; n; n -= 512, rom += 512, a += 512) page(rom, (uint32_t *)(uintptr_t)a);
+    d[1] = a;
+}
+// A page that is not there yet: its order runs, and the delay starts again until it is there. Only then the game sees the interrupt.
+static uint32_t pend_rom, *pend_d;
+static void dma_page(uint32_t *d, uint32_t rom)
+{
+    hook9();
+    if (!enter9 || want(rom)) to_dma(d, rom, 512); else { pend_d = d; pend_rom = rom; }
+    card_irq();
+}
+__attribute__((used)) uint32_t pend9(void)                                           // interrupt 28. 0: nothing for the game; 1: another interrupt waits; else the place in the game's dispatcher
+{
+    uint32_t w = rg3() == WIN, r;
+    if (w) rg3_set(0);
+    R32(0x04000214) = ND_IRQ;
+    if (due && pend_rom && want(pend_rom)) { uint32_t rom = pend_rom; pend_rom = 0; to_dma(pend_d, rom, 512); }
+    if (due && !pend_rom && R32(0x04000210) & 0x80000) { due = 0; r = enter9; }
+    else { if (due) nd_arm(ND_LOOK); r = (R32(0x04000210) & R32(0x04000214)) != 0; }       // the game holds the interrupt off: later
+    if (w) rg3_set(WIN);
+    return r;
+}
+// In place of the SDK function that sends the page command. The CPU read calls it too, with the destination.
+__attribute__((used)) void cmd(uint32_t rom, uint32_t *dst)
+{
+    uint32_t *d = cdma();
+    win_off();
+    if (d) dma_page(d, rom); else page(rom, dst);
+}
+static void start(void)
+{
+    uint32_t s = C.ctl >> 24 & 7, a = (uint32_t)C.cmd[1] << 24 | (uint32_t)C.cmd[2] << 16 | (uint32_t)C.cmd[3] << 8 | C.cmd[4];
+    C.ctl &= 0x7F7FFFFFu; C.left = !s ? 0 : s == 7 ? 4 : 0x100u << s; C.kind = C.cmd[0];
+    C.direct = 1; C.miss = 0; C.irq = C.other = 0;
+    if (C.kind == 0xB7) { if (a < 0x8000) a = 0x8000 + (a & 0x1FF); C.at = a & ~3u; uint32_t *d = cdma(); if (d && C.left >= 512 && !(C.at & 0x1FF)) { uint32_t n = C.left; C.dma = 1; C.left = 0; if (n == 512) { dma_page(d, C.at); return; } to_dma(d, C.at, n); } else page(C.at & ~0x1FFu, cbuf); }
+    if (!C.left && R16(0x040001A0) & 0x4000) card_irq();
+}
+static void oth(void)                                                                // a thread switch or an interrupt while a game holds the bus
+{
+    // Zoo Hospital holds the bus while it waits: 1,277 faults per picture with a limit of 400. A direct read starts right after the bus is taken (Bowser's Inside Story: no thread switch before it).
+    if (C.dma && C.direct) return;                                                  // Pokemon Dash: a read by DMA goes on in interrupts, with the game's own work between the pages: up to its end
+    if ((fr9[16] & 0x1F) == 0x12 ? ++C.irq > 400 : ++C.other > (C.direct || C.dma ? 400u : C.miss < 8 ? 16u : 0u)) { C.off = 1; if (!C.direct && C.miss < 8) C.miss++; }
+}
+__attribute__((optimize("Os"), noinline)) static uint32_t rd(uint32_t a, uint32_t n)                                           // n: 1, 2, 4 bytes; a aligned
+{
+    if ((a & ~3u) == 0x04100010) {
+        if (!C.left) return ~0u;
+        C.left -= 4;
+        if (C.kind == 0xB8) return SH->pad[0];
+        if (C.kind != 0xB7) return ~0u;
+        uint32_t v = cbuf[(C.at & 0x1FF) / 4];
+        C.at += 4;
+        if (C.left && !(C.at & 0x1FF)) page(C.at, cbuf);
+        if (!C.left && R16(0x040001A0) & 0x4000) card_irq();
+        return v;
+    }
+    if (a - 0x040001A4 < 4) return (C.ctl | (C.left ? 0x80800000u : 0)) >> (8 * (a & 3));
+    if (a - 0x040001A8 < 8) return 0;                                                // write only (measured on the DSi)
+    if (a - 0x040001A0 >= 4 && (a & ~1u) != 0x04000204 && a != 0x04004000) oth();
+    return n == 4 ? R32(a) : n == 2 ? R16(a) : R8(a);
+}
+__attribute__((optimize("Os"), noinline)) static void wr(uint32_t a, uint32_t v, uint32_t n)
+{
+    if (a - 0x040001A4 < 12) {
+        for (uint32_t i = 0; i < n; i++, a++, v >>= 8)
+            if (a < 0x040001A8) { uint32_t k = 8 * (a & 3); C.ctl = (C.ctl & ~(0xFFu << k)) | (v & 0xFF) << k; if (a == 0x040001A7 && C.ctl >> 31) start(); }
+            else C.cmd[a & 7] = (uint8_t)v;
+        return;
+    }
+    if ((a & ~3u) == 0x04100010) return;
+    if ((a & ~1u) == 0x04000204) { if (n > 1 ? v & 0x800 : (a & 1) && (v & 8)) { C.off = 1; if (C.miss) C.miss--; } }
+    else if (a - 0x040001A0 >= 4) oth();
+    if (n == 4) R32(a) = v; else if (n == 2) R16(a) = (uint16_t)v; else R8(a) = (uint8_t)v;
+}
+static uint32_t ror(uint32_t v, uint32_t n) { return n ? v >> n | v << (32 - n) : v; }
+__attribute__((optimize("Os"), noinline)) static uint32_t ld(uint32_t a, uint32_t n) { uint32_t v = rd(a & ~(n - 1), n); return n == 4 ? ror(v, 8 * (a & 3)) : n == 2 ? v & 0xFFFF : v & 0xFF; }
+// The instruction at fr9[15]; false: not one of these.
+__attribute__((optimize("Os"))) static uint32_t step9(uint32_t *r)
+{
+    uint32_t pc = r[15], a, n, l, d, sx = 0;
+    if (r[16] & 0x20) {
+        uint32_t h = R16(pc), k = h >> 12, b = r[h >> 3 & 7], i = h >> 6 & 31;
+        d = h & 7; l = h >> 11 & 1;
+        if (k == 6) { a = b + i * 4; n = 4; }
+        else if (k == 7) { a = b + i; n = 1; }
+        else if (k == 8) { a = b + i * 2; n = 2; }
+        else if (k == 5) { uint32_t q = h >> 9 & 7; a = b + r[h >> 6 & 7]; l = q >= 3; n = q == 0 || q == 4 ? 4 : q == 1 || q == 5 || q == 7 ? 2 : 1; sx = q == 3 || q == 7; }
+        else if (k == 12) {
+            uint32_t rb = h >> 8 & 7; a = r[rb];
+            if (!(h & 0xFF)) return 0;
+            for (uint32_t q = 0; q < 8; q++) if (h >> q & 1) { if (l) r[q] = ld(a, 4); else wr(a & ~3u, r[q], 4); a += 4; }
+            if (!l || !(h >> rb & 1)) r[rb] = a;
+            r[15] = pc + 2; return 1;
+        } else return 0;
+        if (l) { uint32_t v = ld(a, n); r[d] = sx ? (n == 1 ? (uint32_t)(int8_t)v : (uint32_t)(int16_t)v) : v; } else wr(a & ~(n - 1), r[d], n);
+        r[15] = pc + 2; return 1;
+    }
+    uint32_t w = R32(pc), rn = w >> 16 & 15, up = w >> 23 & 1, pre = w >> 24 & 1, b = rn == 15 ? pc + 8 : r[rn], o;
+    d = w >> 12 & 15; l = w >> 20 & 1;
+    if ((w >> 25 & 7) == 4) {                                                        // load / store multiple
+        uint32_t c = 0, m = w & 0xFFFF;
+        if ((w >> 22 & 1) || !m || (m >> 15) || rn == 15) return 0;
+        for (uint32_t q = 0; q < 15; q++) c += m >> q & 1;
+        a = up ? b + (pre ? 4 : 0) : b - 4 * c + (pre ? 0 : 4);
+        for (uint32_t q = 0; q < 15; q++) if (m >> q & 1) { if (l) r[q] = ld(a & ~3u, 4); else wr(a & ~3u, r[q], 4); a += 4; }
+        if ((w >> 21 & 1) && !(l && (m >> rn & 1))) r[rn] = up ? b + 4 * c : b - 4 * c;
+        r[15] = pc + 4; return 1;
+    }
+    if (d == 15) return 0;
+    if ((w >> 26 & 3) == 1) {
+        n = w >> 22 & 1 ? 1 : 4;
+        if (w >> 25 & 1) {
+            uint32_t v = r[w & 15], s = w >> 7 & 31, t = w >> 5 & 3;
+            if ((w & 0x10) || (w & 15) == 15) return 0;
+            o = t == 0 ? v << s : t == 1 ? (s ? v >> s : 0) : t == 2 ? (uint32_t)((int32_t)v >> (s ? s : 31)) : 0;
+            if (t == 3) { if (!s) return 0; o = ror(v, s); }
+        } else o = w & 0xFFF;
+    } else if ((w >> 25 & 7) == 0 && (w & 0x90) == 0x90 && (w & 0x60)) {
+        o = w >> 22 & 1 ? (w >> 4 & 0xF0) | (w & 15) : r[w & 15];
+        uint32_t sh = w >> 5 & 3;
+        if (!l && sh != 1) return 0;                                                 // two words
+        n = sh == 2 ? 1 : 2; sx = sh >> 1;
+    } else return 0;
+    if (!up) o = -o;
+    a = pre ? b + o : b;
+    uint32_t v = 0;
+    if (l) { v = ld(a, n); if (sx) v = n == 1 ? (uint32_t)(int8_t)v : (uint32_t)(int16_t)v; } else wr(a & ~(n - 1), r[d], n);
+    if (!pre || (w >> 21 & 1)) r[rn] = b + o;
+    if (l) r[d] = v;
+    r[15] = pc + 4; return 1;
+}
+__attribute__((used)) uint32_t trap9_c(uint32_t *r)                                  // 1: the block goes on
+{
+    if (step9(r) && !C.off) return 1;
+    win_end();
+    return 0;
+}
+// Data abort: the BIOS has put {control register, status, r12, address + 8} below its vector and has switched the MPU off.
+__asm__(".arm\n.balign 4\n.global trap9\ntrap9:\n mrc p15, 0, r12, c6, c3, 0\n sub r12, r12, #0x04000000\n cmp r12, #0x29\n bne crash9\n"
+        " mrs r12, cpsr\n and r12, r12, #0x1F\n cmp r12, #0x17\n bne crash9\n"
+        " mov r12, #0\n mcr p15, 0, r12, c6, c3, 0\n ldr r12, 8f\n ldr r12, [r12]\n mcr p15, 0, r12, c1, c0, 0\n"
+        " ldr r12, 9f\n stmia r12, {r0-r11}\n ldr r4, 8f\n ldmia r4, {r0-r3}\n str r2, [r12, #48]\n str r1, [r12, #64]\n sub r3, r3, #8\n str r3, [r12, #60]\n"
+        " and r5, r1, #0x1F\n cmp r5, #0x10\n moveq r5, #0x1F\n orr r5, r5, #0xC0\n mrs r6, cpsr\n mov r7, sp\n"
+        " msr cpsr_c, r5\n str sp, [r12, #52]\n str lr, [r12, #56]\n msr cpsr_c, r6\n"
+        " ldr sp, 7f\n mov r0, r12\n bl trap9_c\n add sp, r7, #16\n ldr r12, 9f\n ldr r1, [r12, #64]\n msr spsr_cxsf, r1\n"
+        " msr cpsr_c, r5\n ldr sp, [r12, #52]\n ldr lr, [r12, #56]\n msr cpsr_c, r6\n ldr lr, [r12, #60]\n"
+        " cmp r0, #0\n movne r1, #0x04000000\n orrne r1, r1, #0x29\n mcrne p15, 0, r1, c6, c3, 0\n ldmia r12, {r0-r12}\n movs pc, lr\n"
+        "7: .word 0x02F9FFF0\n8: .word 0x027FFD8C\n9: .word fr9\n");
+uint32_t fr9[17] __attribute__((aligned(32)));
 static inline uint32_t empty(uint32_t e) { uint32_t c = R32(e), b = R16(e + 0x6C); return !(c >> 16 & 3) || c & 0x80 || !(c & 0x1F00) || ((b >> 14) - 1 < 2 && (b & 31) >= 16); }
 __attribute__((used)) void irq9_c(const uint32_t *bios)                                 // the BIOS's stack frame: r0-r3, r12, lr
 {
     dc_inval((uint32_t)(uintptr_t)&SH->shot);
     if (SH->shot == 3) clean9();
-    if (R32(VEC9) != (uint32_t)(uintptr_t)crash9) { R32(VEC9) = (uint32_t)(uintptr_t)crash9; dc_clean(VEC9); drain(); }
+    vec9_set();
     SH->p0[2] = bios[5];
+    static uint32_t l7;                                                              // once per picture: the VBlank can wait in IF while other interrupts (the card's) are served first
+    if (SH->vbl7 == l7) return;
+    l7 = SH->vbl7;
+    if (due) R32(0x04000210) |= ND_IRQ;                                              // a game can write the whole mask
     static uint32_t blank;                                                           // both screens off, white, black or without any layer
     if (!empty(0x04000000) || !empty(0x04001000)) blank = 0;
     else if (++blank == (SH->test == 906 ? 500u : 1200u) && !BOX->mark9) { BOX->mark9 = BOX_WHITE; BOX->bios[0] = R32(0x04000000); BOX->bios[1] = R32(0x04001000); dc_clean((uint32_t)(uintptr_t)&BOX->mark9); dc_clean((uint32_t)(uintptr_t)&BOX->bios[1]); drain(); }
@@ -156,18 +408,25 @@ __attribute__((used)) void irq9_c(const uint32_t *bios)                         
     SH->p0[0] = 2; dc_clean((uint32_t)(uintptr_t)&SH->p0[0]); drain();              // and on with the game: the ARM7 can be in an interrupt handler that waits for it
     done = 1;
 }
-__asm__(".arm\nirq9: mov r1, #0x04000000\n ldr r0, [r1, #0x214]\n tst r0, #1\n beq 2f\n push {r4, lr}\n add r0, sp, #8\n bl irq9_c\n pop {r4, lr}\n2: ldr r0, 1f\n ldr pc, [r0]\n1: .word old9\n");
+__asm__(".arm\nirq9: mov r1, #0x04000000\n ldr r0, [r1, #0x214]\n tst r0, #0x10000000\n bne 3f\n4: tst r0, #1\n beq 2f\n push {r4, lr}\n add r0, sp, #8\n bl irq9_c\n pop {r4, lr}\n2: ldr r0, 1f\n ldr pc, [r0]\n3: push {r4, lr}\n bl pend9\n pop {r4, lr}\n cmp r0, #1\n bxlo lr\n mov r1, #0x04000000\n ldreq r0, [r1, #0x214]\n beq 4b\n mov r2, r0\n add r12, r1, #0x210\n mov r1, #0x80000\n push {lr}\n bx r2\n1: .word old9\n");
 static void hook9(void)
 {
     uint32_t v;
     __asm__ volatile("mrc p15, 0, %0, c9, c1, 0" : "=r"(v));
     v = (v & ~0xFFFu) + 0x3FFC;
     if (R32(v) == (uint32_t)(uintptr_t)irq9) return;
-    old9 = R32(v); dc_clean((uint32_t)(uintptr_t)&old9); drain(); R32(v) = (uint32_t)(uintptr_t)irq9;
+    due = 0; pend_rom = 0; R32(0x0400411C) = 0;                                      // a new start of the game (also its own soft reset): no old page
+    old9 = R32(v); dc_clean((uint32_t)(uintptr_t)&old9); drain();
+    // The dispatcher: push {lr}; r12 = 04000210h; IE and IF; then "mov r3, #80000000h; clz ..." with the open interrupts in r1.
+    enter9 = 0;
+    for (uint32_t a = old9; a < old9 + 80 && !(old9 & 3); a += 4) if (R32(a) == 0xE3A03102 && R32(old9) == 0xE92D4000) { enter9 = a; break; }
+    if (!enter9) SH->p0[1] = 0xD15;                                                  // for the test record
+    R32(v) = (uint32_t)(uintptr_t)irq9;
 }
-__attribute__((section(".text.0"), naked, used)) void entry(void) { __asm__("b page\n b raw\n b dma"); }   // +0, +4, +8
+__attribute__((section(".text.0"), naked, used)) void entry(void) { __asm__("b page\n b raw\n b dma\n b lock\n b cmd"); }   // +0, +4, +8, +12, +16
 __attribute__((used)) void page(uint32_t rom, uint32_t *dst)
 {
+    win_off();
     hook9();
 #ifdef PGLOG
     R32(0x04004F00) = rom | 1; uint32_t *dst0 = dst;                                 // test build: the emulator writes these to a file (what came out of each call)
@@ -192,6 +451,7 @@ __attribute__((used)) void page(uint32_t rom, uint32_t *dst)
 __attribute__((used)) void raw(uint32_t rom, uint32_t *dst, int32_t len)
 {
     uint32_t b[128];
+    win_off();
     // The SDK's soft reset loads the program again from the card (all but its first 16 KB): it gets the patched one that the loader has kept.
     // The program is unpacked here: with the last part of the packed size comes the rest of the real size.
     for (uint32_t k = 0; k < 2 && len > 0; k++) {

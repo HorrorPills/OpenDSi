@@ -3,7 +3,7 @@
 #define NDS_PATCH_H
 #include <stdint.h>
 #include <stdbool.h>
-enum { NP_PIO = 1, NP_DMA = 2, NP_ID9 = 4, NP_RAW = 8, NP_ID7 = 16, NP_MEM = 32, NP_SPI = 64, NP_NOROOM = 128, NP_IDLE = 256, NP_END = 512 };
+enum { NP_PIO = 1, NP_DMA = 2, NP_ID9 = 4, NP_RAW = 8, NP_ID7 = 16, NP_MEM = 32, NP_SPI = 64, NP_NOROOM = 128, NP_IDLE = 256, NP_END = 512, NP_LOCK = 1024, NP_CIRQ = 2048, NP_REG1 = 4096 };
 typedef struct {
     uint8_t *a9, *a7;              // the binaries (ARM9: unpacked), word aligned
     uint32_t a9_len, a7_len, a9_ram, a7_ram, chip_id;

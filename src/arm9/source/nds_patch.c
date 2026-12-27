@@ -144,6 +144,7 @@ static uint32_t spi7(ndspatch_t *p, uint8_t *b, uint32_t len)
 #else
 #define LATE
 #endif
+static __attribute__((section(".twl.text"), noinline)) void lock_fn(ndspatch_t *p, uint8_t *b, uint32_t len);
 static LATE uint32_t bl_to(const uint8_t *b, uint32_t len, uint32_t o, bool th)      // target of the call at o
 {
     uint32_t t;
@@ -160,7 +161,21 @@ static LATE bool page_cmd(const uint8_t *b, uint32_t t, bool th)                
     for (uint32_t o = t; o < t + 0x10; o += th ? 2 : 4) if (th ? (T16(o) & 0xF8FFu) == 0x20B7u : (A9W(o) & 0xFFFF0FFFu) == 0xE3A000B7u) return true;
     return false;
 }
-static LATE bool sdk5(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t s, uint32_t e, bool th)        // s..e: a function that reads the data port
+// T280: ARM code: the helper is always the same 13 words. The engine takes its place: the game keeps its DMA reads, and their end is the card interrupt (GitHub #15).
+static __attribute__((section(".twl.text"), noinline)) bool sdk5_irq(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t s, uint32_t g, uint32_t i0, uint32_t i1, uint32_t rd)
+{
+    if (g + 52 > len || p->eng9_words != 10 || A9W(g) != 0xE92D4008u || A9W(g + 4) != 0xE1A01000u || A9W(g + 8) != 0xE3A000B7u || A9W(g + 40) != 0xE8BD8008u || A9W(g + 48) != 0x040001A4u) return false;
+    memcpy(b + g, p->eng9, 40);
+    for (uint32_t o = g; o < g + 40; o += 4) if (A9W(o) == p->eng9_ram) A9W(o) = p->eng9_ram + 16;
+    A9W(i0 + 4) = 0xE1A01000u | rd; A9W(i0 + 8) = arm_b(i0 + 8, g, true); A9W(i0 + 12) = arm_b(i0 + 12, i1, false);
+    p->pio_at = p->a9_ram + s; p->dma_at = p->a9_ram + g; p->found |= NP_PIO | NP_DMA | NP_CIRQ;
+    return true;
+}
+#ifndef __APPLE__
+// Keeps the addresses of all that follows in main RAM (the speed of the GBA side depends on them): the place that sdk5() had until 0.5.6.
+__attribute__((naked, used, section(".text_sdk5"))) static void late_fill(void) { __asm__(".space 1032"); }
+#endif
+static __attribute__((section(".twl.text"), noinline)) bool sdk5(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t s, uint32_t e, bool th)        // s..e: a function that reads the data port
 {
     uint32_t z = th ? 2 : 4, c = NOFN, g = 0, rd = 16, i1 = NOFN;
     for (uint32_t o = s + z; o < e; o += z) {
@@ -177,6 +192,7 @@ static LATE bool sdk5(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t s, uint3
     }
     uint32_t i0 = th ? c : c - 4;                                                // ARM: mov r0, rP before the call
     if (c == NOFN || i1 == NOFN || i1 - i0 < 16 || (!th && (A9W(i0) & 0xFFFFFFF0u) != 0xE1A00000u)) return false;
+    if (!th && sdk5_irq(p, b, len, s, g, i0, i1, rd)) return true;
     // The start of a DMA read calls the helper too. Its caller asks before: "bl can_dma; cmp r0, #0; beq (behind the start)".
     uint32_t lo = s > 0x1000 ? s - 0x1000 : 0, hi = s + 0x1000 < len ? s + 0x1000 : len - 4, f = NOFN;
     for (uint32_t o = lo; o < hi && f == NOFN; o += z) {
@@ -320,6 +336,61 @@ static uint32_t t_start(const uint8_t *b, uint32_t o)
     for (uint32_t k = 0; k < 0x200 && o >= k; k += 2) if ((T16(o - k) & 0xFF00u) == 0xB500u) return o - k;
     return NOFN;
 }
+// ---- the same with another compiler setting (Tropix, GitHub #17): other registers, the DMA start and the reads of the card's ID are inside larger functions ----
+#define TW static __attribute__((section(".twl.text"), noinline))
+TW bool t_alt(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t s, uint32_t l)            // the CPU read: the page address is not in r1, and what holds it and the destination stays alive
+{
+    uint32_t i0 = NOFN, i1 = NOFN, rd = 16, ra = 0;
+    for (uint32_t o = s; o < l; o += 2) {
+        uint32_t w = T16(o), to;
+        if (i0 == NOFN) { if ((w & 0xFFC0u) == 0x0A00u) { i0 = o; ra = w >> 3 & 7; } continue; }      // lsr rX, rA, #8
+        if ((w & 0xFE00u) == 0x5000u) rd = (w >> 3) & 7;                     // str rX, [rD, rI]
+        if (rd < 8 && t_isb(w, o, &to) && to > i0 && to < o && (w & 0x0F00u) == 0x0100u) { i1 = o + 2; break; }
+    }
+    uint32_t e = (i0 + 14 + 3) & ~3u;
+    if (i0 == NOFN || i1 == NOFN || e + p->eng9_words * 4 > i1 || rd == 0 || rd == ra) return sdk5(p, b, len, s, l, true);
+    T16(i0) = (uint16_t)(0xB400u | 1u << rd | 1u << ra); T16(i0 + 2) = (uint16_t)(0x1C00u | ra << 3); T16(i0 + 4) = (uint16_t)(0x1C01u | rd << 3);      // push {rA, rD}; mov r0, rA; mov r1, rD
+    t_blx(b, i0 + 6, e);
+    T16(i0 + 10) = (uint16_t)(0xBC00u | 1u << rd | 1u << ra);                // pop {rA, rD}
+    T16(i0 + 12) = (uint16_t)(0xE000u | (((i1 - (i0 + 12) - 4) >> 1) & 0x7FF));
+    memcpy(b + e, p->eng9, p->eng9_words * 4);
+    p->found |= NP_PIO; p->pio_at = p->a9_ram + s;
+    return true;
+}
+TW void t_idf(uint8_t *b, uint32_t s, uint32_t l, uint32_t v)                             // a function that reads the ID. With calls of end functions in it: only the read itself becomes a constant
+{
+    bool big = false;
+    for (uint32_t q = s; q < l; q += 2) if ((T16(q) & 0xFF87u) == 0x4780u) big = true;       // blx rX
+    for (uint32_t o = s; big && o + 2 < l; o += 2) {
+        uint32_t w = T16(o), r = w >> 8 & 7, x = T16(o + 2), to = 0, k;
+        if ((w >> 11) != 9 || ((o + 4) & ~3u) + (w & 0xFF) * 4 != l || (x & 0xFFF8u) != (0x6800u | r << 3)) continue;      // ldr rP, =data port; ldr rV, [rP]
+        for (k = o - 2; k + 24 > o && k > s; k -= 2) if (t_isb(T16(k), k, &to) && to < k && to > s + 16) break;               // the loop that waits for the data
+        if (k + 24 <= o || k <= s) continue;
+        for (uint32_t q = to - 2; q + 16 > to; q -= 2) if ((T16(q) & 0xFFC0u) == 0x6000u) {                                   // str rC, [rR]: the start of the command
+            T16(q) = (uint16_t)(0xE000u | (((o - q - 4) >> 1) & 0x7FF)); T16(o + 2) = (uint16_t)(0x1C00u | r << 3 | (x & 7)); A9W(l) = v;
+            return;
+        }
+    }
+    t_const(b, s, v);
+}
+TW void t_inl(ndspatch_t *p, uint8_t *b, uint32_t len)                                     // the DMA start with the page command inside it: found by its use of the read's record
+{
+    uint32_t pio = p->pio_at - p->a9_ram;
+    if (!(p->found & NP_PIO) || (p->found & NP_DMA) || pio >= len || (T16(pio) & 0xFF00u) != 0xB500u) return;
+    for (uint32_t l = pio > 0x1000 ? pio - 0x1000 : 0; l + 4 <= len && l < pio + 0x1000; l += 4) {
+        if (A9W(l) != 0x04100010u) continue;
+        for (uint32_t o = l > 0x400 ? l - 0x400 : 0; o < l; o += 2) {
+            if ((T16(o) >> 11) != 9 || ((o + 4) & ~3u) + (T16(o) & 0xFF) * 4 != l) continue;
+            uint32_t s = t_start(b, o), ctx = 0, off, q;
+            if (s == NOFN || s == pio || !(off = t_end_fields(b, len, s, pio, &ctx))) continue;
+            q = (s + 3) & ~3u;
+            if (q != s) T16(s) = 0x46C0;
+            T16(q) = 0x4778; T16(q + 2) = 0x46C0; end_stub(b + q + 4, ctx, off, p);
+            p->found |= NP_DMA | NP_END; p->dma_at = p->a9_ram + s;
+            return;
+        }
+    }
+}
 static void thumb_card(ndspatch_t *p, uint8_t *b, uint32_t len, bool arm9)
 {
     uint32_t page = NOFN;
@@ -340,8 +411,8 @@ static void thumb_card(ndspatch_t *p, uint8_t *b, uint32_t len, bool arm9)
                 if ((w & 0xFFC0u) == 0x0A00u) pg = true;                     // lsr rX, rY, #8: the address
                 if (t_isb(w, q, &to) && to < q && to >= s) loop = true;
             }
-            if (id && !pg) { t_const(b, s, p->chip_id); p->found |= arm9 ? NP_ID9 : NP_ID7; }
-            else if (arm9 && pg && loop) { if (t_pio(b, s, l, p)) { p->found |= NP_PIO; p->pio_at = p->a9_ram + s; } else sdk5(p, b, len, s, l, true); }
+            if (id && !pg) { t_idf(b, s, l, p->chip_id); p->found |= arm9 ? NP_ID9 : NP_ID7; }
+            else if (arm9 && pg && loop) { if (t_pio(b, s, l, p)) { p->found |= NP_PIO; p->pio_at = p->a9_ram + s; } else t_alt(p, b, len, s, l); }
             else if (arm9 && pg) page = s;
         }
     }
@@ -425,6 +496,48 @@ static void mpu_const(uint8_t *b, uint32_t len)
     for (uint32_t o = 0; o + 4 <= len; o += 4) if (A9W(o) == 0x0200002Bu) { at = o; n++; }
     if (n == 1) A9W(at) = 0x0200002Fu;
 }
+// The SDK function "the cartridge bus to the ARM9": the engine does it, then it answers direct card reads (eng9.c lock).
+static __attribute__((section(".twl.text"), noinline)) void lock_fn(ndspatch_t *p, uint8_t *b, uint32_t len)
+{
+    static const uint32_t f[6] __attribute__((section(".twl.rodata"))) = { 0xE59F100Cu, 0xE1D100B0u, 0xE3C00B02u, 0xE1C100B0u, 0xE12FFF1Eu, 0x04000204u };
+    static const uint32_t t[6] __attribute__((section(".twl.rodata"))) = { 0xE59F0008u, 0xEE060F11u, 0xE59FF004u, 0xE1A00000u, 0x0200002Fu, 0x02F9000Cu };   // MPU region 1: 16 MB; to the engine
+    for (uint32_t o = 0; o + 24 <= len; o += 4) {
+        uint32_t k = 0;
+        while (k < 6 && A9W(o + k * 4) == f[k]) k++;
+        if (k == 6) { for (k = 0; k < 6; k++) A9W(o + k * 4) = t[k]; p->found |= NP_LOCK; return; }
+    }
+}
+// T292, SDK 5: OS_InitArenaEx makes MPU region 1 (main RAM) 4 MB with "mov r2, #2Ah" for region 1, not with the constant of mpu_const(); the engine is above. A read can be on its way then, and its interrupt
+// enters the engine: 16 MB. ARM or Thumb, exactly one place in each of 16 SDK 5 programs, none in 607 older ones.
+static __attribute__((section(".twl.text"), noinline)) void reg1(ndspatch_t *p, uint8_t *b, uint32_t len)
+{
+    for (uint32_t *q = (uint32_t *)(void *)(b + 12), *e = (uint32_t *)(void *)(b + len - 32); q < e; q++) {
+        uint32_t x = *q, m = 0;
+        if (x == 0xE3A0202Au) {
+            for (int k = -3; k <= 3; k++) m |= (q[k] == 0xE3A00001u) | (q[k] == 0xE3A01402u) << 1;
+            if (m == 3) { *q = 0xE3A0202Eu; p->found |= NP_REG1; }
+        } else if ((x & 0xFFFF) == 0x222A || x >> 16 == 0x222A) {
+            uint16_t *w = (uint16_t *)(void *)q + ((x & 0xFFFF) != 0x222A);
+            if (w[-1] == 0x0621 && w[-2] == 0x2001 && (w[1] & 0xF800) == 0xF000) { w[0] = 0x222E; p->found |= NP_REG1; }
+        }
+    }
+}
+// T282: SDK 2-4, ARM: "lsr r0, r1, #8; orr r0, #B7000000h; lsl r1, r1, #24; bl command; control register" in the function that starts a DMA page (one of 7 frames in 574 games):
+// the engine takes this place. The DMA start before it, the interrupt handler and the end functions stay the game's own.
+static __attribute__((section(".twl.text"), noinline)) bool arm_irq(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t rd, uint32_t ps)
+{
+    uint32_t o, q, e, t = 0;
+    reg1(p, b, len);
+    if (rd == NOFN || ps == NOFN || p->eng9_words != 10) return false;
+    for (o = ps; o < ps + 0x60; o += 4) if (A9W(o) == 0xE1A00421u && A9W(o + 4) == 0xE38004B7u && A9W(o + 8) == 0xE1A01C01u && (A9W(o + 12) >> 24) == 0xEB) { t = (A9W(o + 24) & 0x0FF00FFFu) == 0x05800000u ? o + 28 : (A9W(o + 28) & 0x0FF00FFFu) == 0x05800000u ? o + 32 : 0; break; }    // up to the start of the command
+    e = fn_end(b, len, rd);
+    if (!t || !patch_pio(b, rd, e, NOFN, p)) return false;
+    for (q = rd; q < e && !(A9W(q) == p->eng9[0] && A9W(q + 4) == p->eng9[1] && A9W(q + 8) == p->eng9[2]); q += 4) { }
+    for (uint32_t k = q; k < q + 40; k += 4) if (A9W(k) == p->eng9_ram) A9W(k) = p->eng9_ram + 16;
+    A9W(o) = 0xE1A00001u; A9W(o + 4) = arm_b(o + 4, q, true); A9W(o + 8) = arm_b(o + 8, t, false);
+    p->pio_at = p->a9_ram + rd; p->dma_at = p->a9_ram + ps; p->found |= NP_PIO | NP_DMA | NP_CIRQ;
+    return true;
+}
 void nds_patch(ndspatch_t *p)
 {
     mpu_const(p->a9, p->a9_len);
@@ -438,7 +551,7 @@ void nds_patch(ndspatch_t *p)
             uint32_t s = fn_start(b, o), e = s == NOFN ? 0 : fn_end(b, len, s);
             if (s != NOFN && (fn_props(b, s, e) & P_A1)) { dma = s; de = e; }
         }
-    if (at[0] != NOFN && dma != NOFN) {
+    if (!arm_irq(p, b, len, at[0], at[1]) && at[0] != NOFN && dma != NOFN) {
         p->pio_at = p->a9_ram + at[0]; p->dma_at = p->a9_ram + dma;
         uint32_t ctx = 0, off = end_fields(b, len, dma, de, at[0], &ctx), n = off ? 40 : 8;
         if (off && dma + n + p->eng9_words * 4 > de) { off = 0; n = 8; }
@@ -451,8 +564,9 @@ void nds_patch(ndspatch_t *p)
             memcpy(b + dma + n, p->eng9, p->eng9_words * 4);
         }
     }
-    if (at[0] != NOFN && dma == NOFN && patch_pio(b, at[0], fn_end(b, len, at[0]), NOFN, p)) { p->found |= NP_PIO; p->pio_at = p->a9_ram + at[0]; }
+    if (!(p->found & NP_PIO) && at[0] != NOFN && dma == NOFN && patch_pio(b, at[0], fn_end(b, len, at[0]), NOFN, p)) { p->found |= NP_PIO; p->pio_at = p->a9_ram + at[0]; }
     if (!(p->found & NP_PIO)) thumb_card(p, b, len, true);
+    if (p->found & NP_PIO) { t_inl(p, b, len); lock_fn(p, b, len); }
     b = p->a7; len = p->a7_len & ~3u;
     each_fn(p, b, len, 0x04100010u, sort7, 0);
     if (!(p->found & NP_ID7)) thumb_card(p, b, len, false);

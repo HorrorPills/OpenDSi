@@ -274,7 +274,8 @@ void boot9_stub(const boot9_params_t *pp)
         *(volatile uint32_t *)0x04004054u = 0; *(volatile uint32_t *)0x04004058u = 0; *(volatile uint32_t *)0x0400405Cu = 0;
         // The clock change: this code runs in ITCM, and no other memory or register may be used for some cycles after the write (GBATEK, SCFG_CLK).
         asm volatile("mcr p15, 0, %1, c7, c10, 4\n strh %1, [%0]\n mov r3, #64\n1: subs r3, r3, #1\n bne 1b\n" :: "r"(0x04004004u), "r"(0) : "r3", "cc", "memory");
-        *(volatile uint32_t *)0x04004008u = (*(volatile uint32_t *)0x04004008u & ~0x00013FFFu) | 0x8000u;
+        *(volatile uint32_t *)0x04004008u = (*(volatile uint32_t *)0x04004008u & ~0x00003EFFu) | 0x8000u;      // still open (bits 8, 16): the new DMA with its interrupts, for the card engine
+        asm volatile("nop");                                                    // the size of this code stays (addresses behind it)
     }
     // argv block (homebrew convention): magic, pointer, length.
     volatile uint32_t *argv = (volatile uint32_t *)0x02FFFE70u;
@@ -566,7 +567,7 @@ __attribute__((noinline, section(".latez"))) void nds_box_read(void)
 static bool card_enc;                                                  // the ROM's secure area is encrypted: the ARM7 engine decrypts it at the start (secure())
 static bool card_stage(FILE *f, const char *path, uint32_t fsize, const ndsinfo_t *h, nds_result_t *r)
 {
-    extern const uint32_t nds_eng9[], nds_eng9_end[], nds_raw9[], nds_raw9_end[]; extern const uint8_t nds_blob9[], nds_blob7[]; extern const uint32_t nds_blob9_size, nds_blob7_size;
+    extern const uint32_t nds_eng9[], nds_eng9_end[], nds_raw9[], nds_raw9_end[]; extern const uint8_t nds_blob9[], nds_blob7[], nds_blob9b[]; extern const uint32_t nds_blob9b_size; extern const uint32_t nds_blob9_size, nds_blob7_size;
     uint32_t t0 = tm_ms(), n9 = (h->arm9_size + 3) & ~3u, room = CARD_ROOM + 32;
     uint8_t *a9 = (uint8_t *)CARD_S9;
     if (h->arm7_size > CARD_HDR - CARD_S7) { fail(r, "card", "arm7_too_large"); return false; }
@@ -584,7 +585,7 @@ static bool card_stage(FILE *f, const char *path, uint32_t fsize, const ndsinfo_
     if (!(np.found & NP_IDLE)) { fail(r, "card", "arm7_idle_not_found"); return false; }
     t0 = tm_ms();
     memset(SH, 0, sizeof *SH); memset((void *)CARD_MAP, 0, 2 * CARD_BLKS); memset((void *)CARD_W9, 0, 0x8000);
-    SH->sv_at = CARD_SAVE; SH->sv_mask = 0x7FFFF; SH->slots = CARD_SLOTS;
+    SH->sv_at = CARD_SAVE; SH->sv_mask = 0x7FFFF; SH->slots = CARD_SLOTS; SH->pad[0] = CARD_ID;
     card_box(path, np.found);
     if (!fat_open()) { fail(r, "card", "sd_format_not_known"); return false; }
     if (nds_test_frames ? !card_test_file(r) : !card_save(path, r)) return false;
@@ -597,7 +598,7 @@ static bool card_stage(FILE *f, const char *path, uint32_t fsize, const ndsinfo_
         SH->k7 = s7; SH->k7_off = h->arm7_off; SH->k7_size = h->arm7_size; SH->kslots = (e - 0x02800000u + CARD_BLK - 1) / CARD_BLK;
     }
     if (card_enc) { SH->p2[0] = rd32(h->gamecode); SH->p2[1] = h->arm9_ram; }
-    memcpy((void *)CARD_ENG9, nds_blob9, nds_blob9_size); memcpy((void *)CARD_ENG7_LD, nds_blob7, nds_blob7_size);
+    memcpy((void *)CARD_ENG9, nds_blob9, nds_blob9_size); memcpy((void *)(CARD_ENG9 + nds_blob9_size), nds_blob9b, nds_blob9b_size); memcpy((void *)CARD_ENG7_LD, nds_blob7, nds_blob7_size);
     if (nds_blob7_size > CARD_ENG7_N) { fail(r, "card", "arm7_engine_too_large"); return false; }
     BOOTLOG("NDS_ROM", "bytes=%lu pieces=%lu first=%lu ms=%lu", (unsigned long)fsize, (unsigned long)SH->rom_exts, (unsigned long)SH->rom[0].disk, (unsigned long)(tm_ms() - t0));
     return true;
@@ -619,6 +620,7 @@ __attribute__((noinline, section(".latez"))) static bool nds_no_sdk(const char *
     BOOTLOG("NDS_HB", "sdk_marker=%d why=%s", !none, why);
     return none;
 }
+const char dw_s[5][32] __attribute__((section(".twl.rodata"))) = { "dsiware_title", "This is a DSiWare title", "Start it from the DSi menu.", "secure_area_encrypted", "gba_file_over_32_mb" };   // T277
 static bool nds_boot_run(const char *path, bool dry_run, nds_result_t *r)
 {
     memset(r, 0, sizeof(*r));
@@ -685,7 +687,7 @@ static bool nds_boot_run(const char *path, bool dry_run, nds_result_t *r)
     if (secure_encrypted && (h.arm9_off != 0x4000 || h.arm9_size < 0x800 || (h.unitcode & 1))) {
         fclose(f);
         if (nds_no_sdk(path, &h, "arm9_not_a_card_program")) goto again;
-        fail(r, "classify", "secure_area_encrypted_not_supported"); return false;
+        fail(r, "classify", (h.unitcode & 1) && (h.gamecode[0] == 'H' || h.gamecode[0] == 'K') ? dw_s[0] : "secure_area_encrypted_not_supported"); return false;   // T277
     }
     bool twl = (h.unitcode & 0x02) && isDSiMode() && !card;      // a DSi-enhanced card game (Pokemon Black) runs as on a DS: without its DSi parts
     if (twl && (h.flags_1c & 0x02)) {
