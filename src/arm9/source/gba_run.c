@@ -404,7 +404,7 @@ GBA_NWS(on_io) static void on_io(void *ctx, u32 addr, u32 value, int size, u32 p
     (void)size;
 }
 
-static void on_swi(void *ctx, u32 num, u32 pc) { (void)ctx; (void)num; (void)pc; }
+__attribute__((used)) static void on_swi(void *ctx, u32 num, u32 pc) { (void)ctx; (void)num; (void)pc; }
 
 static u32 save_size(int type)
 {
@@ -623,7 +623,7 @@ static u32 script_keys(u32 frame)
 typedef struct { u32 k, r0, r1; } pre_t;
 extern pre_t *gba_pre; extern u32 gba_pre_n;
 bool jita_pre_alloc(void); bool jita_pre_add(u32 k, u32 r0, u32 r1); bool jita_pre_step(gba_t *g, u32 left); extern u32 *gba_prm, gba_prm_n; void jita_pre_log(void);
-#define PRE_MAGIC 0x32584C4Fu                           // "OLX2": T180: then the RAM records
+#define PRE_MAGIC 0x33584C4Fu                           // "OLX3": T180: then the RAM records; T308: regions of the accesses
 #define PRM_AT (16 + 12 * GBA_PRE_LOW)
 #define PRX_AT (PG_AT + 80)                             // T256: blocks from GBA_PRE_LOW on (25 s of a fight in a large romhack: 3,400 blocks)
 #define PRE_CORE 3072u                                  // T263: these are the first ones (the core code of a game: learned first, used everywhere)
@@ -719,7 +719,7 @@ __attribute__((long_call, noinline, section(".latez"), target("thumb"), optimize
         if (pre_fd >= 0 && (!pre_put(0, h + 3, 4) || !pre_put(16, gba_pre, 12 * GBA_PRE_LOW) || !pre_put(PRM_AT, memset(gba_prm, 0, 4 * GBA_PRM_MAX), 4 * GBA_PRM_MAX))) { close(pre_fd); pre_fd = -1; }
         if (pre_fd >= 0) fsync(pre_fd);
     }
-    if (pre_fd >= 0 && size > 8u << 20 && pg.magic != PG_MAGIC) { pg_new = true; pg_write(); fsync(pre_fd); }   // the file grows here, not in play
+    if (pre_fd >= 0 && size > 8u << 20 && (pg.magic != PG_MAGIC || h[0] != PRE_MAGIC || h[1] != pre_id)) { pg_new = true; pg_write(); fsync(pre_fd); }   // the file grows here, not in play
     if (pre_fd >= 0 && lseek(pre_fd, 0, SEEK_END) < (off_t)blk_at(GBA_PRE_MAX)) { pre_put(PRX_AT, gba_pre, 12 * (GBA_PRE_MAX - GBA_PRE_LOW)); fsync(pre_fd); }   // T256: the room, once (any content: the header counts)
     tm_fs_busy = false;
     if (!again) pre_saved = gba_pre_n; else if (pre_fd >= 0) pre_write(GBA_PRE_MAX);
@@ -1162,7 +1162,7 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
     g->rom_miss = page_miss;
     g->ctx = &r;
     g->on_io_write = on_io;
-    g->on_swi = on_swi;
+    g->on_swi = NULL;                                       // T306: an empty hook kept the short Div away (T211)
     g->on_frame = on_frame;
     g->on_poll = on_poll;
     g->prof_ticks = prof_ticks;

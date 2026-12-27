@@ -444,6 +444,17 @@ bool up_open(const char *ip, int port, bool (*tick)(void))
     nonblock(ls);
     return true;
 }
+#ifdef ARM9
+#include <nds/fifomessages.h>
+#define UP_COLD __attribute__((noinline, long_call, section(".twl.text")))
+UP_COLD static void up_work(bool on)                             // with the lid closed the console must not sleep in the middle of a file (the ARM7 looks at the lid)
+{
+    fifoSendValue32(FIFO_PM, on ? PM_REQ_SLEEP_DISABLE : PM_REQ_SLEEP_ENABLE);
+    up_slow(on);
+}
+#else
+#define up_work up_slow
+#endif
 void up_poll(void)
 {
     if (!cn) return;
@@ -474,7 +485,7 @@ void up_poll(void)
         c->n += k; c->b[c->n] = 0;
         if (c->b[0] < 'A' || c->b[0] > 'Z') { drop(c); continue; }                      // not HTTP
         char *e = strstr(c->b, "\r\n\r\n");
-        if (e) { up_slow(true); serve(c, (int)(e - c->b) + 4); up_slow(false); }
+        if (e) { up_work(true); serve(c, (int)(e - c->b) + 4); up_work(false); }      // up to a whole file
         else if (c->n == HDR) answer(c, "431 Request Header Fields Too Large", "text/plain", "Too large", 9);
     }
 }

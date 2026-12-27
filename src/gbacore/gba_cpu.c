@@ -490,9 +490,16 @@ __attribute__((GBA_L9 noinline, long_call)) u32 xl_movs_op(gba_t *g, u32 pc, u32
     *tn = *tx = 0;
     return 0xE1B0F00E;
 }
+#ifdef ARM9
+#define XL_ARMFN __attribute__((noinline, long_call, used, section(".twl.text"), target("arm"), optimize("O2")))
+#else
+#define XL_ARMFN __attribute__((noinline))
+#endif
+u32 xl_arm_op(gba_t *g, u32 pc, u32 *tn, u32 *tx) XL_ARMFN;      // T306
+u32 xl_arm_go(gba_t *g, u32 pc, u32 op, u32 *x) XL_ARMFN;
 GBA_NWT3 u32 gba_xl_swi(gba_t *g, u32 pc, u32 *tn, u32 *tx)
 {
-    if (!(g->cpsr & F_T)) return xl_movs_op(g, pc, tn, tx);
+    if (!(g->cpsr & F_T)) return xl_arm_op(g, pc, tn, tx);
     if (g->pipe_n || g->on_trace || ((pc >> 24) - 2 > 1 && (pc >> 24) - 8 > 1)) return 0;
     u32 op = rd16(g, pc, pc);
     if ((op >> 8) != 0xDF) return 0;
@@ -548,7 +555,7 @@ __attribute__((GBA_L9 noinline)) static u32 xl_movs(gba_t *g, u32 pc, u32 *x)
 }
 GBA_NWTAIL GBA_ARMFN __attribute__((noinline)) u32 gba_xl_swiwait(gba_t *g, u32 pc, u32 op, u32 *x)   // cold: NWRAM tail (no shift of hot code)
 {
-    if (__builtin_expect(op >> 31, 0)) return xl_movs(g, pc, x);
+    if (__builtin_expect(op >> 31, 0)) return xl_arm_go(g, pc, op, x);   // T306
     g->r[15] = pc + 4;
     u32 npc;
     if ((op & 0xFF) == 6 && g->r[1] && !g->on_swi) {        // T211: Div (FIFA 126 per frame, Cruis'n 97): do_swi + gba_hle_swi, both in main RAM
@@ -576,6 +583,47 @@ GBA_NWTAIL GBA_ARMFN __attribute__((noinline)) u32 gba_xl_swiwait(gba_t *g, u32 
     u32 fc = t_fetch(g, pc + 4, false) + t_branch(g, npc, g->cpsr & F_T);
     *x = fc > 1 ? fc - 1 : 0;
     return npc;
+}
+// T306: BIOS calls 6-10 (Div, DivArm, Sqrt, ArcTan, ArcTan2) in ARM state: they only change registers. An ARM call that goes on with the next
+// instruction is no taken branch (run_arm): no refill, and an event that comes due in it waits for the next taken branch; then the interpreter does it.
+u32 xl_arm_op(gba_t *g, u32 pc, u32 *tn, u32 *tx)
+{
+    if (g->pipe_n || g->on_trace || ((pc >> 24) - 2 > 1 && (pc >> 24) - 8 > 1)) return 0;
+    u32 op = rd32(g, pc, pc);
+    if ((op >> 24) != 0xEF) return op == 0xE1B0F00E ? xl_movs_op(g, pc, tn, tx) : 0;
+    if ((op >> 16 & 0xFF) - 6 > 4 || g->on_swi || g->tick_pending + g->ins_pending + *tn + *tx + 128 >= g->next_event) return 0;
+    g->ins_pending += *tn;
+    if (*tx) GBA_CYC(g, *tx);
+    gba_fold(g);
+    *tn = *tx = 0;
+    return op;
+}
+u32 xl_arm_go(gba_t *g, u32 pc, u32 op, u32 *x)
+{
+    if ((op >> 24) != 0xEF) return xl_movs(g, pc, x);
+    u32 num = op >> 16 & 0xFF, next = pc + 4;
+    if (num == 6 && g->r[1]) {                               // Div, as in gba_xl_swiwait
+        u32 a = g->r[0], b = g->r[1], sg = a ^ b, sa = a, q = 0;
+        if ((s32)a < 0) a = 0u - a;
+        if ((s32)b < 0) b = 0u - b;
+        if (a >= b) {
+            u32 k = (u32)__builtin_clz(b) - (u32)__builtin_clz(a);
+            b <<= k;
+            do { q <<= 1; if (a >= b) { a -= b; q |= 1; } b >>= 1; } while (k--);
+        }
+        g->phase = GBA_PH_OTHER;
+        g->epoch++;
+        g->brk = 1;
+        g->r[3] = q;
+        g->r[0] = (s32)sg < 0 ? 0u - q : q;
+        g->r[1] = (s32)sa < 0 ? 0u - a : a;
+        GBA_CYC(g, 40);
+        g->bios_last = 0xE3A02004;
+        g->r[15] = next;
+    } else do_swi(g, num, pc, next, op);
+    u32 fc = t_fetch(g, pc + 8, true);
+    *x = fc > 1 ? fc - 1 : 0;
+    return next;
 }
 
 // ------------------------------------------------------------------ ARM ---

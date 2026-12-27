@@ -36,7 +36,7 @@ typedef struct {
 // writes it to the card only when something is wrong, OpenDSi reads it at its next start (nds_loader.c nds_box_read).
 #define CARD_BOX 0x02FB7A00u
 typedef struct {
-    uint32_t magic, state, kind, pc, vbl7, vbl9, ie7, ie9, cur, req, errs, found, free7[20];   // state 1: the game runs, 2: see kind; the ARM7 writes
+    uint32_t magic, state, kind, pc, vbl7, vbl9, ie7, ie9, cur, req, errs, found, free7[20];   // state 1: the game runs, 2: see kind; the ARM7 writes. free7: IF + IME << 31, program counter of the ARM7, last file sector, IPCFIFOCNT; [8]: SDK version (the loader)
     volatile uint32_t mark9, r[12], sp, lr, bios[4], pad9[13];                         // the ARM9 writes (its crash handler); bios: control register, spsr, r12, lr of the exception
     uint32_t stack[24], pad8[36];                                      // the ARM9 writes: words above the stack pointer that are addresses in the game program
     char ver[16];

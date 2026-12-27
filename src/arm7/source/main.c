@@ -61,6 +61,7 @@ static void sd_value_wrap(u32 value, void *userdata)
     if (isDSiMode()) wifi_twl_resume();
 }
 
+static uint32_t a7_note[43];                       // T305: an exception of the ARM7: 1, r0-r15, cpsr, spsr, 24 return addresses
 // T209: the black box goes to its own sector (odsi_shared.h), from the main loop, just before the restart.
 static void box_write(void)
 {
@@ -68,6 +69,7 @@ static void box_write(void)
     if (!isDSiMode() || b[0] != ODSI_BOX_MAGIC || !s || b[2] != ~s) return;
     if (SDMMC_readSectors(SDMMC_DEV_CARD, s, t, 1) || t[0] != ODSI_BOX_MAGIC || t[1] != s || t[2] != ~s) return;   // not our sector: no write
     for (int i = 0; i < 128; i++) t[i] = b[i];
+    if (a7_note[0]) { t[14] = 4; t[15] = ODSI_A7DIAG->vbl_n / 60; for (int i = 0; i < 18; i++) t[16 + i] = a7_note[1 + i]; for (int i = 0; i < 24; i++) t[52 + i] = a7_note[19 + i]; }
     for (int k = 0; k < 2; k++) {                                // the texts: stage, game
         const char *p = (const char *)b[11 + k]; char *o = (char *)(t + (k ? 84 : 80)); int n = k ? 47 : 15;
         if ((uint32_t)p < 0x02000000u || (uint32_t)p >= 0x02F80000u) p = "?";
@@ -142,6 +144,7 @@ static void odsi_fifo_cmd(u32 value)
         boot_request = true;
         break;
     case ODSI_CMD_CRASHTEST:
+        if (crash_request) __builtin_trap();         // sent twice: here, inside the interrupt
         crash_request = true;
         break;
     case ODSI_CMD_SND_START: {                     // two looped 8-bit PCM channels
@@ -231,6 +234,46 @@ static void odsi_fifo_cmd(u32 value)
     }
 }
 
+// T305: after an exception of the ARM7 nothing on the card worked any more: no log, no restart. So it goes on here, in WRAM-A, with clean stacks, the VBlank and the
+// SD interrupt only (nothing of Wi-Fi, sound, touch): write the black box, restart. The restart comes in any case, 4 s later from the VBlank interrupt.
+#define TWL7 __attribute__((noinline, long_call, section(".twl.text")))
+static uint32_t a7_stack[96];                      // the library's own place for the exception stack is on top of the interrupt vector
+TWL7 static void a7_rescue_vbl(void) { static uint32_t n; ODSI_A7DIAG->vbl_n++; if (++n == 240) systemReboot(); }
+TWL7 static void a7_rescue(void)
+{
+    irqSet(IRQ_VBLANK, a7_rescue_vbl);
+    REG_IE = IRQ_VBLANK; REG_AUXIE = IRQ_SDMMC; REG_IF = ~0u; REG_IME = 1;
+    setCPSR(getCPSR() & ~0x80u);
+    box_write();
+    systemReboot();
+    while (1) { }
+}
+__attribute__((naked, target("arm"), noinline, long_call, section(".twl.text"))) static void a7_clean(void (*fn)(void))
+{
+    asm volatile("msr cpsr_c, #0xD2\n ldr sp, =__sp_irq\n msr cpsr_c, #0xD3\n ldr sp, =__sp_svc\n msr cpsr_c, #0xDF\n ldr sp, =__sp_usr\n bx r0\n .ltorg\n");
+}
+TWL7 static bool a7_is_ret(uint32_t w)              // an address of this program with a call in front of it
+{
+    if (!((w >= 0x037F8004 && w < 0x03801000) || (w >= 0x03000004 && w < 0x03007000))) return false;
+    if (w & 1) { const uint16_t *q = (const uint16_t *)(w - 1); return ((q[-2] & 0xF800) == 0xF000 && (q[-1] & 0xC000) == 0xC000) || (q[-1] & 0xFF80) == 0x4700; }     // bl; bx (the library's way to call by address: "bl veneer")
+    if (w & 2) return false;
+    uint32_t x = ((const uint32_t *)w)[-1];
+    return (x & 0x0F000000) == 0x0B000000 || (x & 0x0FFFFFF0) == 0x012FFF10;
+}
+TWL7 static void a7_rescue_start(const uint32_t *r, uint32_t spsr)
+{
+    REG_IME = 0;
+    if (!a7_note[0]) {                              // (a second exception, in the rescue itself: only the restart)
+        a7_note[0] = 1;
+        for (int i = 0; i < 17; i++) a7_note[1 + i] = r[i];
+        a7_note[18] = spsr;
+        uint32_t sp = r[13] & ~3u; int k = 0;
+        if (sp >= 0x037F8000 && sp < 0x0380FFC0) for (const uint32_t *p = (const uint32_t *)sp; (uint32_t)p < 0x0380FFC0 && k < 24; p++) if (a7_is_ret(*p)) a7_note[19 + k++] = *p;
+        a7_clean(a7_rescue);
+    }
+    systemReboot();
+    while (1) { }
+}
 // The ARM7 exception handler. It records registers in the mailbox.
 // The ARM9 watchdog reads the record and writes CRASH.LOG.
 static void arm7_exception_handler(void)
@@ -239,8 +282,9 @@ static void arm7_exception_handler(void)
     for (int i = 0; i < 16; i++)
         m->arm7_regs[i] = (uint32_t)exceptionRegisters[i];
     m->arm7_regs[16] = getCPSR();
-    m->arm7_spsr = 0xFFFFFFFFu;   // not captured on ARM7 (see ARCHITECTURE.md)
+    m->arm7_spsr = *(volatile uint32_t *)0x0380FFD0;     // the BIOS puts spsr, r12 and the address there
     m->arm7_crash_valid = 0xC7A5C7A5u;
+    if (isDSiMode()) a7_rescue_start((const uint32_t *)m->arm7_regs, m->arm7_spsr);
     while (1)
         ;
 }
@@ -313,7 +357,7 @@ int main(void)
     installWifiFIFO();
     installSystemFIFO();
 
-    setExceptionHandler(arm7_exception_handler);
+    setExceptionHandler(arm7_exception_handler); exceptionStack = (u32)(a7_stack + 96);
 
     // Sound power on here, once, before the VBlank IRQ (touch reads over SPI)
     // is on: enableSound() talks to the power chip over SPI. In the FIFO

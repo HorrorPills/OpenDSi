@@ -11,6 +11,7 @@ _start:
     b     spicb                      @ +4: the save chip's byte functions: r0 = the SDK's transfer record, r1 = kind | record offset << 4
     b     spin                       @ +8: in place of the game's wait call (swi 3): a thread that waits for the ARM9 must not stop the SD work
     b     sec7                       @ +12: from the start stub (boot7.s), once, with the DS BIOS on: decrypts the secure area of the ROM
+    b     full7                      @ +16: from the game's "send a word to the ARM9" function when the queue is full; returns -2 like it
 sec7:
     ldr   r2, =stk_top
     stmdb r2!, {r0, r1, r3-r12, lr}
@@ -44,6 +45,24 @@ step1:
     str   r1, [r12, #0x208]
     bx    lr
 @ Both keep all registers: the BIOS calls do, and there are games that count on it (r1 after the wait call).
+full7:
+    mrs   r3, cpsr
+    mov   r12, #0x04000000
+    tst   r3, #0x80
+    bne   1f
+    ldr   r3, [r12, #0x208]
+    tst   r3, #1
+    bne   2f                         @ interrupts are on: irq_tick() runs
+1:  ldr   r2, =stk_top
+    stmdb r2!, {sp, lr}
+    mov   sp, r2
+    ldr   r3, =full_tick
+    mov   lr, pc
+    bx    r3
+    ldmia sp, {r2, lr}
+    mov   sp, r2
+2:  mvn   r0, #1
+    bx    lr
 idle:
     push  {r0-r4, r12, lr}
 1:  bl    step1
@@ -110,6 +129,11 @@ irq7:
     mov   lr, pc
     bx    r3
     pop   {r4, lr}
+    mov   r1, #0x04000000            @ nothing left (it was "card pulled out"): early games look for the bit for ever
+    ldr   r0, [r1, #0x210]
+    ldr   r1, [r1, #0x214]
+    tst   r0, r1
+    bxeq  lr
     ldr   r0, =old7
     ldr   r0, [r0]
     bx    r0

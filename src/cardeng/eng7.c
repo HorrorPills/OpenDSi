@@ -303,19 +303,39 @@ static void leave(void)
     for (uint32_t l = R16(0x04000006), n = 6, v; n && SH->p0[1] != 3; l = v) { v = R16(0x04000006); if (v < l) n--; }
     restart();
 }
+static uint32_t pc7;                                                    // where the ARM7 program was at the last picture
 static void box(uint32_t kind, uint32_t pc)                             // the note for the crash log, one time
 {
     static cardext_t x;
     if (!SH->box || BOX->magic != BOX_MAGIC || BOX->state != 1) return;
     drain(60);
     BOX->state = 2; BOX->kind = kind; BOX->pc = pc; BOX->vbl7 = SH->vbl7; BOX->vbl9 = SH->vbl9; BOX->ie7 = R32(0x04000210); BOX->cur = SH->cur; BOX->req = SH->req; BOX->errs = SH->errs;
+    BOX->free7[0] = R32(0x04000214) | R32(0x04000208) << 31; BOX->free7[1] = pc7; BOX->free7[2] = SH->sector; BOX->free7[3] = R16(0x04000184);
     x.disk = SH->box; x.n = 1;
     job(&x, 1, 0, 1, (uint8_t *)CARD_BOX, 1); drain(120);
 }
 __attribute__((used)) void crash(uint32_t lr) { SH->p1[0] = 0xDEAD7; SH->p1[1] = lr; J.st = ST_NONE; box(BOX_ARM7, lr); leave(); }
+static uint32_t out;
+// The game's ARM7 program waits for room in the message queue to the ARM9, with interrupts off: called again and again. No picture of the ARM9 for 10 s: the note; the keys that leave the game work.
+__attribute__((used)) void full_tick(void)
+{
+    static uint32_t l, n, h, k9;
+    uint32_t v = R16(0x04000006);
+    if (out) return;
+    step();
+    if (SH->vbl9 != k9 || R16(0x04000136) & 0x80) { k9 = SH->vbl9; n = h = 0; }
+    if (v < l) {
+        SH->vbl7++;
+        h = R16(0x04000130) & 0x30C ? 0 : h + 1;
+        if (BOX->mark9 == BOX_MAGIC) { out = 1; box(BOX_ARM9, BOX->bios[3]); leave(); }
+        if (++n == 600) box(BOX_STILL, SH->p0[2]);
+        if (h >= 60 || (SH->test && n >= SH->test)) { out = 1; if (n >= 120) box(BOX_STILL, SH->p0[2]); leave(); }
+    }
+    l = v;
+}
 void irq_tick(const uint32_t *bios)
 {
-    static uint32_t out, want;
+    static uint32_t want;
     R32(0x04000214) = 0x100000;                                        // "card pulled out": the games look at it and then stop for ever. The slot has nothing to do with this game
     if (out || SH->test == 902) return;                                // 902: test of the other way (the game's interrupts never come)
     if (!(R32(0x04000214) & R32(0x04000210) & 1)) return;
@@ -324,7 +344,7 @@ void irq_tick(const uint32_t *bios)
         for (uint32_t i = 0; i < 16; i++) on |= R32(0x04000400 + i * 16) >> 31 << i;
         q[0] = bios[5]; q[1] = SH->cur << 16 | R16(0x04000006); q[2] = on << 16 | R16(0x04000500); q[3] = steps;
     }
-    SH->vbl7++;
+    SH->vbl7++; pc7 = bios[5];
     static uint32_t v9, still;                                         // T253: does the ARM9 still take its picture interrupts? (not with the lid closed)
     if (BOX->mark9 == BOX_MAGIC) { out = 1; box(BOX_ARM9, BOX->bios[3]); leave(); }
     if (BOX->mark9 == BOX_WHITE) box(BOX_BLANK, SH->p0[2]);            // (one time: box() looks at the state)

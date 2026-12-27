@@ -76,10 +76,45 @@ static void patch_const(uint8_t *b, uint32_t s, uint32_t v)                  // 
 }
 // Calls f for each ARM function of b that loads the literal v.
 typedef void (*fnfun_t)(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t s, uint32_t e, uint32_t *out);
+// One pass finds all places in the ARM9 program. Six words or half words are looked for at once; everything else about a place is checked afterwards.
+#ifdef __arm__
+#define COLD_ARM __attribute__((section(".twl.text"), noinline, target("arm"), optimize("O2")))
+#define COLD_DATA __attribute__((section(".twl.rodata")))
+#else
+#define COLD_ARM
+#define COLD_DATA
+#endif
+#define POOLS 128
+static uint32_t pool_at[POOLS], pool_n; static const uint8_t *pool_b;               // the words 04100010h of the program at pool_b, in order (pool_n > POOLS: too many, search again)
+static uint32_t lock_at;
+static const uint32_t K9[6] COLD_DATA = { 0x04100010u, 0x0200002Bu, 0xE3A0202Au, 0xE3C00B02u, 0x222Au, 0x222A0000u }, K7[6] COLD_DATA = { 0x04100010u, 0x04100010u, 0x04100010u, 0x04100010u, 0xFFFFFFFFu, 0xFFFFFFFFu };
+COLD_ARM static const uint32_t *hit(const uint32_t *q, const uint32_t *e, const uint32_t *k)      // the next word that is k[0..3], has k[4] above or k[5] below; e: none
+{
+#ifdef __arm__
+    uint32_t x;
+    __asm__ volatile("ldmia %[k], {r4-r9}\n cmp %[q], %[e]\n bhs 2f\n"
+        "1: ldr %[x], [%[q]], #4\n cmp r8, %[x], lsr #16\n cmpne %[x], r4\n cmpne %[x], r5\n cmpne %[x], r6\n cmpne %[x], r7\n cmpne r9, %[x], lsl #16\n beq 3f\n cmp %[q], %[e]\n blo 1b\n"
+        "2: mov %[q], %[e]\n b 4f\n3: sub %[q], %[q], #4\n4:\n"
+        : [q] "+r"(q), [x] "=&r"(x) : [e] "r"(e), [k] "r"(k) : "r4", "r5", "r6", "r7", "r8", "r9", "cc", "memory");
+    return q;
+#else
+    for (; q < e; q++) if (*q == k[0] || *q == k[1] || *q == k[2] || *q == k[3] || *q >> 16 == k[4] || *q << 16 == k[5]) return q;
+    return e;
+#endif
+}
+static __attribute__((section(".twl.text"), noinline)) uint32_t next_pool(const uint8_t *b, uint32_t len, uint32_t l)      // the next word 04100010h from l on; NOFN: none
+{
+    if (b == pool_b && pool_n <= POOLS) {
+        for (uint32_t i = 0; i < pool_n; i++) if (pool_at[i] >= l && A9W(pool_at[i]) == 0x04100010u) return pool_at[i];
+        return NOFN;
+    }
+    const uint32_t *e = (const uint32_t *)(const void *)(b + (len & ~3u)), *q = hit((const uint32_t *)(const void *)(b + l), e, K7);
+    return q < e ? (uint32_t)((const uint8_t *)q - b) : NOFN;
+}
 static void each_fn(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t v, fnfun_t f, uint32_t *out)
 {
-    for (uint32_t l = 0; l + 4 <= len; l += 4) {
-        if (A9W(l) != v) continue;
+    (void)v;
+    for (uint32_t l = 0; (l = next_pool(b, len, l)) != NOFN; l += 4) {
         uint32_t last = NOFN;
         for (uint32_t o = l > 0xFFC ? l - 0xFFC : 0; o < l; o += 4) {
             uint32_t w = A9W(o);
@@ -394,8 +429,7 @@ TW void t_inl(ndspatch_t *p, uint8_t *b, uint32_t len)                          
 static void thumb_card(ndspatch_t *p, uint8_t *b, uint32_t len, bool arm9)
 {
     uint32_t page = NOFN;
-    for (uint32_t l = 0; l + 4 <= len; l += 4) {
-        if (A9W(l) != 0x04100010u) continue;
+    for (uint32_t l = 0; (l = next_pool(b, len, l)) != NOFN; l += 4) {
         uint32_t last = NOFN;
         for (uint32_t o = l > 0x400 ? l - 0x400 : 0; o < l; o += 2) {
             if ((T16(o) >> 11) != 9 || ((o + 4) & ~3u) + (T16(o) & 0xFF) * 4 != l) continue;
@@ -468,6 +502,31 @@ static uint32_t t_spi7(ndspatch_t *p, uint8_t *b, uint32_t len)
     }
     return done;
 }
+// The SDK's "send a word to the ARM9": where it finds the queue full (returns -2), into the engine (eng7s.s full7). SDK 2-3: the address of the queue is a constant, its place is free when the code uses 04000184h + 4.
+// SDK 4-5: the same steps in fewer instructions; Rd (the word) is saved by the function, so it can keep "full" over the call.
+COLD_ARM static bool full7(ndspatch_t *p, uint8_t *b, uint32_t len)
+{
+    uint32_t *w = (uint32_t *)(void *)b, n = len / 4;
+    if (p->eng7 != 0x03700000u) return false;
+    for (uint32_t i = 14; i + 10 <= n; i++) {
+        uint32_t x = w[i];
+        if (x == 0x04000184u) {
+            if (w[i + 1] != 0x04000188u || w[i - 14] != 0xE1D110B0u || w[i - 13] != 0xE2111002u || w[i - 12] != 0x0A000002u || w[i - 10] != 0xE3E00001u || w[i - 9] != 0xEA000004u || w[i - 8] != 0xE59D2000u
+                || w[i - 7] != 0xE59F1018u || w[i - 6] != 0xE5812000u || w[i - 4] != 0xE3A00000u || w[i - 3] != 0xE28DD004u) continue;
+            w[i - 7] = 0xE59F1014u; w[i - 6] = 0xE5812004u;                                                     // ldr r1, =04000184h; str r2, [r1, #4]
+            w[i - 10] = 0xE28FE014u; w[i - 9] = 0xE59FF020u; w[i + 1] = p->eng7 + 16;                              // add lr, pc, #14h (the function's end); ldr pc, =engine
+            return true;
+        }
+        if ((x & 0xFFF0FFFFu) != 0xE1D010B0u || w[i + 1] != 0xE3110002u || w[i + 2] != 0x0A000002u || w[i + 4] != 0xE3E00001u || w[i + 5] != 0xEA000002u || w[i + 8] != 0xE3A00000u) continue;
+        uint32_t rb = x >> 16 & 15, rd = w[i + 6] >> 12 & 15, bl = w[i + 3];
+        if (w[i + 6] != (0xE5800004u | rb << 16 | rd << 12) || rd < 4 || bl >> 24 != 0xEB || w[i + 9] >> 16 != 0xE8BD || !(w[i + 9] >> rd & 1)) continue;
+        w[i + 1] = 0xE2111002u; w[i + 2] = 0x05800004u | rb << 16 | rd << 12; w[i + 3] = 0xE1A00001u | rd << 12;      // ands r1, r1, #2; streq Rd, [Rb, #4]; mov Rd, r1
+        w[i + 4] = 0xEB000000u | ((bl - 1) & 0xFFFFFFu); w[i + 5] = 0xE1B00000u | rd;                              // bl (interrupts as before); movs r0, Rd
+        w[i + 6] = 0x128FE004u; w[i + 7] = 0x13A0C637u; w[i + 8] = 0x128CF010u;                                    // full: addne lr, pc, #4; movne r12, #03700000h; addne pc, r12, #16
+        return true;
+    }
+    return false;
+}
 // "swi 6; bx lr" (Thumb): the halt call of the idle thread; "swi 3; bx lr": the wait loop call. The two unused calls before it (swi 4, swi 5) give the room for two long jumps.
 static bool idle7(ndspatch_t *p, uint8_t *b, uint32_t len)
 {
@@ -490,44 +549,44 @@ static bool idle7(ndspatch_t *p, uint8_t *b, uint32_t len)
 }
 // The SDK's set-up of MPU region 1 (main RAM, 4 MB): its value is one constant in the program. 16 MB: the engine above the 4 MB stays reachable at all times,
 // also when the game does the set-up again (Zoo Tycoon: later than the first card read).
-static void mpu_const(uint8_t *b, uint32_t len)
-{
-    uint32_t n = 0, at = 0;
-    for (uint32_t o = 0; o + 4 <= len; o += 4) if (A9W(o) == 0x0200002Bu) { at = o; n++; }
-    if (n == 1) A9W(at) = 0x0200002Fu;
-}
 // The SDK function "the cartridge bus to the ARM9": the engine does it, then it answers direct card reads (eng9.c lock).
 static __attribute__((section(".twl.text"), noinline)) void lock_fn(ndspatch_t *p, uint8_t *b, uint32_t len)
 {
     static const uint32_t f[6] __attribute__((section(".twl.rodata"))) = { 0xE59F100Cu, 0xE1D100B0u, 0xE3C00B02u, 0xE1C100B0u, 0xE12FFF1Eu, 0x04000204u };
     static const uint32_t t[6] __attribute__((section(".twl.rodata"))) = { 0xE59F0008u, 0xEE060F11u, 0xE59FF004u, 0xE1A00000u, 0x0200002Fu, 0x02F9000Cu };   // MPU region 1: 16 MB; to the engine
-    for (uint32_t o = 0; o + 24 <= len; o += 4) {
-        uint32_t k = 0;
-        while (k < 6 && A9W(o + k * 4) == f[k]) k++;
-        if (k == 6) { for (k = 0; k < 6; k++) A9W(o + k * 4) = t[k]; p->found |= NP_LOCK; return; }
-    }
+    (void)len;
+    if (lock_at == NOFN) return;
+    for (uint32_t k = 0; k < 6; k++) if (A9W(lock_at + k * 4) != f[k]) return;
+    for (uint32_t k = 0; k < 6; k++) A9W(lock_at + k * 4) = t[k];
+    p->found |= NP_LOCK;
 }
 // T292, SDK 5: OS_InitArenaEx makes MPU region 1 (main RAM) 4 MB with "mov r2, #2Ah" for region 1, not with the constant of mpu_const(); the engine is above. A read can be on its way then, and its interrupt
 // enters the engine: 16 MB. ARM or Thumb, exactly one place in each of 16 SDK 5 programs, none in 607 older ones.
-static __attribute__((section(".twl.text"), noinline)) void reg1(ndspatch_t *p, uint8_t *b, uint32_t len)
+static __attribute__((section(".twl.text"), noinline)) void scan9(ndspatch_t *p, uint8_t *b, uint32_t len)
 {
-    for (uint32_t *q = (uint32_t *)(void *)(b + 12), *e = (uint32_t *)(void *)(b + len - 32); q < e; q++) {
-        uint32_t x = *q, m = 0;
-        if (x == 0xE3A0202Au) {
+    uint32_t mn = 0, *mp = 0, *e = (uint32_t *)(void *)(b + (len & ~3u));
+    pool_b = b; pool_n = 0; lock_at = NOFN;
+    for (uint32_t *q = (uint32_t *)(void *)b; (q = (uint32_t *)hit(q, e, K9)) < e; q++) {
+        uint32_t x = *q, o = (uint32_t)((uint8_t *)q - b), m = 0;
+        if (x == 0x04100010u) { if (pool_n < POOLS) pool_at[pool_n] = o; pool_n++; }
+        else if (x == 0x0200002Bu) { mp = q; mn++; }                          // SDK 2-4: MPU region 1, 4 MB
+        else if (x == 0xE3C00B02u) { if (lock_at == NOFN && o >= 8 && o + 16 <= len && q[-2] == 0xE59F100Cu && q[-1] == 0xE1D100B0u && q[1] == 0xE1C100B0u && q[2] == 0xE12FFF1Eu && q[3] == 0x04000204u) lock_at = o - 8; }
+        else if (o < 12 || o + 32 >= len) { }
+        else if (x == 0xE3A0202Au) {                                          // SDK 5, ARM (T292)
             for (int k = -3; k <= 3; k++) m |= (q[k] == 0xE3A00001u) | (q[k] == 0xE3A01402u) << 1;
             if (m == 3) { *q = 0xE3A0202Eu; p->found |= NP_REG1; }
-        } else if ((x & 0xFFFF) == 0x222A || x >> 16 == 0x222A) {
+        } else {                                                             // SDK 5, Thumb
             uint16_t *w = (uint16_t *)(void *)q + ((x & 0xFFFF) != 0x222A);
             if (w[-1] == 0x0621 && w[-2] == 0x2001 && (w[1] & 0xF800) == 0xF000) { w[0] = 0x222E; p->found |= NP_REG1; }
         }
     }
+    if (mn == 1) *mp = 0x0200002Fu;
 }
 // T282: SDK 2-4, ARM: "lsr r0, r1, #8; orr r0, #B7000000h; lsl r1, r1, #24; bl command; control register" in the function that starts a DMA page (one of 7 frames in 574 games):
 // the engine takes this place. The DMA start before it, the interrupt handler and the end functions stay the game's own.
 static __attribute__((section(".twl.text"), noinline)) bool arm_irq(ndspatch_t *p, uint8_t *b, uint32_t len, uint32_t rd, uint32_t ps)
 {
     uint32_t o, q, e, t = 0;
-    reg1(p, b, len);
     if (rd == NOFN || ps == NOFN || p->eng9_words != 10) return false;
     for (o = ps; o < ps + 0x60; o += 4) if (A9W(o) == 0xE1A00421u && A9W(o + 4) == 0xE38004B7u && A9W(o + 8) == 0xE1A01C01u && (A9W(o + 12) >> 24) == 0xEB) { t = (A9W(o + 24) & 0x0FF00FFFu) == 0x05800000u ? o + 28 : (A9W(o + 28) & 0x0FF00FFFu) == 0x05800000u ? o + 32 : 0; break; }    // up to the start of the command
     e = fn_end(b, len, rd);
@@ -538,12 +597,13 @@ static __attribute__((section(".twl.text"), noinline)) bool arm_irq(ndspatch_t *
     p->pio_at = p->a9_ram + rd; p->dma_at = p->a9_ram + ps; p->found |= NP_PIO | NP_DMA | NP_CIRQ;
     return true;
 }
-void nds_patch(ndspatch_t *p)
+__attribute__((section(".twl.text"), noinline)) void nds_patch(ndspatch_t *p)
 {
-    mpu_const(p->a9, p->a9_len);
+    { extern unsigned long rep_info; uint32_t *m = nds_modparams(p->a9, p->a9_len & ~3u); rep_info = m ? m[6] : 0; }      // T302: the SDK version for a report
     uint8_t *b = p->a9;
     uint32_t len = p->a9_len & ~3u, at[2] = { NOFN, NOFN }, dma = NOFN, de = 0;
     p->found = 0;
+    scan9(p, b, p->a9_len);
     each_fn(p, b, len, 0x04100010u, sort9, at);
     if (at[1] != NOFN)                                   // the function that decides about DMA calls the page start
         for (uint32_t o = at[1] > 0x4000 ? at[1] - 0x4000 : 0; o + 4 <= len && o < at[1] + 0x4000; o += 4) {
@@ -572,6 +632,7 @@ void nds_patch(ndspatch_t *p)
     if (!(p->found & NP_ID7)) thumb_card(p, b, len, false);
     if (spi7(p, b, len) == 7 || t_spi7(p, b, len) == 7) p->found |= NP_SPI;
     if (idle7(p, b, len)) p->found |= NP_IDLE;
+    if (full7(p, b, len)) p->found |= NP_FULL;
     // The start code looks for a mirror of the RAM 4 MB lower; none (16 MB open): "8 MB developer console". Say 4 MB.
     for (uint32_t o = 0; o + 64 <= len && o < 0x1000; o += 4)
         if (A9W(o) == 0xE2423501u)                                           // sub r3, r2, #400000h
@@ -587,6 +648,24 @@ uint32_t *nds_modparams(uint8_t *b, uint32_t len)
     return 0;
 }
 // Backward LZ: footer at the end of the packed module: {length to the start of the packed part | header length << 24, extra size}.
+COLD_ARM static bool unlz(const uint8_t *s, const uint8_t *stop, uint8_t *d)                 // backwards, from the end of the program to its unpacked part
+{
+    const uint8_t *top = d;
+    while (s > stop) {
+        uint32_t f = (uint32_t)*--s << 24;
+        for (uint32_t k = 8; k && s > stop; k--, f <<= 1) {
+            if (!(f & 0x80000000u)) { *--d = *--s; continue; }
+            if (s < stop + 2) return false;
+            uint32_t v = (uint32_t)s[-1] << 8 | s[-2], n = (v >> 12) + 3, o = (v & 0xFFF) + 3;
+            s -= 2;
+            if (d < stop + n || d - 1 + o >= top) return false;
+            const uint8_t *r = d + o;
+            if (n & 1) *--d = *--r;
+            for (n >>= 1; n; n--) { uint32_t x = *--r; *--d = (uint8_t)x; x = *--r; *--d = (uint8_t)x; }
+        }
+    }
+    return true;
+}
 bool nds_unpack9(uint8_t *b, uint32_t *len, uint32_t room, uint32_t ram)
 {
     uint32_t *m = nds_modparams(b, *len & ~3u);
@@ -595,19 +674,7 @@ bool nds_unpack9(uint8_t *b, uint32_t *len, uint32_t room, uint32_t ram)
     if (m[5] <= ram || end > *len || end < 8) return false;
     uint32_t foot = A9W((end - 8) & ~3u), inc = A9W((end - 4) & ~3u), hl = foot >> 24, cl = foot & 0xFFFFFFu;
     if (hl < 8 || cl > end || cl < hl || end + inc > room) return false;
-    uint32_t src = end - hl, stop = end - cl, dst = end + inc, top = dst;
-    while (src > stop) {
-        uint32_t f = b[--src];
-        for (uint32_t k = 0; k < 8 && src > stop; k++, f <<= 1) {
-            if (f & 0x80) {
-                if (src < stop + 2) return false;
-                src -= 2;
-                uint32_t v = b[src] | (uint32_t)b[src + 1] << 8, n = (v >> 12) + 3, d = (v & 0xFFF) + 3;
-                if (dst < stop + n || dst - 1 + d >= top) return false;
-                while (n--) { dst--; b[dst] = b[dst + d]; }
-            } else b[--dst] = b[--src];
-        }
-    }
+    if (!unlz(b + end - hl, b + end - cl, b + end + inc)) return false;
     m[5] = 0;                                                                // the game's start code: nothing to unpack
     if (end + inc > *len) *len = end + inc;
     return true;

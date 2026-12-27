@@ -45,18 +45,19 @@ extern char __sp_irq[];
 // then starts boot.nds (OpenDSi). This allows tests without hands.
 // The restart goes through ARM7 (I2C), so it needs a live ARM7 and IRQs.
 #define AUTO_REBOOT_S 10
+__attribute__((noinline, section(".late9"))) static void ar_begin(void), ar_end(void), stack_log(uint32_t, const char *);
 static void crash_auto_reboot(void)
 {
     setCPSR(getCPSR() & ~0x80u);
     REG_IME = 1;
-    if (tm_sd_ok)
-        CRASHLOG("AUTO_REBOOT", "after_s=%d", AUTO_REBOOT_S);
+    ar_begin();
     for (int s = AUTO_REBOOT_S; s > 0; s--) {
         printf("\x1b[22;0HRestart in %2d s.       ", s);
         for (int f = 0; f < 60; f++)
             swiWaitForVBlank();
     }
     printf("\x1b[22;0HRestart now.          ");
+    ar_end();
     { extern void ui_restart_self(void); ui_restart_self(); }
     systemReboot();
     while (1)
@@ -218,7 +219,7 @@ static void arm9_exception_body(void)
                  (unsigned long)r[9], (unsigned long)r[10], (unsigned long)r[11],
                  (unsigned long)r[12], (unsigned long)r[13], (unsigned long)r[14],
                  (unsigned long)r[15], (unsigned long)cpsr, (unsigned long)spsr);
-        CRASHLOG("STACK", "cpu=ARM9 sp=%08lx words=%s", (unsigned long)r[13], stack);
+        stack_log(r[13], stack);
         {   // translated code: the code at the fault, and the stub a 'bl' just before it called
             char w[200];
             dump_words((fault_pc - 16) & ~3u, 8, w, sizeof(w));
@@ -354,7 +355,7 @@ static void watchdog_tick(void)
     if (crash_wd_pause && crash_main_beat == wd_last_beat && ++wd_pause_ticks < 30 * WD_HZ) {
         wd_same_count = 0;      // a known blocking call: allowed for up to 30 s
     } else if (crash_main_beat == wd_last_beat) {
-        wd_same_count++;
+        wd_same_count = card_works() ? 0 : wd_same_count + 1;
         // Escalation: the hang could not be reported (SD busy or another
         // CPU mode) and it lasts 12 s more. Reboot now, without file I/O.
         if (wd_reported_hang && wd_same_count >= WD_HANG_TICKS + 12 * WD_HZ) {
@@ -364,6 +365,7 @@ static void watchdog_tick(void)
         }
         if (wd_same_count >= WD_HANG_TICKS && !wd_reported_hang) {
             wd_reported_hang = true;
+            main_waits();                         // T299: does not come back when it can write the black box
             uint32_t spsr = read_spsr_irq();
             uint32_t mode = spsr & 0x1F;
             // BIOS IRQ frame at the IRQ stack top: {r0-r3, r12, lr}.
@@ -455,7 +457,7 @@ void hang_report(uint32_t *saved, uint32_t sp)
 
 void crash_init(void)
 {
-    setExceptionHandler(arm9_exception_handler);
+    setExceptionHandler(arm9_exception_handler); main_thr_set();
     odsi_mbox_t *m = ODSI_MBOX;
     memset(m, 0, sizeof(*m));
     m->magic = ODSI_MBOX_MAGIC;

@@ -125,14 +125,28 @@ static void clean9(void)
 // The DS BIOS jumps to the address in 027FFD9Ch when the program on this CPU crashes (undefined instruction, access to a forbidden address). It has put its control register,
 // the program status, r12 and the address below that word. The registers go into the note (card.h); the ARM7 writes it to the card and restarts the console.
 #define VEC9 0x027FFD9Cu
+static __attribute__((noinline)) void box_send(uint32_t mark)                            // the words above the stack pointer that are addresses in the game program; then the ARM7 may read
+{
+    const uint32_t *s = (const uint32_t *)(uintptr_t)(BOX->sp & ~3u); uint32_t n = 0;
+    if ((BOX->sp >> 24) - 1 < 2) for (uint32_t i = 0; i < 160 && n < 24 && (uint32_t)(uintptr_t)(s + i) < 0x027FF000; i++) if (s[i] - 0x01FF8000 < 0x408000) BOX->stack[n++] = s[i];
+    BOX->mark9 = mark;
+    for (uint32_t a = (uint32_t)(uintptr_t)&BOX->mark9, e = a + 256; a < e; a += 32) dc_clean(a);
+    drain();
+}
+static __attribute__((noinline)) void note9(void)                                        // T302: blank screens for 20 s: what the hardware and the program do (one time, in the picture interrupt)
+{
+    uint32_t c, x, y, a = R32(0x04000000), d = R32(0x04001000), m = R16(0x0400006C), n = R16(0x0400106C); volatile uint32_t *r = BOX->r;
+    __asm__ volatile("mrs %0, cpsr\n orr %1, %0, #0x1F\n msr cpsr_c, %1\n mov %1, sp\n mov %2, lr\n msr cpsr_c, %0" : "=&r"(c), "=&r"(x), "=&r"(y));
+    BOX->sp = x; BOX->lr = y;
+    r[0] = (a >> 7 & 0x3F) | (a >> 16 & 3) << 6 | (d >> 7 & 0x3F) << 8 | (d >> 16 & 3) << 14 | ((m >> 14) << 5 | (m & 31)) << 16 | ((n >> 14) << 5 | (n & 31)) << 24;
+    r[1] = R32(0x04000210); r[2] = R32(0x04000214) | R32(0x04000208) << 31; r[3] = R32(0x040001A4); r[4] = R16(0x040001A0) | (uint32_t)R16(0x04000204) << 16;
+    r[5] = R16(0x040000BA) | (uint32_t)R16(0x040000C6) << 16; r[6] = R16(0x040000D2) | (uint32_t)R16(0x040000DE) << 16; r[7] = R16(0x04000184);
+    box_send(BOX_WHITE);
+}
 __attribute__((used)) void crash9_c(void)
 {
     for (uint32_t i = 0; i < 4; i++) BOX->bios[i] = R32(VEC9 - 16 + i * 4);
-    const uint32_t *s = (const uint32_t *)(uintptr_t)(BOX->sp & ~3u); uint32_t n = 0;
-    if ((BOX->sp >> 24) - 1 < 2) for (uint32_t i = 0; i < 160 && n < 24 && (uint32_t)(uintptr_t)(s + i) < 0x027FF000; i++) if (s[i] - 0x01FF8000 < 0x408000) BOX->stack[n++] = s[i];
-    BOX->mark9 = BOX_MAGIC;
-    for (uint32_t a = (uint32_t)(uintptr_t)&BOX->mark9, e = a + 256; a < e; a += 32) dc_clean(a);
-    drain();
+    box_send(BOX_MAGIC);
     for (;;) { dc_inval((uint32_t)(uintptr_t)&SH->shot); if (SH->shot == 3) clean9(); }
 }
 __attribute__((naked, used)) void crash9(void)
@@ -156,7 +170,14 @@ static inline void rg3_set(uint32_t v) { __asm__ volatile("mcr p15, 0, %0, c6, c
 static inline uint32_t ap(void) { uint32_t v; __asm__ volatile("mrc p15, 0, %0, c5, c0, 2" : "=r"(v)); return v; }
 static inline void ap_set(uint32_t v) { __asm__ volatile("mcr p15, 0, %0, c5, c0, 2" :: "r"(v)); }
 static void win_end(void) { ap_set((ap() & ~0xF000u) | (old_ap & 0xF000u)); rg3_set(old_r3); }
-static inline void win_off(void) { if (rg3() == WIN) win_end(); }
+#define WASTE 2000u
+static uint32_t waste;                                                               // useless faults since the last direct read of data
+uint32_t susp;                                                                       // 1: an interrupt has opened the block for its time
+static inline void win_off(void) { susp = 0; if (rg3() == WIN) win_end(); }
+// Interrupts in a hold run without the block: 13 us for each register access is more than an interrupt in each line has (Call of Duty 4). A running direct read keeps it (Pokemon Dash).
+uint32_t irq_lr;                                                                     // where the BIOS goes on after the interrupt
+__attribute__((used)) uint32_t irq_in(uint32_t lr) { if (susp) { irq_lr = lr; return 1; } if (C.direct || C.dma || C.left || waste < WASTE) return 0; win_end(); susp = 1; irq_lr = lr; return 1; }
+__attribute__((used)) void irq_out(void) { if (susp) { susp = 0; if (R16(0x04000204) & 0x800) return; rg3_set(WIN); ap_set(old_ap & ~0xF000u); } }
 static void vec9_set(void) { if (R32(VEC9) != (uint32_t)(uintptr_t)trap9) { R32(VEC9) = (uint32_t)(uintptr_t)trap9; dc_clean(VEC9); drain(); } }
 __attribute__((used)) void lock(void)                                                // in place of the SDK function: "the bus to the ARM9"
 {
@@ -240,6 +261,7 @@ static void start(void)
     uint32_t s = C.ctl >> 24 & 7, a = (uint32_t)C.cmd[1] << 24 | (uint32_t)C.cmd[2] << 16 | (uint32_t)C.cmd[3] << 8 | C.cmd[4];
     C.ctl &= 0x7F7FFFFFu; C.left = !s ? 0 : s == 7 ? 4 : 0x100u << s; C.kind = C.cmd[0];
     C.direct = 1; C.miss = 0; C.irq = C.other = 0;
+    if (C.kind == 0xB7) waste = 0;
     if (C.kind == 0xB7) { if (a < 0x8000) a = 0x8000 + (a & 0x1FF); C.at = a & ~3u; uint32_t *d = cdma(); if (d && C.left >= 512 && !(C.at & 0x1FF)) { uint32_t n = C.left; C.dma = 1; C.left = 0; if (n == 512) { dma_page(d, C.at); return; } to_dma(d, C.at, n); } else page(C.at & ~0x1FFu, cbuf); }
     if (!C.left && R16(0x040001A0) & 0x4000) card_irq();
 }
@@ -247,7 +269,8 @@ static void oth(void)                                                           
 {
     // Zoo Hospital holds the bus while it waits: 1,277 faults per picture with a limit of 400. A direct read starts right after the bus is taken (Bowser's Inside Story: no thread switch before it).
     if (C.dma && C.direct) return;                                                  // Pokemon Dash: a read by DMA goes on in interrupts, with the game's own work between the pages: up to its end
-    if ((fr9[16] & 0x1F) == 0x12 ? ++C.irq > 400 : ++C.other > (C.direct || C.dma ? 400u : C.miss < 8 ? 16u : 0u)) { C.off = 1; if (!C.direct && C.miss < 8) C.miss++; }
+    if (!(C.direct || C.dma || C.left)) waste++;
+    if ((fr9[16] & 0x1F) == 0x12 ? ++C.irq > 400 : ++C.other > (C.direct || C.dma || C.left ? 400u : C.miss < 8 && waste < WASTE ? 16u : 0u)) { C.off = 1; if (!C.direct && C.miss < 8) C.miss++; }
 }
 __attribute__((optimize("Os"), noinline)) static uint32_t rd(uint32_t a, uint32_t n)                                           // n: 1, 2, 4 bytes; a aligned
 {
@@ -368,7 +391,7 @@ __attribute__((used)) void irq9_c(const uint32_t *bios)                         
     if (due) R32(0x04000210) |= ND_IRQ;                                              // a game can write the whole mask
     static uint32_t blank;                                                           // both screens off, white, black or without any layer
     if (!empty(0x04000000) || !empty(0x04001000)) blank = 0;
-    else if (++blank == (SH->test == 906 ? 500u : 1200u) && !BOX->mark9) { BOX->mark9 = BOX_WHITE; BOX->bios[0] = R32(0x04000000); BOX->bios[1] = R32(0x04001000); dc_clean((uint32_t)(uintptr_t)&BOX->mark9); dc_clean((uint32_t)(uintptr_t)&BOX->bios[1]); drain(); }
+    else if (++blank == (SH->test == 906 ? 500u : 1200u) && !BOX->mark9) note9();
     if (SH->test == 904 && SH->vbl9 == 300) __asm__ volatile(".word 0xE7F000F0");       // tests: a crash, a freeze
     if (SH->test == 906 && SH->vbl9 > 200) { R32(0x04000000) = 0; R32(0x04001000) = 0; }
     if (SH->test == 905 && SH->vbl9 == 200) for (;;) { }
@@ -408,7 +431,9 @@ __attribute__((used)) void irq9_c(const uint32_t *bios)                         
     SH->p0[0] = 2; dc_clean((uint32_t)(uintptr_t)&SH->p0[0]); drain();              // and on with the game: the ARM7 can be in an interrupt handler that waits for it
     done = 1;
 }
-__asm__(".arm\nirq9: mov r1, #0x04000000\n ldr r0, [r1, #0x214]\n tst r0, #0x10000000\n bne 3f\n4: tst r0, #1\n beq 2f\n push {r4, lr}\n add r0, sp, #8\n bl irq9_c\n pop {r4, lr}\n2: ldr r0, 1f\n ldr pc, [r0]\n3: push {r4, lr}\n bl pend9\n pop {r4, lr}\n cmp r0, #1\n bxlo lr\n mov r1, #0x04000000\n ldreq r0, [r1, #0x214]\n beq 4b\n mov r2, r0\n add r12, r1, #0x210\n mov r1, #0x80000\n push {lr}\n bx r2\n1: .word old9\n");
+// Bit 20 of IF = "card pulled out": a game that listens to it stops for ever; the slot has nothing to do with this game (eng7.c does the same on its side).
+__asm__(".arm\nout9: bl irq_out\n ldr r1, 6f\n ldr pc, [r1]\n6: .word irq_lr\n7: .word out9\n8: mov r0, lr\n push {r4, lr}\n bl irq_in\n pop {r4, lr}\n cmp r0, #0\n ldrne lr, 7b\n b 5f\n"
+        "irq9: mrc p15, 0, r0, c6, c3, 0\n ldr r1, 9f\n sub r0, r0, #0x04000000\n ldr r1, [r1]\n cmp r0, #0x29\n cmpne r1, #1\n beq 8b\n5: mov r1, #0x04000000\n ldr r0, [r1, #0x214]\n tst r0, #0x10000000\n tsteq r0, #0x100000\n bne 3f\n4: tst r0, #1\n beq 2f\n push {r4, lr}\n add r0, sp, #8\n bl irq9_c\n pop {r4, lr}\n2: ldr r0, 1f\n ldr pc, [r0]\n3: tst r0, #0x100000\n beq 10f\n mov r0, #0x100000\n str r0, [r1, #0x214]\n ldr r0, [r1, #0x214]\n ldr r2, [r1, #0x210]\n tst r2, r0\n bxeq lr\n tst r0, #0x10000000\n beq 4b\n10: push {r4, lr}\n bl pend9\n pop {r4, lr}\n cmp r0, #1\n bxlo lr\n mov r1, #0x04000000\n ldreq r0, [r1, #0x214]\n beq 4b\n mov r2, r0\n add r12, r1, #0x210\n mov r1, #0x80000\n push {lr}\n bx r2\n1: .word old9\n9: .word susp\n");
 static void hook9(void)
 {
     uint32_t v;

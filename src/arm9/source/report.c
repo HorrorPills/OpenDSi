@@ -109,9 +109,10 @@ COLD static size_t words(char *o, size_t at, size_t n, const char *key, const ch
         u32 w = strtoul(p, &e, 16);
         if (e != p + 8) break;
         p = e;
-        if (texty(w) || (code && (w - 0x01000000 >= 0x8000 && w - 0x02000000 >= (nds ? 0x400000u : 0x100000u) && w - 0x03000000 >= 0x40000))) w = 0;
+        if (texty(w) || (code && (w - 0x01000000 >= 0x8000 && w - 0x02000000 >= (nds ? 0x400000u : 0x200000u) && w - 0x03000000 >= 0x40000 && w - 0x037F8000 >= 0x18000))) w = 0;
         k += (size_t)snprintf(b + k, sizeof(b) - k, "%s%08lx", k ? " " : "", (unsigned long)w);
     }
+    asm volatile("nop\n nop");                         // the size of this code stays (addresses behind it)
     b[k] = 0;
     return put(o, at, n, key, b);
 }

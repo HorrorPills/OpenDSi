@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "report.h"
 #include "nds_patch.h"
 #include "../../common/odsi_shared.h"
 #include "crash.h"
@@ -523,12 +524,14 @@ static void card_rec_file(void)
 }
 // T253: the note about a crash or a freeze of the game (card.h cardbox_t).
 #define BOX_FILE "/OpenDSi/logs/NDSBOX.BIN"
-__attribute__((noinline, section(".latez"))) static void card_box(const char *path, uint32_t found)
+#define TWS(s) ({ static const char x_[] __attribute__((section(".twl.rodata"))) = s; (const char *)x_; })
+__attribute__((used, naked, noinline, target("thumb"), section(".latez"))) static void box_pad(void) { asm(".space 844"); }      // card_box and nds_box_read went to the cold area: the code behind stays
+__attribute__((noinline, section(".twl.text"))) static void card_box(const char *path, uint32_t found)
 {
     extern void ui_restart_block(uint16_t *b); void nds_box_read(void);
     *(uint32_t *)CARD_BOOT = 0; ui_restart_block((uint16_t *)CARD_BOOT);
     nds_box_read();                                                    // a note that nobody has read yet
-    memset(BOX, 0, 512); BOX->magic = BOX_MAGIC; BOX->state = 1; BOX->found = found;
+    memset(BOX, 0, 512); BOX->magic = BOX_MAGIC; BOX->state = 1; BOX->found = found; BOX->free7[8] = (uint32_t)rep_info;
     snprintf(BOX->ver, sizeof BOX->ver, "%s", ODSI_VERSION);
     tm_fs_busy = true;
     FILE *f = fopen(BOX_FILE, "rb+");
@@ -542,7 +545,7 @@ __attribute__((noinline, section(".latez"))) static void card_box(const char *pa
     tm_fs_busy = false;
 }
 // At the start of OpenDSi: a note of the last DS game becomes lines of CRASH.LOG as after a crash of a GBA game (report.c reads them).
-__attribute__((noinline, section(".latez"))) void nds_box_read(void)
+__attribute__((noinline, section(".twl.text"))) void nds_box_read(void)
 {
     static cardbox_t b; static char p[512]; FILE *f = fopen(BOX_FILE, "rb+");
     if (!f) return;
@@ -552,10 +555,16 @@ __attribute__((noinline, section(".latez"))) void nds_box_read(void)
         CRASHLOG("CONTEXT", "build=- ver=%s rom=%s", b.ver, p);
         if (b.kind >= BOX_STILL) CRASHLOG("HANG", "cpu=ARM9 pc=%08lx stage=%s ran=%lu vbl9=%lu req=%lu cur=%lu errs=%lu info=%08lx", (unsigned long)b.pc, b.kind == BOX_CARD ? "ds_card" : b.kind == BOX_BLANK ? "ds_blank" : "ds_game", s, (unsigned long)b.vbl9, (unsigned long)b.req, (unsigned long)b.cur, (unsigned long)b.errs, (unsigned long)b.found);
         else CRASHLOG("EXCEPTION", "cpu=%s kind=DS_GAME pc=%08lx stage=ds_game ran=%lu vbl9=%lu req=%lu cur=%lu errs=%lu info=%08lx", regs ? "ARM9" : "ARM7", (unsigned long)b.pc, s, (unsigned long)b.vbl9, (unsigned long)b.req, (unsigned long)b.cur, (unsigned long)b.errs, (unsigned long)b.found);
+        if (!regs) {                                                       // T302, order: tools_night/p302.py
+            const uint32_t v[16] = { b.free7[8], r[0], r[1], r[2], r[3], r[4], r[5], r[6], b.ie7, b.free7[0], b.free7[1], (r[7] & 0xFFFF) | b.free7[3] << 16, b.free7[2], b.sp, b.lr, b.req << 16 | (b.cur & 0xFFFF) };
+            char w[16 * 13 + 1]; int n = 0;
+            for (int i = 0; i < 16; i++) n += i == 13 ? snprintf(w + n, 14, TWS(" sp=%08lx"), (unsigned long)v[i]) : i == 14 ? snprintf(w + n, 14, TWS(" lr=%08lx"), (unsigned long)v[i]) : snprintf(w + n, 14, TWS(" r%d=%08lx"), i, (unsigned long)v[i]);
+            CRASHLOG(TWS("REGS"), TWS("cpu=STATE%s"), w);
+        }
         if (regs) CRASHLOG("REGS", "cpu=ARM9 r0=%08lx r1=%08lx r2=%08lx r3=%08lx r4=%08lx r5=%08lx r6=%08lx r7=%08lx r8=%08lx r9=%08lx r10=%08lx r11=%08lx r12=%08lx sp=%08lx lr=%08lx r15=%08lx cpsr=%08lx",
             (unsigned long)r[0], (unsigned long)r[1], (unsigned long)r[2], (unsigned long)r[3], (unsigned long)r[4], (unsigned long)r[5], (unsigned long)r[6], (unsigned long)r[7], (unsigned long)r[8], (unsigned long)r[9],
             (unsigned long)r[10], (unsigned long)r[11], (unsigned long)q[2], (unsigned long)b.sp, (unsigned long)b.lr, (unsigned long)q[3], (unsigned long)q[1]);
-        if (regs) {
+        if (regs || b.kind == BOX_BLANK) {
             char w[24 * 9 + 1]; int n = 0; w[0] = 0;
             for (int i = 0; i < 24; i++) n += snprintf(w + n, sizeof(w) - (size_t)n, "%08lx ", (unsigned long)b.stack[i]);
             CRASHLOG("STACK", "cpu=ARM9 words=%s", w);
@@ -567,7 +576,7 @@ __attribute__((noinline, section(".latez"))) void nds_box_read(void)
 static bool card_enc;                                                  // the ROM's secure area is encrypted: the ARM7 engine decrypts it at the start (secure())
 static bool card_stage(FILE *f, const char *path, uint32_t fsize, const ndsinfo_t *h, nds_result_t *r)
 {
-    extern const uint32_t nds_eng9[], nds_eng9_end[], nds_raw9[], nds_raw9_end[]; extern const uint8_t nds_blob9[], nds_blob7[], nds_blob9b[]; extern const uint32_t nds_blob9b_size; extern const uint32_t nds_blob9_size, nds_blob7_size;
+    extern const uint32_t nds_eng9[], nds_eng9_end[], nds_raw9[], nds_raw9_end[]; extern const uint8_t nds_blob9[], nds_blob7[], nds_blob9b[], nds_blob7b[]; extern const uint32_t nds_blob9b_size, nds_blob7b_size; extern const uint32_t nds_blob9_size, nds_blob7_size;
     uint32_t t0 = tm_ms(), n9 = (h->arm9_size + 3) & ~3u, room = CARD_ROOM + 32;
     uint8_t *a9 = (uint8_t *)CARD_S9;
     if (h->arm7_size > CARD_HDR - CARD_S7) { fail(r, "card", "arm7_too_large"); return false; }
@@ -598,8 +607,8 @@ static bool card_stage(FILE *f, const char *path, uint32_t fsize, const ndsinfo_
         SH->k7 = s7; SH->k7_off = h->arm7_off; SH->k7_size = h->arm7_size; SH->kslots = (e - 0x02800000u + CARD_BLK - 1) / CARD_BLK;
     }
     if (card_enc) { SH->p2[0] = rd32(h->gamecode); SH->p2[1] = h->arm9_ram; }
-    memcpy((void *)CARD_ENG9, nds_blob9, nds_blob9_size); memcpy((void *)(CARD_ENG9 + nds_blob9_size), nds_blob9b, nds_blob9b_size); memcpy((void *)CARD_ENG7_LD, nds_blob7, nds_blob7_size);
-    if (nds_blob7_size > CARD_ENG7_N) { fail(r, "card", "arm7_engine_too_large"); return false; }
+    memcpy((void *)CARD_ENG9, nds_blob9, nds_blob9_size); memcpy((void *)(CARD_ENG9 + nds_blob9_size), nds_blob9b, nds_blob9b_size); memcpy((void *)CARD_ENG7_LD, nds_blob7, nds_blob7_size); memcpy((uint8_t *)CARD_ENG7_LD + nds_blob7_size, nds_blob7b, nds_blob7b_size);
+    if (nds_blob7_size + nds_blob7b_size > CARD_ENG7_N) { fail(r, "card", "arm7_engine_too_large"); return false; }
     BOOTLOG("NDS_ROM", "bytes=%lu pieces=%lu first=%lu ms=%lu", (unsigned long)fsize, (unsigned long)SH->rom_exts, (unsigned long)SH->rom[0].disk, (unsigned long)(tm_ms() - t0));
     return true;
 }

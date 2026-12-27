@@ -4528,6 +4528,7 @@ FM_FN static bool fm_osok(void) { return os_iw && T_S0 - 0x03000000u < 0x8000 &&
 // loads from the memory of now, conditional results unknown. Only a guess: a wrong one aborts once and gets its thunk.
 static u8 ev_gr[AMAX]; static u32 ev_start, ev_sh;
 static s8 rec_at[2 * AMAX + 2];
+typedef struct pre_s pre_t; extern pre_t *gba_pre; static u32 ev_w[2] __attribute__((section(".bzz,\"aw\",%nobits@"))), ev_poll __attribute__((section(".bzz,\"aw\",%nobits@"))); static bool ev_in __attribute__((section(".bzz,\"aw\",%nobits@")));   // T308
 static bool code_word(const gba_t *g, u32 a, u32 *v);
 FM_NW static u32 ev_rg(u32 pc, u32 rn)                       // region of the access at pc (unknown: the base at the entry)
 {
@@ -4620,6 +4621,32 @@ FM_FN static void ev_run(gba_t *g, u32 nr)
         }
         if (ok && al) { r[rd] = v; kn |= 1u << rd; } else kn &= ~(1u << rd);
     }
+}
+// T308: ev_run, and its result for the list on the card (ev_in: the other way, a block from the list): 3 bits for each access, in order
+// (r13: only the first one), bits 0-56; bit 59: scan left a polling loop to the interpreter by the value of a register (pre_regs).
+__attribute__((noinline, long_call, section(".latez"), target("thumb"), optimize("Os"))) static void ev_go(gba_t *g, u32 nr)
+{
+    #define EV_TO(c) (0x98654320u >> (4 * (c)) & 15)            // code -> region: 0 not known, EWRAM, IWRAM, I/O, palette (also OAM, SRAM), VRAM, ROM
+    #define EV_CO(r) ((r) < 8 ? 0x45432100u >> (4 * (r)) & 15 : (r) < 16 ? 0x04444476u >> (4 * ((r) - 8)) & 15 : 0)   // region -> code (T312)
+    if (!ev_in) { ev_run(g, nr); if (!gba_pre) return; }
+    u32 w0, w1, sh = 0; u8 last[16]; bool sp = false, in = ev_in;
+    if (in) { w0 = ev_w[0]; w1 = ev_w[1]; memset(ev_gr, 0xFF, nr); memset(last, 0, sizeof last); } else w0 = w1 = 0;
+    for (const rec_t *q = rec, *e = rec + nr; q < e; q++) {
+        u32 k = q->kind, rn, gr;
+        if (k != K_LDST && k != K_HALF && k != K_PUSH && k != K_POP && k != K_LDM && k != K_STM && k != K_AMULTI) continue;
+        rn = (q->op >> 16) & 15;
+        if (rn == 15) continue;
+        if (sh > 54 || (rn == 13 && sp)) { if (in) { ev_gr[q - rec] = last[rn]; continue; } if (sh > 54) break; continue; }
+        if (in) { gr = EV_TO((sh >= 30 ? w1 >> (sh - 30) : w0 >> sh) & 7); ev_gr[q - rec] = last[rn] = (u8)gr; }
+        else {
+            gr = ev_gr[q - rec]; if (gr == 0xFF) gr = g->r[rn] >> 24;
+            gr = EV_CO(gr);
+            if (sh >= 30) w1 |= gr << (sh - 30); else w0 |= gr << sh;
+        }
+        sh += 3; if (rn == 13) sp = true;
+    }
+    if (!in) { ev_w[0] = w0; ev_w[1] = w1 | (u32)(ev_poll == ev_start) << 27; }
+    ev_poll = 1;
 }
 FM_FN static int fm_pick(u32 pc, u32 rn, bool store)   // the region to translate for (-1: the stub)
 {
@@ -5506,7 +5533,7 @@ GBA_NWS(scan) static int scan(const gba_t *g, u32 start, bool thumb, bool rom, c
         if (k == K_B && !thumb && !gba_xlnoapoll && r->aux < r->pc && r->pc - r->aux <= 32
             && (s32)(r->aux - start) / 4 >= -src_pre
             && ((!aloop_has_work((const u32 *)src, (int)((s32)(r->aux - start) / 4), (int)i)
-                 && (gba_xlapollio || !aloop_reads_io(g, (const u32 *)src, start, src_pre, (int)((s32)(r->aux - start) / 4), (int)i)))
+                 && (gba_xlapollio || (!aloop_reads_io(g, (const u32 *)src, start, src_pre, (int)((s32)(r->aux - start) / 4), (int)i) && (ev_poll = start, true))))
                 || aloop_vbl((const u32 *)src, (int)((s32)(r->aux - start) / 4), (int)i))) {   // v110: polling loop; v115: of RAM only; T62: ARM VBlank wait
 #ifdef ODSI_DEV
             static int shownp; if (map && shownp++ < 20) TRAPLOG("XL_APOLL", "start=%08lx b=%08lx head=%08lx nr=%d", (unsigned long)start, (unsigned long)r->pc, (unsigned long)r->aux, nr);
@@ -5824,7 +5851,7 @@ GBA_NWS(xtranslate) __attribute__((long_call, noinline)) static bool xtranslate(
             target[rec_at[(rec[i].aux - start) >> ush]] = 1;
 
     ev_start = start; ev_sh = thumb ? 1 : 2;
-    ev_run(g, (u32)nr);                                       // T149
+    ev_go(g, (u32)nr);                                        // T149, T308
     // 8 words of slack: after an overflow, fix-ups still patch cb[cn] (one
     // word past the last one written). At the end of ITCM that is no memory
     // (data abort, found with melonDS + GDB).
@@ -8431,7 +8458,7 @@ GBA_NWTAIL __attribute__((noinline)) static u32 xl_has(u32 key)
 // new blocks in one frame (0.35 ms each: 30-70 ms, a third of the time of the slow seconds). With the list the blocks are made in
 // the idle time before the VBlank, soon after the start. Only a cache: a block made from the list is the block the game would get
 // (ROM never changes); the regions of the registers at its entry are hints for the memory paths, as at a first translation.
-typedef struct { u32 k, r0, r1; } pre_t;                 // key; r0-r14: address region, 4 bits each (15: no pointer); r1 bits 28-31: ROM timing
+struct pre_s { u32 k, r0, r1; };                 // key; r0, r1: regions of the accesses (ev_go, T308); r1 bits 28-31: ROM timing
 pre_t *gba_pre; u32 gba_pre_n, gba_pre_restart;                           // NULL: off
 static u16 *pre_h; static u32 pre_i, pre_made, pre_away, pre_fail;
 // T180: RAM code too (overlays in IWRAM: up to 60 blocks, 100,000-200,000 cycles each, in the frame of a scene change): records of
@@ -8465,9 +8492,7 @@ PRE_FN bool jita_pre_add(u32 k, u32 r0, u32 r1)          // false: known, no ROM
 }
 PRE_FN static void pre_note(gba_t *g, u32 key, const ablock_t *b)
 {
-    u32 w[2] = { 0, 0 };
-    for (u32 i = 0; i < 15; i++) { u32 a = g->r[i] >> 24; w[i >> 3] |= (a - 2 < 12 ? a : 15) << (4 * (i & 7)); }
-    w[1] = (w[1] & 0x0FFFFFFF) | pre_sig(g) << 28;
+    u32 w[2] = { ev_w[0], (ev_w[1] & 0x0FFFFFFF) | pre_sig(g) << 28 };       // T308
     if (!b->nsrc) { jita_pre_add(key, w[0], w[1]); return; }
     u32 nw = (b->nsrc + ((key & 2) ? 2 : 0) + 3) / 4, *m = b->src + nw + 3;
     if ((key >> 24) - 2 > 1 || nw > 256 || gba_prm_n + 4 + nw > GBA_PRM_MAX || (!(key & 1) && (m[0] | m[1]))) return;   // m: patched immediates (v142)
@@ -8477,12 +8502,10 @@ PRE_FN static void pre_note(gba_t *g, u32 key, const ablock_t *b)
     memcpy(o + 4, b->src, nw * 4);
     gba_prm_n += 4 + nw;
 }
-PRE_FN static void pre_regs(gba_t *g, u32 r0, u32 r1)
+PRE_FN static void pre_regs(gba_t *g, u32 r0, u32 r1)     // T308: the regions of the accesses (ev_go); the registers: nothing known, or (bit 59) a flag in RAM for scan
 {
-    for (u32 i = 0; i < 15; i++) {
-        u32 a = ((i < 8 ? r0 : r1) >> (4 * (i & 7))) & 15;
-        g->r[i] = a == 15 ? 0xFF000000u : a == 4 ? 0x04000000u : a << 24 | 0x100;
-    }
+    ev_w[0] = r0; ev_w[1] = r1; ev_in = true;
+    for (u32 i = 0; i < 15; i++) g->r[i] = r1 >> 27 & 1 ? 0x03000100u : 0xFF000000u;
 }
 PRE_FN static bool pre_make(gba_t *g, u32 key, ablock_t *set, ablock_t *b, u32 r0, u32 r1)
 {
@@ -8493,7 +8516,7 @@ PRE_FN static bool pre_make(gba_t *g, u32 key, ablock_t *set, ablock_t *b, u32 r
     b->key = key;
     g->phase = GBA_PH_TRANSL;
     bool ok = (tier_hits < tier_late && gba_xltier && tier_base && xtr(g, key, b, 1)) || xtr(g, key, b, false);
-    g->phase = ph;
+    g->phase = ph; ev_in = false;
     memcpy(g->r, r, sizeof r);
     if (ok && b->code) pre_made++;
     else { memset(b, 0, sizeof(*b)); pre_fail++; ok = false; }   // the game's own first entry decides
@@ -8531,7 +8554,7 @@ static __attribute__((long_call, noinline, section(".latez"))) ablock_t *pre_pla
     for (u32 i = 0; i < 2; i++) if (o[i].key == k) return o[i].code || o[i].bad ? NULL : &o[i];
     return !o[0].code ? &o[0] : !o[1].code ? &o[1] : NULL;
 }
-__asm__(".section .late9x,\"ax\",%progbits\n .space 32\n .previous");   // T263: the functions behind keep their address
+__asm__(".section .late9x,\"ax\",%progbits\n .space 96\n .previous");   // T263, T308: the functions behind keep their address
 PRE_FN bool jita_pre_step(gba_t *g, u32 left)              // left: lines of time
 {
     if (gba_pre_restart) gba_pre_restart = pre_i = prm_i = 0;
