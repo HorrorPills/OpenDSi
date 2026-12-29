@@ -1,4 +1,4 @@
-@ OpenDSi hang reporter entry. Clean-room code.
+@ OpenDSi hang reporter entry. Own code.
 @ The watchdog IRQ writes this address into the BIOS IRQ frame. When the IRQ
 @ returns, the CPU arrives here in the mode and state of the hung code, with
 @ R0-R12, SP, and LR of the hung code. We store them and call C.

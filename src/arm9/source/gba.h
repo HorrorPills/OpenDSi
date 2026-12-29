@@ -1,4 +1,4 @@
-// OpenDSi GBA module. Clean-room code.
+// OpenDSi GBA module. Own code.
 #ifndef ODSI_GBA_H
 #define ODSI_GBA_H
 

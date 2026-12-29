@@ -1,4 +1,4 @@
-OpenDSi uses the parts below. Their authors own them. OpenDSi itself is clean-room code.
+OpenDSi uses the parts below. Their authors own them. All other code is part of OpenDSi.
 Nintendo, Nintendo DS, Nintendo DSi and Game Boy Advance are trademarks of Nintendo. OpenDSi has no connection with Nintendo.
 
 ====================================================================================================

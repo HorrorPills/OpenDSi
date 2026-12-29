@@ -1,4 +1,4 @@
-// OpenDSi .nds loader. Clean-room code.
+// OpenDSi .nds loader. Own code.
 #ifndef ODSI_NDS_LOADER_H
 #define ODSI_NDS_LOADER_H
 

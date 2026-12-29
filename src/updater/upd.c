@@ -1,4 +1,4 @@
-// OpenDSi updater module (upd.h). Clean-room code. HTTP/1.1: RFC 9110, 9112.
+// OpenDSi updater module (upd.h). Own code. HTTP/1.1: RFC 9110, 9112.
 #include <string.h>
 #include "bearssl.h"
 #include "upd.h"

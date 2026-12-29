@@ -1,4 +1,4 @@
-// OpenDSi: DS card games from the SD card: memory plan and mailbox of the two card engines. Clean-room code (GBATEK, TMIO notes of the BlocksDS SDK header).
+// OpenDSi: DS card games from the SD card: memory plan and mailbox of the two card engines. Own code (GBATEK, TMIO notes of the BlocksDS SDK header).
 // All addresses are above the 4 MB that a DS game knows. ARM7: no cache. ARM9: through the cache (MPU region 1), so each side has its own 32-byte lines.
 #ifndef CARD_H
 #define CARD_H

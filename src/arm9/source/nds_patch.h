@@ -1,4 +1,4 @@
-// OpenDSi: DS card games from the SD card: finds and replaces the card functions of a game. Clean-room code.
+// OpenDSi: DS card games from the SD card: finds and replaces the card functions of a game. Own code.
 #ifndef NDS_PATCH_H
 #define NDS_PATCH_H
 #include <stdint.h>

@@ -1,5 +1,5 @@
 // OpenDSi GBA block translator: ARM and Thumb code -> ARM9 code.
-// Clean-room code.
+// Own code.
 //
 // Why: the interpreter needs about 115 ARM9 cycles per GBA instruction. GBA
 // ARM code maps almost 1:1 to ARM9 code, and each Thumb instruction is an

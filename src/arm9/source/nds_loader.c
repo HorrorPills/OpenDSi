@@ -1,4 +1,4 @@
-// OpenDSi .nds loader. Clean-room code.
+// OpenDSi .nds loader. Own code.
 // Sources of facts: the public GBATEK hardware documentation.
 //
 // Flow: read header -> check -> classify -> stage binaries in a free RAM

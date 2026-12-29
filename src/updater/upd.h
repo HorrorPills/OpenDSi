@@ -1,4 +1,4 @@
-// OpenDSi updater module: a small HTTPS client and the check of a release. Clean-room code (TLS: BearSSL, third_party/bearssl).
+// OpenDSi updater module: a small HTTPS client and the check of a release. Own code (TLS: BearSSL, third_party/bearssl).
 // The module is not part of the program in memory: it lies in OpenDSi.nds (its file system), update.c loads it for the time of a check.
 //
 // A release has the file OpenDSi.upd: 8 bytes "ODSIUPD1", 256 bytes signature, 16 bytes version, 4 bytes size, then OpenDSi.nds.

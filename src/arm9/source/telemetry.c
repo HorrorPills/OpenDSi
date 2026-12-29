@@ -1,5 +1,5 @@
 #include <stdlib.h>
-// OpenDSi telemetry. Clean-room code.
+// OpenDSi telemetry. Own code.
 #include <nds.h>
 #include <stdarg.h>
 #include <stdio.h>

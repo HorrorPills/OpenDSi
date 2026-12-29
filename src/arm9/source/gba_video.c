@@ -1,4 +1,4 @@
-// OpenDSi: GBA picture on the DS 2D engine (top screen). Clean-room code.
+// OpenDSi: GBA picture on the DS 2D engine (top screen). Own code.
 //
 // The DS engine A is a superset of the GBA picture unit: same tile and map
 // formats, palette layout, OAM format, and the same register offsets for BG

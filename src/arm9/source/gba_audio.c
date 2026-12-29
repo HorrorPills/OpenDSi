@@ -1,4 +1,4 @@
-// OpenDSi: GBA Direct Sound -> DS sound channels. Clean-room code.
+// OpenDSi: GBA Direct Sound -> DS sound channels. Own code.
 //
 // The core calls gbaa_run() for the bytes the GBA plays from FIFO A / B. They go into two looped ring buffers in main RAM that the
 // ARM7 plays on DS channels 0 / 1. T199: each stream has its own rate (the GBA can use two timers), volume and side; changes

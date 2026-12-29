@@ -1,4 +1,4 @@
-// OpenDSi telemetry. Clean-room code.
+// OpenDSi telemetry. Own code.
 // Line format (all logs):  T=<ms> <TAG> key=value key=value ...
 #ifndef ODSI_TELEMETRY_H
 #define ODSI_TELEMETRY_H

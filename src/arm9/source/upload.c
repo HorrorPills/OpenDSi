@@ -1,4 +1,4 @@
-// OpenDSi upload mode: the web server. Clean-room code (HTTP/1.1: RFC 9110, 9112).
+// OpenDSi upload mode: the web server. Own code (HTTP/1.1: RFC 9110, 9112).
 //
 // GET /                      the page (gzip, everything in one file: no internet needed)
 // GET /check?name=N&size=B   may this file come? {"dir":..,"exists":0/1,"free":B} or {"error":..}

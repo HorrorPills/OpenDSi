@@ -1,4 +1,4 @@
-// OpenDSi: GBA Direct Sound -> DS sound channels. Clean-room code.
+// OpenDSi: GBA Direct Sound -> DS sound channels. Own code.
 #ifndef ODSI_GBA_AUDIO_H
 #define ODSI_GBA_AUDIO_H
 

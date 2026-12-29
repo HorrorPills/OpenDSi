@@ -1,5 +1,5 @@
 // OpenDSi: GBA PSG channels 1-4 -> DS sound channel settings. Pure logic, also
-// built on the Mac (src/tools/psgtest). Clean-room, from GBATEK "GBA Sound
+// built on the Mac (src/tools/psgtest). Written from GBATEK "GBA Sound
 // Channel 1-4" and "GBA Sound Control Registers".
 #ifndef ODSI_PSG_H
 #define ODSI_PSG_H

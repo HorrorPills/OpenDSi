@@ -1,4 +1,4 @@
-// OpenDSi - shared ARM9/ARM7 definitions. Clean-room code.
+// OpenDSi - shared ARM9/ARM7 definitions. Own code.
 #ifndef ODSI_SHARED_H
 #define ODSI_SHARED_H
 

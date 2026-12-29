@@ -1,4 +1,4 @@
-// OpenDSi main program and console UI. Clean-room code.
+// OpenDSi main program and console UI. Own code.
 // UI rules: plain text, dark background, no animation, ASD-STE100 labels.
 #include <nds.h>
 #include <fat.h>

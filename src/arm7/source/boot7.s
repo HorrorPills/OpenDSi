@@ -1,4 +1,4 @@
-@ OpenDSi ARM7 boot stub. Clean-room code.
+@ OpenDSi ARM7 boot stub. Own code.
 @ Position independent. ARM7 copies it to VRAM (0x06000000) and calls it.
 @ r0 = mailbox address (odsi_mbox_t). Offsets match odsi_shared.h.
     .syntax unified

@@ -1,4 +1,4 @@
-@ OpenDSi card engine, ARM7 side: entry points. Clean-room code.
+@ OpenDSi card engine, ARM7 side: entry points. Own code.
     .syntax unified
     .arm
     .section .text.0, "ax"

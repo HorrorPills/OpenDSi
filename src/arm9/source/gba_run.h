@@ -1,4 +1,4 @@
-// OpenDSi GBA runner on the DSi. Clean-room code.
+// OpenDSi GBA runner on the DSi. Own code.
 #ifndef ODSI_GBA_RUN_H
 #define ODSI_GBA_RUN_H
 

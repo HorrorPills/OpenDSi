@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenDSi Mac-side debug link. Clean-room code.
+"""OpenDSi Mac-side debug link. Own code.
 
 The DSi dials this Mac (see /OpenDSi/host.cfg on the SD card). This tool
 listens, waits for the DSi, runs the commands, and prints mirrored logs.

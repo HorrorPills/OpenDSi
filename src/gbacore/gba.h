@@ -1,4 +1,4 @@
-// OpenDSi GBA core: shared definitions. Clean-room code.
+// OpenDSi GBA core: shared definitions. Own code.
 // Source of facts: public GBATEK documentation (CPU, memory map, I/O map).
 #ifndef ODSI_GBA_CORE_H
 #define ODSI_GBA_CORE_H

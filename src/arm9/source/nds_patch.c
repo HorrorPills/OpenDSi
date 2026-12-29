@@ -1,4 +1,4 @@
-// OpenDSi: DS card games from the SD card: finds and replaces the card functions of a game. Clean-room code: made from GBATEK
+// OpenDSi: DS card games from the SD card: finds and replaces the card functions of a game. Made from GBATEK
 // (card registers, command B7h / B8h) and from an analysis of the games' own code; no code from other loaders.
 // The functions are found by what they do (registers and command bytes in their code), never by the title.
 #include "nds_patch.h"

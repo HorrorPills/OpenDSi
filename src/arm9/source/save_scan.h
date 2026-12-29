@@ -1,4 +1,4 @@
-// Save-type and clock-library tag scan of one ROM block (clean-room).
+// Save-type and clock-library tag scan of one ROM block (own code).
 // Included by gba.c and by the Mac test src/tools/tests/savescan_test.c.
 // Every tag ends in "_V": save_us finds each '_' a word at a time (T187: the
 // memchr of the C library takes one byte at a time), then the name before "_V"

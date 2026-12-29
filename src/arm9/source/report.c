@@ -1,4 +1,4 @@
-// OpenDSi problem reports. Clean-room code. After a crash or a freeze of OpenDSi, CRASH.LOG on the card has the details. If the player said yes,
+// OpenDSi problem reports. Own code. After a crash or a freeze of OpenDSi, CRASH.LOG on the card has the details. If the player said yes,
 // the next start makes a short text from them and update.c sends it to our relay. In the text: the OpenDSi version, the kind of the problem, the
 // place in the program, processor registers, and the code, revision and 12-letter title from the header of the game.
 // Not in it: file names, the console, Wi-Fi data, saves. A register or stack word that could be a piece of a text is sent as 0.

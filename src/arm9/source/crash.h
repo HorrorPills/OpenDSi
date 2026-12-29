@@ -1,4 +1,4 @@
-// OpenDSi crash handler and watchdog. Clean-room code.
+// OpenDSi crash handler and watchdog. Own code.
 #ifndef ODSI_CRASH_H
 #define ODSI_CRASH_H
 

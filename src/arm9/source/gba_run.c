@@ -1,5 +1,5 @@
-// OpenDSi GBA runner on the DSi. Clean-room code.
-// Runs the clean-room GBA core (interpreter) for N frames. Shows frames on
+// OpenDSi GBA runner on the DSi. Own code.
+// Runs the GBA core (interpreter) for N frames. Shows frames on
 // the top screen, logs progress to TRAP.LOG, and keeps the watchdog and the
 // Wi-Fi link alive. This is a diagnostic run, not full-speed play.
 #include <fat.h>

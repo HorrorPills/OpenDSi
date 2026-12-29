@@ -36,11 +36,12 @@ To leave a game, hold **L + R + START + SELECT**.
 - **Your games by Wi-Fi.** Open Upload on the DSi to add, rename, delete and back up games and saves in your browser. The SD card stays in the console.
 - **Nothing to patch.** OpenDSi has its own GBA BIOS functions and prepares DS games in memory. You need no BIOS file, and your game files do not change.
 
-Written from public hardware documents, without code from other loaders or emulators.
+Written from public hardware documents. No code is copied from other loaders or emulators.
 
 More: [architecture](docs/dev/ARCHITECTURE.md) · [hardware facts](docs/dev/HARDWARE.md) · [user interface](docs/dev/UI.md) · [changes](CHANGELOG.md)
 
 Found a problem? [Open an issue](https://github.com/HorrorPills/OpenDSi/issues/new/choose). Do not add game files.
+Crash reports are off until you turn them on: [what a report has](https://horrorpills.github.io/OpenDSi/manual.html#reports).
 
 ## Build it yourself
 
@@ -56,6 +57,8 @@ cd src && make                     # makes OpenDSi.nds
 
 Hardware facts: [GBATEK](https://problemkaputt.de/gbatek.htm) by Martin Korth. The SD card, file system and Wi-Fi drivers come from
 [BlocksDS](https://blocksds.skylyrac.net/). The font is [Nunito](src/tools/ui_assets/Nunito-OFL.txt).
+
+The code is written with AI (mainly Claude). HorrorPills leads the project and tests it on a real DSi.
 
 Copyright (C) 2026 HorrorPills and the OpenDSi contributors. OpenDSi is free software under the
 [GNU General Public License, version 3](LICENSE). There is no warranty. Parts from other projects keep their own licenses:

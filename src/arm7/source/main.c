@@ -1,4 +1,4 @@
-// OpenDSi ARM7 core. Clean-room code.
+// OpenDSi ARM7 core. Own code.
 // Jobs: input, RTC, Wi-Fi (DSWiFi), heartbeat, crash record, boot handoff.
 #include <nds.h>
 #include <dswifi7.h>

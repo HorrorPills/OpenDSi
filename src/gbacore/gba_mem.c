@@ -1,4 +1,4 @@
-// OpenDSi GBA core: memory bus, I/O, DMA, timers, video timing. Clean-room.
+// OpenDSi GBA core: memory bus, I/O, DMA, timers, video timing. Own code.
 #include <stdlib.h>
 #include <string.h>
 #include "gba.h"

@@ -1,4 +1,4 @@
-// OpenDSi GBA core: memory and instruction timing. Clean-room, from GBATEK
+// OpenDSi GBA core: memory and instruction timing. Written from GBATEK
 // ("GBA Memory Map: Waitstates", "GBA System Control: WAITCNT", "ARM CPU
 // Instruction Cycle Times").
 //

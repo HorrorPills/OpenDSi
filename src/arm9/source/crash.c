@@ -1,4 +1,4 @@
-// OpenDSi crash handler and watchdog. Clean-room code.
+// OpenDSi crash handler and watchdog. Own code.
 //
 // ARM9 exceptions: libnds enterException() saves R0-R15 in
 // exceptionRegisters[]. The ARM9 BIOS saves the crash-time CPSR (our "SPSR")

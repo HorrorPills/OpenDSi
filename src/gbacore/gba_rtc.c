@@ -1,5 +1,5 @@
 // OpenDSi GBA core: cartridge real-time clock (Seiko S-3511A on the 4-bit
-// cartridge port at 0x080000C4-C9). Clean-room code from the public GBATEK
+// cartridge port at 0x080000C4-C9). Written from the public GBATEK
 // chapters "GBA Cart I/O Port (GPIO)", "GBA Cart Real-Time Clock (RTC)" and
 // "DS Real-Time Clock (RTC)" (serial protocol; same chip family).
 //

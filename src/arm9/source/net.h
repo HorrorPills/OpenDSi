@@ -1,4 +1,4 @@
-// OpenDSi Wi-Fi debug link. Clean-room code.
+// OpenDSi Wi-Fi debug link. Own code.
 #ifndef ODSI_NET_H
 #define ODSI_NET_H
 

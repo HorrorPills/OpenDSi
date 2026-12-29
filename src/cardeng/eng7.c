@@ -1,4 +1,4 @@
-// OpenDSi card engine, ARM7 side: reads the ROM file from the SD card for the ARM9, and plays the save chip (SPI EEPROM / FRAM / flash). Clean-room code.
+// OpenDSi card engine, ARM7 side: reads the ROM file from the SD card for the ARM9, and plays the save chip (SPI EEPROM / FRAM / flash). Own code.
 #include "card.h"
 int step(void); void irq7(void); void crash7(void); static void leave(void); static uint32_t leaving; uint32_t old7;
 #define R16(a) (*(volatile uint16_t *)(a))

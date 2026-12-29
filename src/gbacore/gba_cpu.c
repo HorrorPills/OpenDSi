@@ -1,4 +1,4 @@
-// OpenDSi GBA core: ARM7TDMI interpreter (ARMv4T, ARM + Thumb). Clean-room.
+// OpenDSi GBA core: ARM7TDMI interpreter (ARMv4T, ARM + Thumb). Own code.
 // Instruction encodings from the public GBATEK "ARM CPU Reference".
 #include <stdio.h>
 #include <string.h>

@@ -1,4 +1,4 @@
-@ OpenDSi: DS card games: the page call, ARM9 side. Clean-room code. The engine itself (cardeng/eng9.c) is at 02F90000h, above the 4 MB of a DS game.
+@ OpenDSi: DS card games: the page call, ARM9 side. Own code. The engine itself (cardeng/eng9.c) is at 02F90000h, above the 4 MB of a DS game.
 @ Position independent. nds_patch.c puts it into the body of the game's own (then unused) card DMA function.
 @ r0 = ROM address of a page (a multiple of 512), r1 = destination (word aligned; any memory the CPU can write). Changes r0-r3 only.
     .syntax unified

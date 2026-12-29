@@ -1,4 +1,4 @@
-// OpenDSi updater, the part in the program. Clean-room code. The HTTPS client and the check of the signature are a module (updater/): it lies in
+// OpenDSi updater, the part in the program. Own code. The HTTPS client and the check of the signature are a module (updater/): it lies in
 // the file system of OpenDSi.nds and is in memory only while it works. So a start and a game lose no time and no memory.
 // Install: /OpenDSi/update.part gets the new program and its signature is checked from the card. Then the old file becomes /OpenDSi/old.nds, the new
 // one takes its name, and the console restarts. The new version deletes old.nds at its first check: until then a user can still start it.

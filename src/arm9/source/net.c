@@ -1,4 +1,4 @@
-// OpenDSi Wi-Fi debug link. Clean-room code.
+// OpenDSi Wi-Fi debug link. Own code.
 //
 // The DSi dials the Mac (host.cfg). The Mac tool sends one command per line.
 // Commands: PING, LS, GET, PUT, RM, RUN, CRASH, SCREEN, REBOOT, BYE.

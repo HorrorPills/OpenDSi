@@ -1,4 +1,4 @@
-// OpenDSi GBA core: HLE BIOS. Clean-room code. No BIOS dump is used.
+// OpenDSi GBA core: HLE BIOS. Own code. No BIOS dump is used.
 // Function behavior from the public GBATEK "BIOS Functions" chapter.
 #include <string.h>
 #include "gba.h"

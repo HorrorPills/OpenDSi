@@ -1,6 +1,6 @@
-// OpenDSi GBA module. Clean-room code.
+// OpenDSi GBA module. Own code.
 // Stage 1 (this file): header check, save-type scan, memory plan.
-// Stage 2 (gba_run.c + ../gbacore): run the clean-room core.
+// Stage 2 (gba_run.c + ../gbacore): run the GBA core.
 #include <nds.h>
 #include <stdio.h>
 #include <stdlib.h>

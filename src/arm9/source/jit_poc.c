@@ -1,6 +1,6 @@
 // Development tool: built only with make DEV=1 (ODSI_DEV).
 #ifdef ODSI_DEV
-// OpenDSi: native-execution feasibility test (JIT_POC). Clean-room code.
+// OpenDSi: native-execution feasibility test (JIT_POC). Own code.
 // Translates a small GBA Thumb loop into ARM9 code and runs it natively.
 // GBA r0-r7 live in host r4-r11; GBA NZCV live in the host CPSR (the ARM9
 // computes the same flags as the ARM7TDMI). IWRAM loads/stores use an

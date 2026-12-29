@@ -9,7 +9,7 @@ Target: Nintendo DSi and DSi XL (ARM9 133 MHz, ARM7 33 MHz, 16 MB RAM).
 | Loader, GBA core and translator, DS card engine, user interface, crash handler, watchdog, developer link | OpenDSi |
 | SD card driver (changed), file system, interrupts, Wi-Fi driver (DSWiFi, changed, + lwIP), start code, ndstool | [BlocksDS](https://blocksds.skylyrac.net/) |
 
-OpenDSi is written from public hardware documents (GBATEK, ARM manuals). It has no code from other loaders or emulators.
+OpenDSi is written from public hardware documents (GBATEK, ARM manuals). No code is copied from other loaders or emulators.
 There are no rules for single games: functions are found by what they do, never by the title.
 
 ## 2. System Map
@@ -110,7 +110,7 @@ open -> header (0x96, complement) -> save tag scan -> memory plan (translator fi
      -> per GBA frame: picture -> DS 2D engine, sound -> DS channels, buttons, .sav, frame lock
 ```
 
-### 6.1 Core (src/gbacore, clean-room, from GBATEK)
+### 6.1 Core (src/gbacore, from GBATEK)
 
 | Part | Design |
 |---|---|

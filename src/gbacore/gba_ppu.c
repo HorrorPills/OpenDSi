@@ -1,4 +1,4 @@
-// OpenDSi GBA core: frame renderer for diagnostics. Clean-room code.
+// OpenDSi GBA core: frame renderer for diagnostics. Own code.
 // Renders one full frame from the current VRAM/PAL/OAM/I-O state (no
 // per-scanline effects). Modes 0-5, text + affine BGs, normal + affine OBJ,
 // priorities, BLDY brightness fades. Host builds (gbaprobe) also do windows
