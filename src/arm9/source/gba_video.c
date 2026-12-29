@@ -72,6 +72,7 @@ static inline void pc_sample(void)
     else if (pc - 0x03000000u < 0x10000u) { gbav_pc_other++; gbav_pc_nw[(pc - 0x03000000u) >> 8]++; }
     else if ((pc >> 24) == 2) { gbav_pc_main++; if (pc - 0x02000000u < GBAV_MR_N * 256u) gbav_pc_mr[(pc - 0x02000000u) >> 8]++; }
     else gbav_pc_other++;
+    __asm__ volatile("b 1f\n .space 26\n1:");       // T375: the code behind keeps its address
 }
 static void vcount_irq(void);
 static void vblank_irq(void);
@@ -256,17 +257,18 @@ static inline u16 io16(const gba_t *g, u32 o) { return *(const u16 *)&g->io[o]; 
 static inline s32 io28(const gba_t *g, u32 o) { return (s32)(*(const u32 *)&g->io[o] << 4) >> 4; }
 
 // LNTEST{
-// GBA window edges: X2 > 240 or X1 > X2 means X2 = 240 (Y: 160). Then moved
-// into the centered area; an empty window stays empty (0, 0).
-static u16 win_edge(u16 v, u32 lim, u32 d)
+// GBA window edges moved into the centered area (T375: win_map, xlate.c, the exact rule).
+extern u16 win_map(u32 v, u32 reg) __attribute__((long_call));
+// for callers in the same memory: only these registers change
+static inline __attribute__((always_inline)) u32 win_map_n(u32 v, u32 reg)
 {
-    u32 a = v >> 8, b = v & 0xFF;
-    if (b > lim || a > b) b = lim;
-    if (a >= b) return 0;
-    return (u16)((a + d) << 8 | (b + d));
+    register u32 a __asm__("r0") = v, b __asm__("r1") = reg;
+    __asm__("bl win_map" : "+r"(a), "+r"(b) : : "r2", "r3", "lr", "cc");
+    return a;
 }
-static u16 win_h(u16 v) { return win_edge(v, 240, DX); }
-static u16 win_v(u16 v) { return win_edge(v, 160, DY); }
+static u16 win_h(u16 v) { return win_map(v, 0x40); }
+static u16 win_v(u16 v) { return win_map(v, 0x44); }
+__attribute__((used, noinline, naked, section(".nwtail2"), target("arm"))) static void win_fill2(void) { __asm__(".space 44"); }
 // LNTEST}
 
 // Black bars above and below the picture (lines 0-15 and 176-191): master
@@ -400,8 +402,11 @@ static void vblank_apply(void)
 // Restart the per-line DMA for the next DS frame (every DS VBlank: the
 // source walks through the table and must start again at row 1).
 #define LN_PAD ".rept 18\n nop\n .endr"           // 0x24 bytes (Thumb): see ln_rearm
-__attribute__((noinline, long_call, section(".late9x"), target("thumb"), optimize("Os"))) static void ln_rearm_cd(void)
+static void mw_vbl(void) __attribute__((long_call));
+__attribute__((used, naked, noinline, section(".late9x"), target("thumb"))) static void rearm_room(void) { __asm__(".space 236"); }   // T378: the place of ln_rearm_cd: the code behind it stays
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) static void ln_rearm_cd(void)
 {
+    if (ln_sh_c & 8) mw_vbl();                                // T378
     if (ln_sh_c & 4) {                                        // T153 group P: palette entries per line, DMA0
         u32 k = ln_tp_n[ln_shown]; const u16 *t = ln_tp[ln_shown]; vu16 *d = (vu16 *)0x05000000 + ln_tp_lo[ln_shown];
         for (u32 i = 0; i < k; i++) d[i] = t[i];
@@ -601,7 +606,7 @@ static void ln_rows_old(u16 *cur, const u32 *e, u32 n, u32 mode, bool win, const
                         v = (kk & 2) ? (u16)((u32)x >> 16) : (u16)x;
                     }
                 } else if (o < 0x48) {                        // window edges (or the border mask)
-                    if (win) v = o < 0x44 ? win_h(cur[o >> 1]) : win_v(cur[o >> 1]);
+                    if (win) v = (u16)win_map_n(cur[o >> 1], o);
                     else v = o == 0x40 ? DX << 8 | (240 + DX) : o == 0x44 ? DY << 8 | (160 + DY) : 0;
                 } else if (o == 0x48) v = win ? cur[o >> 1] : 0x003F;
                 else if (o == 0x4A) v = win ? cur[o >> 1] : 0;
@@ -624,9 +629,7 @@ __attribute__((section(".nwtail2"), noinline, target("arm"), optimize("Os"))) st
     if (o < 0x40) return cur[o >> 1];                         // affine parameters (reference points: below)
     if (o < 0x48) {                                           // window edges (or the border mask)
         if (win) {                                            // T221: win_edge in place (was a call to Thumb code in main RAM)
-            u32 v = cur[o >> 1], a = v >> 8, b = v & 0xFF, lim = o < 0x44 ? 240 : 160, d = o < 0x44 ? DX : DY;
-            if (b > lim || a > b) b = lim;
-            return a >= b ? 0 : (u16)((a + d) << 8 | (b + d));
+            return (u16)win_map_n(cur[o >> 1], o);       // T375
         }
         return o == 0x40 ? DX << 8 | (240 + DX) : o == 0x44 ? DY << 8 | (160 + DY) : 0;
     }
@@ -647,6 +650,7 @@ __attribute__((noinline, long_call, section(".linepad"), target("arm"), optimize
 static u16 ln_dsdc(u32 c, u32 fr, u32 mode)
 {
     u32 m = c & 7;
+    if (mode > 2) return (u16)((fr & ~0x1480u) | (c & 0x1480));  // T377: a bitmap picture: sprites, layer 2, forced blank
     if (m > 2) {                                              // as before T77: frame mode and mask
         u32 fmm = mode == 1 ? 0x1780 : mode == 2 ? 0x1C80 : 0x1F80;
         return (u16)((fr & ~0x1F80u) | (c & fmm));
@@ -833,7 +837,7 @@ again:;
         }
         lm_u[0][0] |= got[0]; lm_u[0][1] |= got[1];
         if (!(++lm_k & 63)) { lm_u[1][0] = lm_u[0][0]; lm_u[1][1] = lm_u[0][1]; lm_u[0][0] = got[0]; lm_u[0][1] = got[1]; }
-        if (got[2] && mode < 3) { ln_runs(e, n, (u16)c0, (u16)st.dispcnt, mode, ln_td[ph]); ln_st_c = 2; }
+        if (got[2]) { ln_runs(e, n, (u16)c0, (u16)st.dispcnt, mode, ln_td[ph]); ln_st_c = 2; }
     }
 #ifdef ODSI_DEV
     if (lnbv) {
@@ -888,6 +892,7 @@ again:;
 __attribute__((noinline, long_call, section(".late9x"))) static void ln_build(gba_t *g, u16 dc, u32 mode)
 {
     lnq_ok[0] = lnq_ok[1] = 0;                                // T20: this builder writes the buffers too
+    __asm__ volatile("b 1f\n .space 18\n1:");       // T375: the code behind keeps its address
     u32 n = gba_lnlog_n;
     gba_lnlog_n = 0;
     ln_st_w[0] = ln_st_w[1] = 0;
@@ -975,7 +980,7 @@ __attribute__((noinline, long_call, section(".late9x"))) static void ln_build(gb
                         v = (kk & 2) ? (u16)((u32)x >> 16) : (u16)x;
                     }
                 } else if (o < 0x48) {                        // window edges (or the border mask)
-                    if (win) v = o < 0x44 ? win_h(cur[o >> 1]) : win_v(cur[o >> 1]);
+                    if (win) v = win_map(cur[o >> 1], o);
                     else v = o == 0x40 ? DX << 8 | (240 + DX) : o == 0x44 ? DY << 8 | (160 + DY) : 0;
                 } else if (o == 0x48) v = win ? cur[o >> 1] : 0x003F;
                 else if (o == 0x4A) v = win ? cur[o >> 1] : 0;
@@ -1028,6 +1033,7 @@ GBA_NWT3 __attribute__((optimize("O2"))) static void bm_copy(u32 *d, const u32 *
         } while (s < e);
         d += 64;
     } while (--h);
+    __asm__ volatile("b 1f\n .space 16\n1:");             // T388, T372: same size as before
 }
 // T157: the GBA shows nothing outside its bitmap (240x160, mode 5: 160x128); the DS bitmap is 256x256, so its other pixels must be 0
 // (ET: garbage beside a rotated picture). Once per bitmap mode: nothing else writes bank D during a game.
@@ -1036,7 +1042,49 @@ __attribute__((noinline, long_call, section(".late9x"), target("thumb"), optimiz
     u32 *d = (u32 *)BM_VRAM, st_w = w > 64 || h == 128 ? 128 : 64;
     for (u32 y = 0; y < 256; y++, d += st_w) for (u32 x = y < h ? w : 0; x < st_w; x++) d[x] = 0;
 }
-GBA_NWS(stage_bitmap_hw) static void stage_bitmap_hw(gba_t *g, u16 dc, u32 mode)
+// T372: mode 4 has two pages of 64 KB in bank D. The copy goes to the page that is not on the screen, BG2CNT follows with the sprites in the VBlank.
+// Modes 3 and 5 (16-bit, 128 KB): one page, as before. Cold code: the work is bm_copy.
+static u8 bm_half __attribute__((section(".twl.bss")));       // page of the newest copy
+u32 gbav_pgrows[5] __attribute__((section(".twl.bss")));     // T388: rows from the other page (gba_run.c page_band)
+// T384: h rows of n words (a multiple of 8) of 16-bit dots, 512 bytes per row in VRAM, bit 15 set.
+__attribute__((noinline, long_call, section(".twlz.text"), target("arm"), optimize("O2"))) static void bm_copy16(u32 *d, const u32 *s, u32 h, u32 n)
+{
+    u32 k = 0x80008000u;
+    do {
+        const u32 *e = s + n; u32 *t = d;
+        do {
+            __asm__ volatile("ldmia %0!, {r3, r4, r5, r6}\n\torr r3, r3, %2\n\torr r4, r4, %2\n\torr r5, r5, %2\n\torr r6, r6, %2\n\tstmia %1!, {r3, r4, r5, r6}\n\t"
+                             "ldmia %0!, {r3, r4, r5, r6}\n\torr r3, r3, %2\n\torr r4, r4, %2\n\torr r5, r5, %2\n\torr r6, r6, %2\n\tstmia %1!, {r3, r4, r5, r6}"
+                             : "+r"(s), "+r"(t) : "r"(k) : "r3", "r4", "r5", "r6", "memory");
+        } while (s < e);
+        d += 128;
+    } while (--h);
+}
+// T390: the page of bank D that is not on the screen, NULL when a picture waits for its VBlank. The same choice as bm_half below: without a waiting picture the IRQ does not change BG2CNT's page.
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) u8 *gbav_pg_hidden(void)
+{
+    if (st_ready || st_busy || gbav_soft) return NULL;
+    return (u8 *)BM_VRAM + ((*(vu16 *)0x0400000C >> 8 & 31) != 20 ? 0x10000 : 0);
+}
+// T391: MOSAIC bits 0-7 when BG2 of a bitmap mode has a mosaic that the copy makes (bitmap not moved, not scaled), else 0
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) u32 gbav_bm_mosaic(gba_t *g)
+{
+    if (!(io16(g, 0x0C) & 0x40) || io16(g, 0x20) != 0x100 || io16(g, 0x22) || io16(g, 0x24) || io16(g, 0x26) != 0x100) return 0;
+    if (io16(g, 0x28) | (io16(g, 0x2A) & 0xFFF) | io16(g, 0x2C) | (io16(g, 0x2E) & 0xFFF)) return 0;
+    return io16(g, 0x4C) & 0xFF;
+}
+// one row of w dots (1 or 2 bytes) of s, blocks of n dots, into mz_b
+static u32 mz_b[120] __attribute__((section(".twl.bss"), aligned(32)));
+__attribute__((noinline, long_call, section(".twlz.text"), target("arm"), optimize("O2"))) static void bm_mosrow(const u8 *s, u32 w, u32 bpp, u32 n)
+{
+    u8 *p = (u8 *)mz_b; u16 *q = (u16 *)mz_b;
+    for (u32 x = 0; x < w; x += n) {
+        u32 e = x + n < w ? x + n : w, i = x;
+        if (bpp == 1) { u8 v = s[x]; do p[i] = v; while (++i < e); }
+        else { u16 v = ((const u16 *)(const void *)s)[x] | 0x8000; do q[i] = v; while (++i < e); }
+    }
+}
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) static void stage_bitmap_hw(gba_t *g, u16 dc, u32 mode)
 {
     stage_tiles(g, dc, 2);
     bitmap_shown = false;
@@ -1045,31 +1093,34 @@ GBA_NWS(stage_bitmap_hw) static void stage_bitmap_hw(gba_t *g, u16 dc, u32 mode)
     u32 src = page ? 0xA000 : 0, bytes = (mode == 4 ? 240 * 160 : mode == 3 ? 240 * 160 * 2 : 160 * 128 * 2);
     u32 b0 = src >> 10, b1 = (src + bytes - 1) >> 10, hit = 0;
     for (u32 b = b0; b <= b1; b++) hit |= (bm_pend[b >> 5] >> (b & 31)) & 1;
-    u32 key = mode | page << 4;
-    if (bm_clr != mode) { bm_clr = (u8)mode; bm_outside(w * bpp / 4, h); }
+    u32 mz = gbav_bm_mosaic(g), key = mode | page << 4 | mz << 8;      // T391
+    if (bm_clr != mode) { bm_clr = (u8)mode; bm_outside(w * bpp / 4, h);
+        if (mode == 4) for (u32 i = 0; i < 0x4000; i++) if ((i & 63) >= 60 || i >= 160 * 64) ((vu32 *)(BM_VRAM + 0x10000))[i] = 0; }
     if (hit || key != bm_key) {
         for (u32 b = b0; b <= b1; b++) bm_pend[b >> 5] &= ~(1u << (b & 31));
         bm_key = key;
-        const u8 *s = g->vram + src;
-        vu32 *d = (vu32 *)BM_VRAM;
-        if (bpp == 1) bm_copy((u32 *)BM_VRAM, (const u32 *)(const void *)s, h, w / 4); else   // T118
-        for (u32 y = 0; y < h; y++, s += w * bpp, d += 256 * bpp / 4) {
-            const u32 *sw = (const u32 *)s;
-            u32 n = w * bpp / 4;
-            if (bpp == 1) for (u32 i = 0; i < n; i++) d[i] = sw[i];
-            else for (u32 i = 0; i < n; i++) d[i] = sw[i] | 0x80008000u;
+        bm_half = mode == 4 && (*(vu16 *)0x0400000C >> 8 & 31) != 20;     // st_busy is set: the shown page does not change now
+        for (u32 y = 0; y < h;) {                             // T388: runs of rows of one page
+            extern u8 gba_pg_buf[]; extern u32 gba_pg_sv[];   // T389: rows saved when the game left their page
+            extern u32 gba_pg_dv[];                           // T390: these are in the hidden page already
+            #define PGR(y) ((gba_pg_dv[(y) >> 5] >> ((y) & 31) & 1) ? 3 : (gba_pg_sv[(y) >> 5] >> ((y) & 31) & 1) ? 2 : gbav_pgrows[(y) >> 5] >> ((y) & 31) & 1)
+            u32 k = y, o = PGR(y);
+            while (++y < h && PGR(y) == o) ;
+            if (o == 3) continue;
+            const u32 *s = (const u32 *)(const void *)((o == 2 ? gba_pg_buf : g->vram + (page ^ o ? 0xA000 : 0)) + k * w * bpp);
+            if (mz) {                                         // T391
+                const u8 *b0 = (const u8 *)s - k * w * bpp; u32 v = (mz >> 4) + 1;
+                for (u32 z = k; z < y; z++) {
+                    u32 m = z % v; if (!m || z == k) bm_mosrow(b0 + (z - m) * w * bpp, w, bpp, (mz & 15) + 1);
+                    bm_copy((u32 *)(BM_VRAM + 0x10000 * bm_half) + 64 * bpp * z, mz_b, 1, w * bpp / 4);
+                }
+                continue;
+            }
+            if (bpp == 1) bm_copy((u32 *)(BM_VRAM + 0x10000 * bm_half) + 64 * k, s, y - k, w / 4);   // T118
+            else bm_copy16((u32 *)BM_VRAM + 128 * k, s, y - k, w / 2);
         }
     }
-    SR(0x0C, (mode == 4 ? BG_BMP8_256x256 : BG_BMP16_256x256) | BG_BMP_BASE(16) | (io16(g, 0x0C) & 0x43));   // BG2CNT: priority, mosaic
-    if (!(io16(g, 0x20) | io16(g, 0x22) | io16(g, 0x24) | io16(g, 0x26))) {
-        // A game that never set the BG2 matrix (write-only registers; zero
-        // in the core, 0100h after the BIOS on hardware): 1:1, as the
-        // software renderer draws bitmap modes (Attack on Voxelburg: a
-        // zero matrix gave one flat color).
-        SR(0x20, 0x100); SR(0x22, 0); SR(0x24, 0); SR(0x26, 0x100);
-        s32 x = io28(g, 0x28) - DX * 0x100, y = io28(g, 0x2C) - DY * 0x100;
-        SR(0x28, x); SR(0x2A, (u32)x >> 16); SR(0x2C, y); SR(0x2E, (u32)y >> 16);
-    }
+    SR(0x0C, (mode == 4 ? BG_BMP8_256x256 : BG_BMP16_256x256) | BG_BMP_BASE(16 + 4 * bm_half) | (io16(g, 0x0C) & (mz ? 0x03 : 0x43)));   // BG2CNT: priority, mosaic
     st.dispcnt = (st.dispcnt & ~7u & ~(0xBu << 8)) | 5;       // DS mode 5, BG2 only (BG0/1/3 off)
 }
 
@@ -1110,13 +1161,18 @@ __attribute__((noinline, long_call, section(".late9x"), target("thumb"), optimiz
 // Only when the columns would show something.
 // The visible sprites of st.oam to entries 6.. in their order (in place: down over the hidden ones, then up by 6), the rest hidden.
 // The affine values (the upper half of each second word) stay. Returns the number of visible ones; over 122: no change that shows.
-__attribute__((noinline, long_call, section(".latez"), target("arm"), optimize("O2"))) static u32 oam_room(u32 all)
+__attribute__((used, naked, noinline, section(".latez"), target("arm"))) static void oam_room0(void) { __asm__(".space 0x13c"); }
+__attribute__((noinline, long_call, section(".twlz.text"), target("arm"), optimize("O2"))) static u32 oam_room(u32 all)
 {
-    u32 *d = st.oam, n = 0;
+    u32 *d = st.oam, n = 0, l0 = 0x200, l1 = 0;
+    __asm__ volatile(".reloc ., R_ARM_NONE, oam_room0");      // keeps the section of the old place in the file
+    // T396: the last one kept: the same sprite again cannot be seen (a list never filled: 128 equal ones)
     for (const u32 *s = d, *e = d + 2 * all; s != e; s += 2) {
         u32 a = s[0], m = a & 0x300;
         if (m == 0x200) continue;                             // hidden
         if (m != 0x300 && ((a & 0xFF) - (160 + DY) <= 32 || ((a >> 16) & 0x1FF) - (240 + DX) <= 200)) continue;   // outside the picture (up to 64 x 64)
+        if (a == l0 && (u16)s[1] == l1) continue;
+        l0 = a; l1 = (u16)s[1];
         if (d != s) { d[0] = a; *(u16 *)&d[1] = (u16)s[1]; }
         d += 2; n++;
     }
@@ -1125,31 +1181,191 @@ __attribute__((noinline, long_call, section(".latez"), target("arm"), optimize("
     for (d = st.oam + 2 * n; d != st.oam;) { d -= 2; d[12] = d[0]; *(u16 *)&d[13] = (u16)d[1]; }
     return n;
 }
-__attribute__((noinline, long_call, section(".latez"), target("thumb"), optimize("Os"))) static void side_cover(gba_t *g, int pg)
+// T378: the changes inside the picture (gba_inpic.h) on the DS: the picture starts with the state of line 0 (sprites, tiles); the places are lines
+// where the VCount interrupt switches the HBlank interrupt on, as for the palette bands, and both lists are one here.
+#include "../../gbacore/gba_inpic.h"
+#define MW_PL 162                                           // T392 (80)
+typedef struct { u8 n, page, bg, line[MW_PL], band[MW_PL]; u16 a[MW_PL + 1], b[MW_PL + 1], s0, s1; u32 oam[256]; } mw_show;    // place 1..n: DS line, band, runs a..b - 1; s0..s1: tiles of line 0
+static mw_show mw_sh[2] MW_BSS;                               // staged / shown (index as the line tables)
+static u8 mw_ix[2] MW_BSS, mw_ent[6] MW_BSS; static u32 mw_used[4] MW_BSS;
+#define MW_BOT 0xFF
+MW_ARM static void mw_put(const mw_show *s, const mw_log *l, u32 a, u32 b)
+{
+    for (const mw_run *r = l->r + a, *e = l->r + b; r < e; r++) {
+        vu32 *d = r->vram == 2 ? (vu32 *)0x05000000 + r->to : !r->vram ? (vu32 *)0x07000000 + r->to : r->to < 0x4000 ? (vu32 *)(0x06000000 + (s->page == 1 ? 0x20000 : 0)) + r->to : (vu32 *)0x06400000 + (r->to - 0x4000);
+        const u32 *w = l->w + r->at;
+        for (u32 n = r->n; n; n--) *d++ = *w++;
+    }
+}
+static u8 mw_due MW_BSS;                                      // a place waits for its HBlank (edge_at)
+static u32 mw_line(const mw_show *s, u32 at) { return at == MW_BOT ? 159 + DY : at ? s->line[at] : DY - 1u; }
+MW_ARM static void mw_do(u32 at)
+{
+    if (!at) { REG_MASTER_BRIGHT = 0; return; }
+    if (at == MW_BOT) { REG_MASTER_BRIGHT = (u16)((2 << 14) | 16); return; }
+    const mw_show *s = &mw_sh[ln_shown];
+    mw_put(s, &gba_mw[mw_ix[ln_shown]], s->a[at], s->b[at]);
+    if (s->band[at]) { const band_t *b = &bd[ln_shown]; band_pal(b->pal[s->band[at]], b->m[s->band[at]]); }
+}
+// Place at is the next one. The line match interrupt comes only when the match begins, so not for the line after one that matched: neighbours go
+// from HBlank to HBlank. A place whose line has passed (the interrupt was late) is done at once, else all later ones would be lost.
+MW_ARM static void mw_arm(u32 at)
+{
+    const mw_show *s = &mw_sh[ln_shown];
+    for (;;) {
+        u32 line = REG_VCOUNT, hb = REG_DISPSTAT & 2, me = mw_line(s, at);
+        if (me < line || (me == line && hb)) {
+            vcount_bad++; mw_do(at); at = at == MW_BOT ? 0 : at < s->n ? at + 1 : MW_BOT;
+            if (at) continue;
+            mw_due = 0; vc_at = 0; REG_DISPSTAT = (u16)((REG_DISPSTAT & 0x002F) | (DY - 1) << 8); return;
+        }
+        vc_at = (u8)at;
+        if (me == line + (hb ? 1 : 0)) { mw_due = 1; REG_DISPSTAT |= 0x10; return; }     // the next HBlank is the one of this place
+        mw_due = 0; REG_DISPSTAT = (u16)((REG_DISPSTAT & 0x002F) | me << 8);
+        if (REG_VCOUNT < me) return;
+    }
+}
+MW_ARM static void mw_edge(void)                              // HBlank IRQ
+{
+    if (!(ln_sh_c & 8)) { edge_irq(); return; }
+    if (!mw_due) { REG_DISPSTAT &= (u16)~0x10; return; }
+    u32 at = vc_at, nx = at == MW_BOT ? 0 : at < mw_sh[ln_shown].n ? at + 1u : MW_BOT;
+    mw_do(at);
+    if (nx) mw_arm(nx); else { mw_due = 0; vc_at = 0; REG_DISPSTAT = (u16)((REG_DISPSTAT & 0x002F) | (DY - 1) << 8); }
+}
+MW_ARM static void mw_vc(void)                                // VCount IRQ
+{
+    if (!(ln_sh_c & 8)) { vcount_irq(); return; }
+    vcount_n++; mw_arm(vc_at);
+}
+MW_ARM static void mw_vbl(void)                               // VBlank: the picture starts (again) with the state of line 0
+{
+    const mw_show *s = &mw_sh[ln_shown]; mw_due = 0;
+    vu32 *d = (vu32 *)0x07000000;
+    for (u32 i = 0; i < 256; i++) d[i] = s->oam[i];
+    mw_put(s, &gba_mw[mw_ix[ln_shown]], s->s0, s->s1);
+}
+static inline void mw_conv(u32 *d, const u32 *s)              // as stage_tiles
+{
+    u32 a0 = s[0] & 0xFFFF, a1 = s[0] >> 16;
+    if ((a0 & 0x0C00) == 0x0C00) a0 = 0x0200;
+    d[0] = (a0 & 0xFF00) | ((a0 + DY) & 0xFF) | (((a1 & 0xFE00) | ((a1 + DX) & 0x1FF)) << 16); d[1] = s[1];
+}
+MW_CODE static bool mw_stage(gba_t *g, int pg)
+{
+    mw_log *l = gba_mw_end(g);
+    if (!l) return false;
+    if (gba_mw_new) { gba_mw_new = 0; mw_ix[0] = 0; mw_ix[1] = 1; irqSet(IRQ_VCOUNT, mw_vc); irqSet(IRQ_HBLANK, mw_edge); }   // the first list of this game
+    u32 n = l->n, sb = ln_stage, k = 0; bool tiles = (io16(g, 0) & 7) < 3 && pg >= 0; mw_show *s = &mw_sh[sb]; const band_t *b = &bd[sb];
+    s->s0 = (u16)n;
+    if (tiles) for (u32 i = 0; i < n; i++) if (l->r[i].vram == 1 && !gba_mw_add(l, 255, 1, l->r[i].to, l->r[i].n, gba_mw_start(l->r[i].to))) return false;
+    if (!gba_mw_pal0(l)) return false;                       // T392
+    s->s1 = (u16)l->n; s->page = (u8)pg; s->bg = 0;
+    mw_used[0] = mw_used[1] = mw_used[2] = mw_used[3] = 0;
+    for (u32 i = 0; i < l->n; i++) {
+        mw_run *r = &l->r[i]; u32 *w = l->w + r->at;
+        if (r->vram == 2) { if (!r->to) s->bg = 1; if (i >= n) for (u32 j = 0; j < r->n; j++) st.pal[r->to + j] = w[j]; continue; }
+        if (r->vram) {
+            if (!tiles) { r->n = 0; continue; }
+            if (i < n) continue;
+            u32 bl = r->to >> 8; vu32 *d = r->to < 0x4000 ? (vu32 *)(0x06000000 + (pg == 1 ? 0x20000 : 0)) + r->to : (vu32 *)(pg == 1 ? 0x06890000 : 0x06420000) + (r->to - 0x4000);
+            for (u32 j = 0; j < r->n; j++) d[j] = w[j];       // the page that is shown next: the tiles of line 0
+            vf_stale[pg][bl >> 5] |= 1u << (bl & 31);          // and the block again when this page is written the next time
+            continue;
+        }
+        for (u32 j = 0; j < r->n; j += 2) { u32 t = r->to + j; mw_conv(w + j, w + j); mw_conv(st.oam + t, gba_mw_s + t); mw_used[t >> 6] |= 1u << (t >> 1 & 31); }
+    }
+    for (u32 i = 0, j = 1; i < n || j <= b->n;) {             // the places: both lists in the order of the lines
+        u32 li = i < n ? l->r[i].line + DY : 999, lj = j <= b->n ? DY - 1u + b->line[j] : 999, at = li < lj ? li : lj;
+        if (at >= 159 + DY || k + 1 == MW_PL) break;
+        k++; s->line[k] = (u8)at; s->band[k] = 0; s->a[k] = (u16)i;
+        while (i < n && l->r[i].line + DY == at) i++;
+        s->b[k] = (u16)i;
+        if (lj == at) s->band[k] = (u8)j++;
+    }
+    s->n = (u8)k;
+    u8 t = mw_ix[sb]; mw_ix[sb] = gba_mw_w; gba_mw_w = t;
+    ln_st_c |= 8;
+    return true;
+}
+static inline __attribute__((always_inline)) bool mw_out(u32 a) { u32 m = a & 0x300; return m == 0x200 || (m != 0x300 && ((a & 0xFF) - (160 + DY) <= 32 || ((a >> 16) & 0x1FF) - (240 + DX) <= 200)); }      // T398: hidden or outside the picture, as in oam_room
+MW_CODE static bool mw_room(void)                             // six sprites for the black columns: hidden ones that do not change
+{
+    u32 k = 0;
+    for (u32 i = 0; i < 128 && k < 6; i++) if (mw_out(st.oam[2 * i]) && !(mw_used[i >> 5] >> (i & 31) & 1)) mw_ent[k++] = (u8)i;
+    return k == 6;
+}
+__attribute__((used, naked, noinline, section(".latez"), target("thumb"))) static void cover_room(void) { __asm__(".space 808"); }   // the place of side_cover and stage_end
+// T396: the rows of the side layer: the end of bank A (0x0603C000: no tile number reaches it). row 0: black, see-through, black; row 1 with white (forced blank)
+#define SB_ROWS ((vu32 *)0x0603C000)
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) static void side_layer(u32 row)
+{
+    vu32 *z = SB_ROWS;
+    if (z[0] != 0x00008000u || z[79] != 0x8000FFFFu) for (u32 i = 0; i < 16; i++) {
+        z[i] = i == 0 ? 0x00008000u : i == 15 ? 0x80000000u : 0; z[64 + i] = i == 0 ? 0xFFFF8000u : i == 15 ? 0x8000FFFFu : 0xFFFFFFFFu;
+    }
+    SR(0x0E, BG_BMP16_128x128 | BG_BMP_BASE(15));             // BG3CNT, priority 0
+    SR(0x30, 0x20); SR(0x32, 0); SR(0x34, 0); SR(0x36, 0); SR(0x38, 0); SR(0x3A, 0); SR(0x3C, row << 8); SR(0x3E, 0);
+}
+static inline __attribute__((always_inline)) bool side_rows(u32 a, u32 b)                          // are registers a .. b - 1 in the tables per line?
+{
+    for (u32 k = 0; k < 2; k++) if (ln_st_w[k] && ln_st_lo[k] < b && a < ln_st_lo[k] + 4u * ln_st_w[k]) return true;
+    return false;
+}
+__attribute__((noinline, long_call, section(".twlz.text"), target("arm"), optimize("O2"))) static void side_tab(u32 ph)      // T400: background 3 in the tables per line
+{
+    for (u32 k = 0; k < 2; k++) {
+        u32 w = ln_st_w[k], lo = ln_st_lo[k]; if (!w) continue;
+        u16 *b = (u16 *)(k ? (void *)ln_tb[ph] : (void *)ln_ta[ph]); bool ch = false;
+        for (u32 f = 0x0E; f < 0x40; f = f == 0x0E ? 0x30 : f + 2) {
+            if (f < lo || f >= lo + 4 * w) continue;
+            u16 *c = b + (f - lo) / 2, v = st.io[(f - 8) / 2]; u32 d = 0;
+            for (u32 r = 0; r < LN_ROWS; r++, c += 2 * w) { d |= *c ^ v; *c = v; }
+            if (d) ch = true;
+        }
+        if (ch) DC_FlushRange(b, LN_ROWS * 4 * w);
+    }
+}
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) static void side_cover(gba_t *g, int pg)
 {
     u32 dc = io16(g, 0), sb = ln_stage, ph = ln_ph[sb], on = 0;
-    if (!st.full || (dc & 0x80)) return;
+    if (!st.full) return;
+    if (dc & 0x80) {                                          // T396: the picture is off: white, but black at the sides
+        if (ln_st_c & 2) return;
+        side_layer(1); SR(0x50, 0); ln_st_w[0] = ln_st_w[1] = 0;
+        st.dispcnt = (st.dispcnt & ~0xFFFFu) | 0x800 | 5; return;
+    }
     bool win = dc & 0xE000;
-    if (!((st.pal[0] & 0x7FFF) || (ln_st_c & 1) || ((ln_st_c & 4) && !ln_tp_lo[sb]) || bd[sb].n || (win && (io16(g, 0x4A) & (dc >> 8) & 0x1F)))) return;
-    if (win && (dc & 0x6000) == 0x6000) return;               // both windows in use: rare
+    if (!((st.pal[0] & 0x7FFF) || (io16(g, 0x50) >> 5 & 7) == 5 || (ln_st_c & 1) || ((ln_st_c & 4) && !ln_tp_lo[sb]) || bd[sb].n || ((ln_st_c & 8) && mw_sh[sb].bg) || (win && (io16(g, 0x4A) & (dc >> 8) & 0x1F)))) return;
+    bool two = (dc & 0x6000) == 0x6000; u32 wx = io16(g, 0x4A) & 0x3F;                          // T398: both windows in use: the sides follow WINOUT
+    u32 md = dc & 7; bool bg = (md == 1 || (md >= 3 && md <= 5) || !(dc & 0x800)) && !(ln_st_c & 2);      // T396, T400
+    bool cov = false;                                         // T399
+    if (two && !side_rows(0x40, 0x4C)) for (u32 k = 0; k < 2; k++) { u32 h = io16(g, 0x40 + 2 * k), v = io16(g, 0x44 + 2 * k); if (!(h >> 8) && (h & 255) >= 240 && !(v >> 8) && (v & 255) >= 160) cov = true; }
+    if (two && (cov || (wx & 0x10))) bg = false;
+    else if (two) { bg = bg && !side_rows(0x4A, 0x4C); for (u32 b = 0; b < 3; b++) if ((dc >> 8 & wx) >> b & 1 && !(io16(g, 8 + 2 * b) & 3)) bg = false; if (!bg) return; }
+    if (bg) { side_layer(0); st.dispcnt = (st.dispcnt & ~7u) | (md == 0 ? 3 : md < 3 ? 4 : 5); goto window; }
     vu32 *z = (vu32 *)((pg ? 0x06400000 : 0x06420000) + SIDE_PIX);   // bank B now (page 0 or 1 on screen; st_busy: no change here)
     if (z[0] != 0x80008000u || z[1023] != 0x80008000u) for (u32 i = 0; i < 1024; i++) z[i] = 0x80008000u;   // first use in this game
-    u32 n = oam_room((dc & 0x1000) || (ln_st_c & 2) ? 128 : 0);
-    if (n > 122) return;
+    bool mw = ln_st_c & 8;                                    // T378
+    if (mw ? !mw_room() : oam_room((dc & 0x1000) || (ln_st_c & 2) ? 128 : 0) > 122) return;
     u32 *o = st.oam;
     for (u32 i = 0; i < 6; i++) {                             // 32 x 64, bitmap, priority 0, opaque
         u32 y = i % 3 == 2 ? 112 : DY + 64 * (i % 3), x = i < 3 ? 512 - 24 : 240 + DX;
-        o[2 * i] = y | 0x0C00 | 0x8000 | (x | 0xC000) << 16;
-        *(u16 *)&o[2 * i + 1] = (u16)(0xF000 | (SIDE_PIX + (pg == 1 ? 0x20000 : 0)) >> 8);
+        u32 q = 2 * (mw ? mw_ent[i] : i);
+        o[q] = y | 0x0C00 | 0x8000 | (x | 0xC000) << 16;
+        *(u16 *)&o[q + 1] = (u16)(0xF000 | (SIDE_PIX + (pg == 1 ? 0x20000 : 0)) >> 8);
     }
-    u32 e = 0x42, wm = 0x00FF, wv = 0x1000;                   // window 1 for the columns; WININ
-    if (!win) e = 0;
-    else if (dc & 0x4000) { e = 0x40; wm = 0xFF00; wv = 0x10; on = 0x2000; }
+    window:;
+    if (bg && (ln_st_w[0] | ln_st_w[1])) side_tab(ph);        // T400
+    u32 cv = bg ? 0x08 : 0x10, e = 0x42, wm = 0x00FF, wv = cv << 8, wo = bg ? 0x3F : 0x10;      // window 1 for the columns; WININ
+    if (two || (!win && !bg)) e = 0;
+    else if (dc & 0x4000) { e = 0x40; wm = 0xFF00; wv = cv; on = 0x2000; }
     else on = 0x4000;
     if (e) { SR(e, 248 << 8 | 8); SR(e + 4, 192); SR(0x48, (st.io[0x20] & wm) | wv); }
-    else SR(0x4A, 0x10);
-    on |= 0x40 | (1u << 22);                                  // bitmap sprites: 1D, steps of 256 bytes
-    if (!(ln_st_c & 2)) on |= 0x1000;
+    if (!win) SR(0x4A, wo); else if (two && bg) SR(0x4A, st.io[0x21] | 8); else if (cov) SR(0x4A, 0x10);
+    if (bg) on |= 0x800; else on |= 0x40 | (1u << 22);        // bitmap sprites: 1D, steps of 256 bytes
+    if (bg) ;
+    else if (!(ln_st_c & 2)) on |= 0x1000;
     else {
         u16 *td = ln_td[ph];
         if ((td[LN_ROWS - 1] & on & 0xFFFF) != (on & 0xFFFF)) {
@@ -1161,9 +1377,10 @@ __attribute__((noinline, long_call, section(".latez"), target("thumb"), optimize
     u32 w = ln_st_w[1], lo = ln_st_lo[1];                     // the same for the per-line rows that hold window registers
     if (!w) return;
     u16 *b = (u16 *)ln_tb[ph]; bool ch = false;
-    for (u32 q = 0; q < 3; q++) {
-        u32 f = e ? q == 0 ? e : q == 1 ? e + 4 : 0x48 : 0x4A, m = e && q == 2 ? wm : 0, v = !e ? 0x10 : q == 0 ? 248 << 8 | 8 : q == 1 ? 192 : wv;
-        if (f < lo || f >= lo + 4 * w || (!e && q)) continue;
+    for (u32 q = 0; q < 4; q++) {
+        if (q == 3 ? win : !e) continue;                      // q 3: WINOUT when the game has no window
+        u32 f = q == 0 ? e : q == 1 ? e + 4 : q == 2 ? 0x48 : 0x4A, m = q == 2 ? wm : 0, v = q == 0 ? 248 << 8 | 8 : q == 1 ? 192 : q == 2 ? wv : wo;
+        if (f < lo || f >= lo + 4 * w) continue;
         u16 *c = b + (f - lo) / 2;
         if ((c[2 * w * (LN_ROWS - 1)] & (u16)~m) == v) continue;   // these rows have it (tables are used again)
         for (u32 r = 0; r < LN_ROWS; r++, c += 2 * w) *c = (u16)((*c & m) | v);
@@ -1171,10 +1388,12 @@ __attribute__((noinline, long_call, section(".latez"), target("thumb"), optimize
     }
     if (ch) DC_FlushRange(b, LN_ROWS * 4 * w);
 }
-__attribute__((noinline, long_call, section(".latez"))) static void stage_end(gba_t *g, int pg)
+__attribute__((noinline, long_call, section(".twlz.text"))) static void stage_end(gba_t *g, int pg)
 {
     extern u32 gba_pw, gba_pw_new; if (gba_pw | gba_pw_new) ln_pal(g);   // T153
+    bool mw = (gba_pw & MW_ON) && mw_stage(g, pg);             // T378
     side_cover(g, pg);
+    if (mw) memcpy(mw_sh[ln_stage].oam, st.oam, 1024);
 }
 GBA_NWS(gbav_present) void gbav_present(gba_t *g)
 {
@@ -1212,6 +1431,7 @@ GBA_NWS(gbav_present) void gbav_present(gba_t *g)
     st_ready = true;
     st_busy = false;
 }
+GBA_NWS(gbav_present) __attribute__((used, naked)) static void present_room(void) { __asm__ volatile(".space 576"); }   // T372: the bitmap part is cold code now; the code behind keeps its place
 
 #include <stdio.h>
 // Screenshot of the top screen as the LCD shows it: display capture of
@@ -1485,7 +1705,7 @@ u32 gba_xlraster_off, gba_xlraster_chk, gba_rs_n[8];   // XLRASTEROFF; XLRASTERC
 #define gba_xlraster_off 0
 #endif
 #endif
-__attribute__((section(".nwtail"), noinline, used, target("arm"), optimize("O2")))
+__attribute__((section(".nwtail"), noinline, used, target("arm"), optimize("Os")))
 u32 xl_io4_c(gba_t *g, u32 ta, u32 val, u32 r10)
 {
 #ifdef ODSI_DEV
@@ -1505,8 +1725,10 @@ u32 xl_io4_c(gba_t *g, u32 ta, u32 val, u32 r10)
     // T220: two lines or more: the interpreter does it, and its sync brings g->vcount to now, so that the next stores take rs_sth again (Rayman 10th
     // Anniversary writes the fade value 4,000 times per frame: all came here, 1.33 -> 2.12 M cycles per frame).
     u32 lc = g->line_cycle + p, vl = g->vcount;
-    vl += lc >= 1232u;
-    if (lc >= 2464u || vl == 228) return 0;
+    if (lc >= 1232u) { lc -= 1232u; vl++; }
+    if (lc >= 1232u || vl == 228) return 0;
+    bool lg = gba_lnlog && vl < 160;
+    vl -= lc < 512u;                                             // T374 (vl: only for the log from here on; line 0: mark 255)
 #ifdef ODSI_DEV
     if (gba_xlraster_chk) {     // A (predicted) vs B (the old route: mem_writes + 1, gba_write16/32, sync included); B continues
         u32 lg[4], nl = 0, ev[2], e0 = g->epoch, n0 = gba_lnlog_n, w0 = g->mem_writes;
@@ -1540,7 +1762,7 @@ u32 xl_io4_c(gba_t *g, u32 ta, u32 val, u32 r10)
         g->epoch++;
         // o >= 0x10: io_write16_core's log (LNLOG_OK_IO); 0x08-0x0F: io_write16_ctl's (T70j: BGxCNT, after
         // the store, only a change)
-        if ((h != old || o - 0x28u < 0x18u) && gba_lnlog && vl < 160 && gba_lnlog_n + 2 <= gba_lnlog_max) {   // T138
+        if ((h != old || o - 0x28u < 0x18u) && lg && gba_lnlog_n + 2 <= gba_lnlog_max) {   // T138
             gba_lnlog[gba_lnlog_n++] = vl << 24 | o << 16 | h;       // T211
         }
         *(u16 *)&g->io[o] = (u16)h;
@@ -1548,7 +1770,7 @@ u32 xl_io4_c(gba_t *g, u32 ta, u32 val, u32 r10)
     if (g->pf_live) { u32 k = g->pf_c + d; g->pf_c = (u8)(k > g->pf_cap0 ? g->pf_cap0 : k); }
     return d;
 }
-__attribute__((naked, used, noinline, section(".nwtail"), target("arm"))) static void xl_io4_fill(void) { __asm__(".space 8"); }   // T220: xl_vbyte keeps its address
+__attribute__((naked, used, noinline, section(".nwtail"), target("arm"))) static void xl_io4_fill(void) { __asm__(".space 20"); }   // T220: xl_vbyte keeps its address
 // Entry (odsi_xl_dma: r0 free; stack: CPSR, r0 from the stub; r11 = address, r12 = g, r10 = counts,
 // lr = the miss word, the block's store at lr + 4). Hit: r11 = xl_sink, cost into r10, return to lr + 4.
 __attribute__((section(".nwtail"), naked, used, target("arm"))) void xl_vbyte(void)
@@ -1642,7 +1864,7 @@ __attribute__((section(".nwtail"), naked, used, target("arm"))) void xl_vbyte(vo
         "    ldr     r0, [sp, #16]\n"          // T120: the next time this site goes to rs_sth / rs_stw
         "    mov     r1, r11\n"
         "    mov     lr, pc\n"
-        "    ldr     pc, =rs_patch\n"
+        "    ldr     pc, =gba_pg_patch\n"
 #endif
         "    ldr     r11, =xl_sink\n"
         "    pop     {r1-r3, r12, lr}\n"
@@ -1804,7 +2026,7 @@ __attribute__((section(".late9"), naked, used, target("arm"))) void xl_vb_more(v
         "2:  mov     r0, lr\n"
         "    mov     r1, r11\n"
         "    mov     lr, pc\n"
-        "    ldr     pc, =rs_patch\n"
+        "    ldr     pc, =gba_pg_patch\n"
         "    b       9f\n"
         "1:  tst     r11, #3\n"                  // T224: the counters only (not the controls)
         "    bne     9f\n"
@@ -1822,7 +2044,7 @@ __attribute__((section(".late9"), naked, used, target("arm"))) void xl_vb_more(v
         "    ldr     r0, [sp, #16]\n"           // T224: the next time this site goes to rs_ldt
         "    mov     r1, r11\n"
         "    mov     lr, pc\n"
-        "    ldr     pc, =rs_patch\n"
+        "    ldr     pc, =gba_pg_patch\n"
         "    ldr     r11, =xl_sink\n"
         "    pop     {r1-r3, r12, lr}\n"
         "    pop     {r0}\n"

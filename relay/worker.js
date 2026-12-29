@@ -18,6 +18,8 @@ const FIELDS = {
   info:  /^[0-9a-f]{8}$/,                               // DS: which functions of the game OpenDSi found
   fps:   /^[0-9]{1,2}(\.[0-9])?$/,
   secs:  /^[0-9]{1,6}$/,                                // how long the game ran
+  text:  /^([0-9a-f]{8} ?){1,16}$/,                     // menu crash: 8 words of OpenDSi's own program (never of a game)
+  card:  /^[0-9]{1,10}( [0-9]{1,10}){3}$/,               // DS: pictures, card requests (last, in work), SD card errors
 };
 const MUST = ['ver', 'kind', 'sys'];
 const MAX_BYTES = 1500, PER_MINUTE = 6, NEW_PER_DAY = 500, ALL_PER_DAY = 20000;

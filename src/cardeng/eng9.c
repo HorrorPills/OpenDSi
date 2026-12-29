@@ -27,6 +27,14 @@ static __attribute__((noinline)) uint32_t slot_for(uint32_t b)
     for (uint32_t x = a; x < a + CARD_BLK; x += 32) dc_inval(x);                     // the ARM7 writes there: no old lines (never written by this CPU)
     return k + 1;
 }
+// T363: how many sectors of slot k from s on are not there yet: a request never writes over a sector that the game can have (a checksum error would damage it)
+// (the request in work can still deliver until the ARM7 takes the new one: stop before its first sector too)
+static uint32_t gap(uint32_t k, uint32_t s)
+{
+    uint32_t n = 1, e = F.live && F.k == k && F.s > s ? F.s : 64;
+    while (s + n < e && !(W->have[k][(s + n) >> 5] >> ((s + n) & 31) & 1)) n++;
+    return n;
+}
 static uint32_t wlines;
 #define VC (*(volatile uint16_t *)0x04000006)
 static void settle(uint32_t p)                                                       // p sectors of the request in work are there
@@ -50,11 +58,12 @@ static void wait(uint32_t sectors)                                              
 // command if the game jumps around; then the rest of the block in pieces: a new request ends that.
 static void ask(uint32_t k, uint32_t b, uint32_t s, uint32_t c1)
 {
-    SH->sector = b * (CARD_BLK / 512) + s; SH->dst = CARD_SLOT(k) + s * 512; SH->count = (64 - s) | c1 << 8 | PIECE << 16; SH->req = ++seq;
+    uint32_t n = gap(k, s);
+    SH->sector = b * (CARD_BLK / 512) + s; SH->dst = CARD_SLOT(k) + s * 512; SH->count = n | c1 << 8 | PIECE << 16; SH->req = ++seq;
     dc_clean((uint32_t)(uintptr_t)&SH->req); drain();
     *(volatile uint16_t *)0x04000180 |= 0x2000;                                      // wakes the ARM7
     if (F.live) { wait(0); dc_inval((uint32_t)(uintptr_t)&SH->fin); settle(SH->fin); }
-    F.live = 1; F.k = k; F.s = s; F.n = 64 - s; F.d = 0; F.c1 = c1;
+    F.live = 1; F.k = k; F.s = s; F.n = n; F.d = 0; F.c1 = c1;
 }
 // The same without waiting. A request that the ARM7 has not taken yet (it ends the one before first): N.
 static struct { uint32_t on, k, s, n, c1; } N;
@@ -75,14 +84,14 @@ static __attribute__((noinline)) uint32_t want(uint32_t rom)                    
     if (F.live) settle(progress());
     k = MAP[b];
     if (k && (W->have[k - 1][x >> 5] >> (x & 31) & 1)) return 1;
-    if (F.live && k && F.k == k - 1 && x >= F.s) {                                    // it comes with the command that runs now
+    if (F.live && k && F.k == k - 1 && x - F.s < F.n) {                                 // it comes with the command that runs now
         uint32_t t = F.c1;
         while (t <= F.d) t += PIECE;
         if (x - F.s < t) return 0;
     }
     if (!k) k = slot_for(b);
-    N.c1 = rom / 512 == lastp + 1 ? 64 : 8; N.k = k - 1; N.s = x; N.n = 64 - x; N.on = 1;
-    SH->sector = b * (CARD_BLK / 512) + x; SH->dst = CARD_SLOT(k - 1) + x * 512; SH->count = (64 - x) | N.c1 << 8 | PIECE << 16; SH->req = ++seq;
+    N.c1 = rom / 512 == lastp + 1 ? 64 : 8; N.k = k - 1; N.s = x; N.n = gap(k - 1, x); N.on = 1;
+    SH->sector = b * (CARD_BLK / 512) + x; SH->dst = CARD_SLOT(k - 1) + x * 512; SH->count = N.n | N.c1 << 8 | PIECE << 16; SH->req = ++seq;
     dc_clean((uint32_t)(uintptr_t)&SH->req); drain();
     *(volatile uint16_t *)0x04000180 |= 0x2000;
     return 0;
@@ -93,7 +102,7 @@ static __attribute__((noinline)) uint32_t fetch(uint32_t k, uint32_t b, uint32_t
     if (F.live) {
         settle(progress());
         if (k && (W->have[k - 1][s >> 5] >> (s & 31) & 1)) return k;
-        if (F.live && k && F.k == k - 1 && s >= F.s) {                               // it comes with the command that runs now
+        if (F.live && k && F.k == k - 1 && s - F.s < F.n) {                            // it comes with the command that runs now
             uint32_t e = F.c1;
             while (e <= F.d) e += PIECE;
             if (s - F.s < e) { wait(s - F.s + 1); settle(progress()); return k; }
@@ -193,9 +202,10 @@ __attribute__((used)) void lock(void)                                           
 // ---- card reads by DMA (GitHub #15, #16) ----
 // Some games need the end of a card read to come later, as the card interrupt: they start a read and only then note "loading". The page goes to the place of the DMA channel
 // that waits for the card (start mode 5, from the data port); its destination register then says where the next page goes (the hardware has its own copy).
+static uint32_t on_card(volatile uint32_t *d) { return (d[2] & 0xB8000000u) == 0xA8000000u && d[0] == 0x04100010; }
 static uint32_t *cdma(void)                                                          // the registers of that DMA channel, or 0
 {
-    for (uint32_t a = 0x040000B0; a < 0x040000E0; a += 12) if ((R32(a + 8) & 0xB8000000u) == 0xA8000000u && R32(a) == 0x04100010) return (uint32_t *)(uintptr_t)a;
+    for (uint32_t a = 0x040000B0; a < 0x040000E0; a += 12) if (on_card((uint32_t *)(uintptr_t)a)) return (uint32_t *)(uintptr_t)a;
     return 0;
 }
 // The interrupt does not come from the card slot: a card can be in it, or it has no power. The delay comes from channel 0 of the DSi's new DMA (not open for DS games): two words with an interval between them, the time of a page on the fastest card; at its end interrupt 28.
@@ -243,7 +253,7 @@ __attribute__((used)) uint32_t pend9(void)                                      
     uint32_t w = rg3() == WIN, r;
     if (w) rg3_set(0);
     R32(0x04000214) = ND_IRQ;
-    if (due && pend_rom && want(pend_rom)) { uint32_t rom = pend_rom; pend_rom = 0; to_dma(pend_d, rom, 512); }
+    if (due && pend_rom && want(pend_rom)) { uint32_t rom = pend_rom; pend_rom = 0; if (on_card(pend_d)) to_dma(pend_d, rom, 512); }     // (T364: the game can have stopped the read)
     if (due && !pend_rom && R32(0x04000210) & 0x80000) { due = 0; r = enter9; }
     else { if (due) nd_arm(ND_LOOK); r = (R32(0x04000210) & R32(0x04000214)) != 0; }       // the game holds the interrupt off: later
     if (w) rg3_set(WIN);

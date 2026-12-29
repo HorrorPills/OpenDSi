@@ -2,6 +2,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gba.h"
+#ifdef __NDS__
+#define PSG_COLD __attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os")))
+#else
+#define PSG_COLD
+#endif
+PSG_COLD static void frame_rest(gba_t *g);                   // T382
 extern u32 gba_hbpal;                   // per-line backdrop log (see lnlog_hbpal)
 static void lnlog_hbpal(gba_t *g, bool pre);
 #include "gba_timing.h"
@@ -119,6 +125,78 @@ __attribute__((section(".latez"), noinline, long_call, optimize("Os"), target("t
 void gba_frame_cb(gba_t *g)
 {
     if (g->on_frame) g->on_frame(g->ctx, g->frames);
+    if (IO16(g, 0x132) | IO16(g, 0x304) | IO16(g, 0x302) | IO16(g, 0xF2)) frame_rest(g);
+#ifdef __NDS__
+    __asm__ volatile("b 1f\n .space 168\n1:");       // the code behind keeps its address
+#endif
+}
+
+// Restart ("Initial", write-only bit 15) writes to the four PSG channels:
+// counted for the frontend (the register value alone cannot show a restart).
+// Seen here with the write's own size: a later low-byte frequency write is
+// not a restart.
+// T322: wave memory has two banks. The CPU always sees the bank that is not selected (0x70 bit 6): 0x90-0x9F here. The selected one is kept in
+// 0xE0-0xEF and the bit it was made for in 0xF0 (no registers there; so saved states have them). A new selection: they change places.
+#ifdef __NDS__
+GBA_NWTAIL __attribute__((noinline, long_call, target("thumb"), optimize("Os")))
+#endif
+static void psg_bank(gba_t *g)
+{
+    if (!((IO16(g, 0x70) ^ IO16(g, 0xF0)) & 0x40)) return;
+    IO16(g, 0xF0) = IO16(g, 0x70) & 0x40;
+    for (u32 i = 0; i < 16; i += 2) { u16 x = IO16(g, 0x90 + i); IO16(g, 0x90 + i) = IO16(g, 0xE0 + i); IO16(g, 0xE0 + i) = x; }
+}
+// T382: SOUNDCNT_X bits 0-3: which voices are on (GBATEK: set by a start, cleared when the length has run out, not by the envelope). Kept where no
+// registers are (so saved states have them): 0xF2 the four bits, 0xF4-0xFB (voice 1: also 0x8C) the time left of each voice in units of 512 cycles,
+// counted from the last picture's end (0: no end), 0xFC-0xFF the lengths written, 0x8E: bits 0-3: written since the last start, bit 4: the end of
+// voice 1 comes from its sweep, bits 8-11: the length bits as last written. Checked once per picture (gba_frame_cb): an end is seen up to one picture late. The counters step at fixed times
+// (256 Hz, sweep 128 Hz), so an end comes half a step earlier in the mean.
+#define PSG_ENV(n) IO16(g, (n) == 0 ? 0x62 : (n) == 1 ? 0x68 : (n) == 2 ? 0x72 : 0x78)
+#define PSG_CTL(n) IO16(g, 0x64 + 8 * (n))
+PSG_COLD static void psg_flags(gba_t *g, u32 on) { IO16(g, 0xF2) = (u16)on; IO16(g, 0x84) = (u16)((IO16(g, 0x84) & 0x80) | on); }     // the register itself has them too: a read only masks
+#ifdef __NDS__
+__attribute__((used, aligned(4), section(".rodata"))) static const u8 psg_rpad[28] = { 1 };     // in the place of a table that is gone: the tables behind keep their addresses
+#endif
+PSG_COLD static u32 psg_left(gba_t *g, u32 n) { return IO16(g, 0xF4 + 2 * n) | (n ? 0 : (u32)IO16(g, 0x8C) << 16); }
+PSG_COLD static void psg_setl(gba_t *g, u32 n, u32 e) { IO16(g, 0xF4 + 2 * n) = (u16)e; if (!n) IO16(g, 0x8C) = (u16)(e >> 16); }
+PSG_COLD static u32 psg_pos(gba_t *g) { return (((g->vcount + 68u) % 228u) * 1232u + g->line_cycle) >> 9; }            // time since the last picture's end
+PSG_COLD static void psg_end(gba_t *g, u32 n) { psg_flags(g, IO16(g, 0xF2) & ~(1u << n)); psg_setl(g, n, 0); if (!n) g->io[0x8E] &= 15; }
+PSG_COLD static void psg_time(gba_t *g, u32 n, bool start)   // the end of voice n: its length, or the sweep over 2047
+{
+    u32 pos = psg_pos(g), old = psg_left(g, n), fl = g->io[0x8E], e = ~0u, sw = ~0u; bool osw = !n && (fl & 16);
+    old = old > pos ? old - pos : old ? 1 : 0;
+    if (PSG_CTL(n) & 0x4000) {
+        u32 len = g->io[0xFC + n];
+        if (fl >> n & 1) e = (len ? len : 256) * 128 - 64;
+        else if (old && !osw) e = old;                       // a new start without a new length: the counter goes on
+        else e = n == 2 ? 256 * 128 - 64 : 64 * 128 - 64;
+        fl &= ~(1u << n);
+    } else if (old && !osw) { g->io[0xFC + n] = (u8)((old + 127) >> 7); fl |= 1u << n; }        // switched off: the rest stays
+    if (!n) {
+        u32 s = IO16(g, 0x60), p = s >> 4 & 7, k = s & 7, f = PSG_CTL(0) & 0x7FF;
+        if (!start && osw) sw = old;
+        else if (!(s & 8)) {
+            if (k && f + (f >> k) > 2047) { g->io[0x8E] = (u8)fl; psg_end(g, 0); return; }
+            for (u32 i = 1; p && i <= 2048; i++) {
+                u32 q = f + (f >> k);
+                if (k && q <= 2047) { if (q == f) break; f = q; q = f + (f >> k); }
+                if (q > 2047) { sw = i * p * 256 - 128; break; }
+                if (!k) break;
+            }
+        }
+        fl &= 15; if (sw < e) { e = sw; fl |= 16; }
+    }
+    g->io[0x8E] = (u8)fl;
+    psg_setl(g, n, e == ~0u ? 0 : e + pos);
+}
+PSG_COLD static void psg_tick(gba_t *g)
+{
+    u32 d = 548 + ((g->frames * 5 & 7) < 5);                 // 280896 / 512 = 548.625
+    for (u32 n = 0; n < 4; n++) { u32 r = psg_left(g, n); if (!r) continue; if (r <= d) psg_end(g, n); else psg_setl(g, n, r - d); }
+}
+PSG_COLD static void frame_rest(gba_t *g)                    // the rare part of gba_frame_cb: voices, KEYCNT, the end of Stop
+{
+    if (IO16(g, 0xF2)) psg_tick(g);
     u32 cnt = IO16(g, 0x132), old = IO16(g, 0x304), ie = IO16(g, 0x302);
     if (!(cnt | old | ie)) return;
     u32 m = cnt & 0x3FF, p = ~(u32)g->keys & m, c = m && (cnt & 0x8000 ? p == m : p != 0) && (cnt & 0x4000 || ie);
@@ -130,22 +208,41 @@ void gba_frame_cb(gba_t *g)
     }
 }
 
-// Restart ("Initial", write-only bit 15) writes to the four PSG channels:
-// counted for the frontend (the register value alone cannot show a restart).
-// Seen here with the write's own size: a later low-byte frequency write is
-// not a restart.
-static void psg_restart(gba_t *g, u32 off, u32 v, int size)
+PSG_COLD static void psg_write(gba_t *g, u32 off, u32 v, int size)      // after the store: off 0x60-0x85
 {
-    u32 reg = off & ~(u32)(size == 4 ? 3 : 1);
-    int ch = reg == 0x64 ? 0 : reg == 0x6C ? 1 : reg == 0x74 ? 2 : reg == 0x7C ? 3 : -1;
-    if (ch < 0 || !(IO16(g, 0x84) & 0x80)) return;
-    if (size == 1 ? (off & 1) && (v & 0x80) : (v & 0x8000) != 0) g->psg_trig[ch]++;
+    if (size == 4) { psg_write(g, off & ~3u, v & 0xFFFF, 2); psg_write(g, (off & ~3u) + 2, v >> 16, 2); return; }
+    u32 r = off & 0x3FE, w = IO16(g, r), lo = size != 1 || !(off & 1), hi = size != 1 || (off & 1), on = IO16(g, 0xF2);
+    if (!(IO16(g, 0x84) & 0x80)) {                           // sound off: the voices' registers are 0 and stay 0
+        for (u32 o = 0x60; o < 0x82; o += 2) IO16(g, o) = 0;
+        for (u32 n = 0; n < 4; n++) psg_end(g, n);
+        psg_bank(g);
+        return;
+    }
+    if (r == 0x70) { psg_bank(g); if (!(w & 0x80)) psg_end(g, 2); return; }
+    if (r >= 0x80) { psg_flags(g, on); return; }             // a game writes 8Fh: its low bits do not count
+    u32 n = r < 0x68 ? 0 : (r - 0x60) >> 3, was = g->io[0x8E + 1] >> n & 1 ? 0x4000 : 0;
+    { u32 l = psg_left(g, n); if (l && l <= psg_pos(g)) { psg_end(g, n); on = IO16(g, 0xF2); } }          // it ended since the last check
+    if (r == 0x62 || r == 0x68 || r == 0x72 || r == 0x78) {
+        if (lo) { g->io[0xFC + n] = (u8)(n == 2 ? 256 - (w & 255) : 64 - (w & 63)); g->io[0x8E] |= 1u << n; if ((on >> n & 1) && (PSG_CTL(n) & 0x4000)) psg_time(g, n, false); }
+        if (hi && n != 2 && !(w & 0xF800)) psg_end(g, n);
+    } else if (r == 0x64 + 8 * n && hi) {
+        g->io[0x8F] = (u8)((g->io[0x8F] & ~(1u << n)) | (w >> 14 & 1) << n);
+        if (v & (size == 1 ? 0x80 : 0x8000)) {
+            g->psg_trig[n]++;                                // for the frontend: the register value alone cannot show a restart
+            if (n == 2 ? !(IO16(g, 0x70) & 0x80) : !(PSG_ENV(n) & 0xF800)) return;
+            psg_flags(g, IO16(g, 0xF2) | 1u << n);
+            psg_time(g, n, true);
+        } else if ((on >> n & 1) && ((w ^ was) & 0x4000)) psg_time(g, n, false);        // the length was switched on or off
+    }
 }
 
 GBA_NWS(io_notify) GBA_ARMFN __attribute__((noinline)) static void io_notify(gba_t *g, u32 a, u32 v, int size)
 {
     u32 off = a & 0x3FF;
-    if (off >= 0x64 && off <= 0x7D) psg_restart(g, off, v, size);
+    if (off >= 0x60 && off <= 0x85) psg_write(g, off, v, size);
+#ifdef __NDS__
+    __asm__ volatile("b 1f\n .space 136\n1:");       // the code behind keeps its address
+#endif
     if (g->on_io_write)
         g->on_io_write(g->ctx, a, v, size, g->r[15]);
 }
@@ -339,7 +436,7 @@ u32 gba_line_dma_old;
 // gba_sync + a full next-event pass: ~1,150 instructions): only when the cycles not yet ticked hold no line end and no
 // event other than HBlank (then that sync is a pure time advance), logged as io_write16_ctl does (a change); (b) one unit
 // to the palette, also from a loaded Game Pak page (Driver 2: went dma_quick -> plain_copy, both cold in the I-cache).
-extern u64 ev_oabs; static u8 ev_split GBA_DTCMB;
+extern u64 ev_oabs; extern u8 ev_split;
 // T138: affine reference points (0x28-0x3F): each write loads the internal counter, also with the same value. x: offset << 16
 #define LNLOG_RP(x) ((((x) >> 16 & 0xFF) - 0x28u) < 0x18u)
 // T211: on the DSi one word per write (line << 24 | offset << 16 | value). The old values of T20's format were 8 bytes in main RAM
@@ -369,6 +466,9 @@ static void dma_line_full(gba_t *g, int n, u32 cnt)
         u32 size = sr == 2 ? 0x40000 : 0x8000, start = s & (size - 1);
         if (start > size - bytes) goto slow;
         from = (const u16a *)((sr == 2 ? g->ewram : g->iwram) + start);
+    } else if (sr == 6) {                                    // T321: from video memory (Classic NES Series)
+        if ((s & 0x1FFFF) > 0x18000 - bytes) goto slow;
+        from = (const u16a *)&g->vram[s & 0x1FFFF];
     } else {
         u32 o = s & 0x01FFFFFF;
         const u8 *p;
@@ -432,10 +532,10 @@ static void dma_line_full(gba_t *g, int n, u32 cnt)
         g->dma_dst[n] = *(const u32a *)(r + 4) & (n == 3 ? 0x0FFFFFFF : 0x07FFFFFF);
 #ifdef __NDS__
     lrec_t *k = &lrec[n];                                   // T211
-    bool rom = sr - 2 > 1, pal = d >> 24 == 5;
-    k->d = d; k->src = rom ? s & 0xFE000000 : s & 0xFF000000;
-    k->lim = rom ? g->rom_size - 4 : (sr == 2 ? 0x40000 : 0x8000) - bytes;
-    k->delta = rom ? 0 : (u32)(uintptr_t)(sr == 2 ? g->ewram : g->iwram) - (s & 0xFF000000);
+    bool vr = sr == 6, rom = sr > 7, pal = d >> 24 == 5;
+    k->d = d; k->src = rom ? s & 0xFE000000 : vr ? s & 0xFFFE0000 : s & 0xFF000000;
+    k->lim = rom ? g->rom_size - 4 : (vr ? 0x18000 : sr == 2 ? 0x40000 : 0x8000) - bytes;
+    k->delta = rom ? 0 : (u32)(uintptr_t)(vr ? &g->vram[0] : sr == 2 ? g->ewram : g->iwram) - k->src;
     k->to = (u32)(uintptr_t)(pal ? (u8 *)&g->pal[d & 0x3FE] : (u8 *)&IO16(g, off));
     u32 la[3] = { (u32)(uintptr_t)&gba_lnlog_max, (u32)(uintptr_t)&gba_lnlog_n, (u32)(uintptr_t)&gba_lnlog };   // the fast path loads the three with one LDM
     __asm__ volatile("" : "+m"(la));                         // (GCC takes two variables as never adjacent)
@@ -604,7 +704,7 @@ static void dma_control_write(gba_t *g, int n, u16 old, u16 v)
 }
 
 // ---------------------------------------------------------- Direct Sound --
-static void snd_push(gba_t *g, int ch, u16 v)
+__attribute__((used)) static void snd_push(gba_t *g, int ch, u16 v)     // (T327: fewer callers now; the copy stays: the code behind keeps its address)
 {
     for (int i = 0; i < 2; i++, v >>= 8) {
         if (g->snd_n[ch] >= 32) return;                     // full: byte lost
@@ -615,7 +715,7 @@ static void snd_push(gba_t *g, int ch, u16 v)
 
 // T173: the usual sound DMA in one step: 4 aligned words from EWRAM / IWRAM, upwards. Same effects in the same order as dma_run:
 // there every DMA (20-44 per frame) made 4 gba_read32, 4 gba_write32, 8 io_write16 and 4 io_notify calls. false: nothing changed, dma_run does it.
-GBA_NWT3 __attribute__((noinline, optimize("O2"))) static bool snd_quick(gba_t *g, int ch, int n, u32 cnt)
+GBA_NWT3 __attribute__((noinline, optimize("Os"))) static bool snd_quick(gba_t *g, int ch, int n, u32 cnt)
 {
     u32 s = g->dma_src[n], sr = s >> 24;
     if (sr - 2 > 1 || (s & 3) || (cnt & 0x180) || gba_ev_nosplit || gba_evcache_wide || gba_evdma_old) return false;
@@ -633,12 +733,10 @@ GBA_NWT3 __attribute__((noinline, optimize("O2"))) static bool snd_quick(gba_t *
     // one sample behind the other for good (183 of 412 games; Sword of Mana's title: a new buffer half every 16 samples, so a 1 kHz buzz).
     _Static_assert(!(offsetof(gba_t, snd_fifo) & 3), "FIFO words");
     u8 *q = g->snd_fifo[ch]; u32 m = g->snd_n[ch], w = g->snd_r[ch] + m, i = 0;
-    if (__builtin_expect(m > 16, 0)) for (;;) { snd_push(g, ch, (u16)v); snd_push(g, ch, (u16)(v >> 16)); if (++i == 4) break; v = p[i]; }
-    else {
-        if (!(w & 3)) for (;; w += 4) { *(u32a *)(q + (w & 31)) = v; if (++i == 4) break; v = p[i]; }
-        else for (;;) { for (u32 b = v, k = 0; k < 4; k++, b >>= 8) q[w++ & 31] = (u8)b; if (++i == 4) break; v = p[i]; }
-        g->snd_n[ch] = (u8)(m + 16);
-    }
+    // (m <= 16: snd_timer)
+    if (!(w & 3)) for (;; w += 4) { *(u32a *)(q + (w & 31)) = v; if (++i == 4) break; v = p[i]; }
+    else for (;;) { for (u32 b = v, k = 0; k < 4; k++, b >>= 8) q[w++ & 31] = (u8)b; if (++i == 4) break; v = p[i]; }
+    g->snd_n[ch] = (u8)(m + 16);
     dma_latch[n] = v;
     g->mem_writes += 4;
     g->epoch += 8;
@@ -647,26 +745,39 @@ GBA_NWT3 __attribute__((noinline, optimize("O2"))) static bool snd_quick(gba_t *
     g->cycles += c;
     g->tick_pending += c;
     if (cnt & (1 << 14)) irq_raise(g, 8 + n);
-    if (cnt & (1 << 9)) g->dma_cnt[n] = IO16(g, 0xB8 + 12 * n) & 0x3FFF;     // repeat
-    else IO16(g, 0xBA + 12 * n) &= 0x7FFF;
-    g->ev_ok = 0;
+    if (cnt & (1 << 9)) { g->dma_cnt[n] = IO16(g, 0xB8 + 12 * n) & 0x3FFF; ev_sfix_c(g, (u32)ch, m ? m : 1); }     // repeat; T327: asks again m samples later
+    else { IO16(g, 0xBA + 12 * n) &= 0x7FFF; g->ev_ok = 0; }
     g->in_dma--;
+#ifdef __NDS__
+    if (__builtin_expect(g->in_dma > 200, 0)) __asm__ volatile(".reloc ., R_ARM_NONE, snd_push");     // never: the code behind keeps its address; the linker keeps snd_push
+#endif
     dma_active &= ~(1u << n);
     if (__builtin_expect(dma_hb_held != 0, 0)) dma_held_run(g);
     return true;
 }
 
-// FIFO at 16 bytes or less: the sound DMA (DMA1/2, special timing, aimed at
-// this FIFO) moves 4 words.
-GBA_NWT3 __attribute__((noinline, optimize("O2"))) static bool snd_refill(gba_t *g, int ch)
+// T317: which FIFO's request starts sound DMA n (1: A, 2: B): the one it is aimed at; with any other target DMA1 follows A and DMA2 B
+// (Magical Vacation: target 0, only the DMA interrupt is used, its handler fills the FIFO).
+#define SND_FED(n, a) ((n) == 1 ? 1u + ((a) == 0x040000A4u) : 2u - ((a) == 0x040000A0u))
+// FIFO at 16 bytes or less: its sound DMA (DMA1/2, special timing) moves 4 words.
+void gba_snd_void(gba_t *g, int n);
+#ifdef __NDS__
+__attribute__((section(".twl.rodata")))
+#endif
+void (*const gba_dma_run_p)(gba_t *g, int n) = dma_run;
+#ifdef __NDS__
+static inline __attribute__((always_inline)) bool snd_refill(gba_t *g, int ch)       // T360: in timer_over
+#else
+static bool snd_refill(gba_t *g, int ch)
+#endif
 {
-    u32 dst = 0x040000A0u + 4 * (u32)ch;
     for (int n = 1; n <= 2; n++) {
         u16 cnt = IO16(g, 0xBA + 12 * n);
-        if ((cnt & 0x8000) && ((cnt >> 12) & 3) == 3 && (g->dma_dst[n] & ~3u) == dst) {
-            if (snd_quick(g, ch, n, cnt)) return true;      // T173
+        u32 a = g->dma_dst[n] & ~3u;
+        if ((cnt & 0x8000) && ((cnt >> 12) & 3) == 3 && SND_FED(n, a) == (u32)ch + 1) {
+            if ((a & ~4u) == 0x040000A0u && snd_quick(g, ch, n, cnt)) return true;      // T173
             u32 tp = g->tick_pending; g->tick_pending = 0;  // T221: as in snd_quick: the other FIFO's DMA time runs behind this one
-            dma_run(g, n);
+            if (__builtin_constant_p(tp)) dma_run(g, n); else gba_snd_void(g, n | ch << 8);     // T325 (the first: never; it keeps the order of the functions)
             g->tick_pending += tp;
             return true;
         }
@@ -674,10 +785,53 @@ GBA_NWT3 __attribute__((noinline, optimize("O2"))) static bool snd_refill(gba_t 
     return false;                                           // T174: no DMA for this FIFO: nothing changed
 }
 
+#ifdef __NDS__
+// T319: a halfword of the CPU into a FIFO, without a sync (xl_io_last: no event is due in the cycles not yet ticked). Such a cycle can only hold samples
+// that leave 17 bytes or more (the one after them is an event) while a DMA feeds this FIFO: before or after the push is the same, except for a full
+// FIFO. The refill can only come later: the old next event stays (one event more). false: nothing changed, the slow way.
+GBA_NWTAIL __attribute__((noinline, target("thumb"), optimize("Os"))) bool gba_snd_put(gba_t *g, u32 off, u32 v)
+{
+    u32 ch = (off >> 2) & 1;
+    if (!((IO16(g, 0xC6) & 0xB000) == 0xB000 && SND_FED(1, g->dma_dst[1] & ~3u) == ch + 1) && !((IO16(g, 0xD2) & 0xB000) == 0xB000 && SND_FED(2, g->dma_dst[2] & ~3u) == ch + 1)) return false;
+    u32 n = g->snd_n[ch];                                   // T330: with the samples of the owed time still in it
+    if (n > 30) { gba_tm_flush(g); n = g->snd_n[ch]; if (n > 30) return false; }
+    u32 w = (g->snd_r[ch] + n) & 31; u8 *q = &g->snd_fifo[ch][w];
+    if (!(w & 1)) *(u16a *)q = (u16)v; else { *q = (u8)v; g->snd_fifo[ch][(w + 1) & 31] = (u8)(v >> 8); }
+    g->snd_n[ch] = (u8)(n + 2);
+    return true;
+}
+#endif
+
 // n bytes of FIFO ch from position q on, then z zeros, to the frontend.
 #ifdef __NDS__
-void gbaa_run(u32 ch, const u8 *fifo, u32 q, u32 n, u32 z);
-static inline __attribute__((always_inline)) void snd_out(gba_t *g, int ch, u32 q, u32 n, u32 z) { if (g->on_sample) gbaa_run((u32)ch, g->snd_fifo[ch], q, n, z); }
+void gbaa_run(gba_t *g, u32 ch, u32 k);                    // T361: FIFO ch without data or DMA: the rest of its bytes, then silence, for k samples
+// T360: n (0-16) bytes of a FIFO (32-byte ring f, word aligned, from position q on) to position w of the output ring d (GBAA_RING bytes), by words at any alignment
+typedef u32 __attribute__((may_alias)) u32c;
+static inline __attribute__((always_inline)) void snd_copy(s8 *d, u32 w, const u8 *f, u32 q, u32 n)
+{
+    while (n && (w & 3)) { d[w & (GBAA_RING - 1)] = (s8)f[q & 31]; w++; q++; n--; }
+    if (n >= 4) {
+        u32 s = (q & 3) * 8, a = *(const u32c *)(f + (q & 28));
+        do {
+            u32 v = a;
+            a = *(const u32c *)(f + ((q + 4) & 28));
+            if (s) v = v >> s | a << (32 - s);
+            *(u32c *)(d + (w & (GBAA_RING - 1))) = v;
+            w += 4; q += 4; n -= 4;
+        } while (n >= 4);
+    }
+    while (n) { d[w & (GBAA_RING - 1)] = (s8)f[q & 31]; w++; q++; n--; }
+}
+extern s8 *gbaa_ring; extern u32 gbaa_wpos[2];
+static inline __attribute__((always_inline)) void snd_out(gba_t *g, int ch, u32 q, u32 n, u32 z)      // n bytes of the FIFO, then z zeros
+{
+    if (!g->on_sample) return;
+    s8 *d = gbaa_ring + (u32)ch * GBAA_RING; u32 w = gbaa_wpos[ch];
+    gbaa_wpos[ch] = w + n;
+    g->snd_z[ch] = 0;
+    snd_copy(d, w, g->snd_fifo[ch], q, n);
+    (void)z;                                               // (0 here)
+}
 #else
 static void snd_out(gba_t *g, int ch, u32 q, u32 n, u32 z)
 {
@@ -689,7 +843,11 @@ static void snd_out(gba_t *g, int ch, u32 q, u32 n, u32 z)
 
 // Timer t overflowed 'ovf' times: each FIFO driven by it plays one byte per
 // overflow.
-GBA_NWT3 __attribute__((noinline, optimize("O2"))) static void snd_timer(gba_t *g, int t, u32 ovf)   // T125: NWRAM
+#ifdef __NDS__
+static inline __attribute__((always_inline)) void snd_timer(gba_t *g, int t, u32 ovf)     // T360: in timer_over
+#else
+static void snd_timer(gba_t *g, int t, u32 ovf)
+#endif
 {
     u32 h = IO16(g, 0x82);
     if (!(IO16(g, 0x84) & 0x80)) return;                    // sound master off
@@ -699,14 +857,22 @@ GBA_NWT3 __attribute__((noinline, optimize("O2"))) static void snd_timer(gba_t *
             // T174: a run of samples in one step (was a callback and a refill test per sample, ~490 per frame): down to 16 bytes
             // nothing else happens; from there on every sample asks for a refill, and one that finds no DMA changes nothing.
             u32 m = g->snd_n[ch], q = g->snd_r[ch], c = m > 16 ? (m - 16 < k ? m - 16 : k) : 1, d = m ? c : 0;
+#ifdef __NDS__
+            if (!m) gbaa_run(g, (u32)ch, 1);                // empty: one sample of silence
+            else
+#endif
             snd_out(g, ch, q, d, c - d);
             q = (q + d) & 31; m -= d; k -= c;
             g->snd_r[ch] = (u8)q; g->snd_n[ch] = (u8)m;
             if (m > 16 || snd_refill(g, ch)) continue;
+#ifdef __NDS__
+            gbaa_run(g, (u32)ch, k); break;
+#else
             d = m < k ? m : k;                              // no DMA: the rest of the bytes, then silence
             snd_out(g, ch, q, d, k - d);
             g->snd_r[ch] = (u8)((q + d) & 31); g->snd_n[ch] = (u8)(m - d);
             break;
+#endif
         }
     }
 }
@@ -717,11 +883,14 @@ static const int tm_shift[4] GBA_NWR = { 0, 6, 8, 10 };   // v150g: NWRAM
 // tm_counter = 16-bit counter value; tm_last = prescaler remainder (cycles).
 // T118: the overflow part is a call (~130 per frame), so the loop (4 timers, ~480 calls per frame) keeps its values in
 // registers; tm_last fits in 32 bits (a remainder below 1024 and the cycles of one tick).
-GBA_NWT3 __attribute__((noinline, optimize("O2"))) static void timer_over(gba_t *g, int n, u32 ctl, u32 ovf)
+GBA_NWT3 __attribute__((noinline, optimize("Os"))) static void timer_over(gba_t *g, int n, u32 ctl, u32 ovf)
 {
     g->epoch++;
     if (ctl & 0x40) irq_raise(g, 3 + n);
     if (n < 2) snd_timer(g, n, ovf);
+#ifdef __NDS__
+    if (__builtin_expect(ovf == 0xFFFFFFFFu, 0)) __asm__ volatile(".space 36");       // never: the code behind keeps its address
+#endif
 }
 GBA_HOTREL __attribute__((noinline, optimize("Os"))) static void timers_tick(gba_t *g, u32 cyc)   // T125: shared with gba_hbi
 {
@@ -816,7 +985,11 @@ GBA_LATE static void ps_take(const u32a *p, u32 i) { memcpy(gba_ps_pal[i], (cons
 // 160 lines: Halt games -16 to -52 %). Not with a VCount or HBlank interrupt: its handler changes the colors, right after an event, so the
 // line is right (NFS, Stuntman, Jimmy Neutron: +2 to +8 % time for nothing). The GBA state does not depend on it.
 static u8 pw_lo, pw_hi, pw_st;                              // lines lo..hi - 1, step (0: no window)
-GBA_LATE static u32 pw_lines(gba_t *g, u32 lines)           // line_dist: line ends to the next event
+#ifdef __NDS__
+__asm__(".pushsection .late9x,\"ax\",%progbits\n .space 80\n .popsection");      // T351: the old place (the first one of this file in the section)
+__attribute__((noinline, long_call, section(".nwx"), target("arm"), optimize("Os")))
+#endif
+static u32 pw_lines(gba_t *g, u32 lines)           // line_dist: line ends to the next event
 {
     u32 v = g->vcount, k;
     if (IO16(g, 4) & 0x30) return lines;
@@ -849,6 +1022,9 @@ GBA_LATE static void ps_step(gba_t *g, u32 cyc)
     pw_late(g, cyc);
     if (!ps_n || v > ps_last + 3u) { if (ps_n == 2) { ps_full = 1; for (u32 k = 0; k < 4; k++) ps_cur[k] = p[ps_w[k]]; return; } gba_ps_at[++ps_n] = (u8)(v + 1); }
     ps_last = (u8)v; ps_take(p, ps_n);
+#ifdef __NDS__
+    __asm__ volatile("b 1f\n .space 2\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n .space 4\n1:");         // T392: the place of ps_scan (one line each 4 bytes: the compiler counts lines)
+#endif
 }
 // T268: a change after line 159 is not in the picture: its last palette is the one before it (The Lord of the Rings: the palette of the text
 // box comes at the end of line 159 when the box is closed; the whole picture had its colours).
@@ -873,7 +1049,8 @@ GBA_LATE u32 gba_ps_end(gba_t *g)                           // frame callback (l
     return n;
 }
 // The changed words from i on (ref follows: the next line sees only later changes): first | end << 16.
-GBA_LATE static u32 ps_scan(const u32a *p, u32 *ref, u32 i)
+#ifndef __NDS__
+static u32 ps_scan(const u32a *p, u32 *ref, u32 i)
 {
     u32 lo = 256, hi = 0;
     u32 qw[4] = { 256, 256, 256, 256 }, nw = 0;             // T200: a changed word in each quarter; T201: how many (not word 0: the backdrop has its own way)
@@ -885,13 +1062,37 @@ GBA_LATE static u32 ps_scan(const u32a *p, u32 *ref, u32 i)
     }
     return lo | hi << 16;
 }
+#endif
+#ifdef __NDS__
+#define MW_CORE
+#include "gba_inpic.h"                                       // T378
+#endif
+#ifdef __NDS__
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) static u32 ps_scan(const u32a *p, u32 *ref, u32 i)
+{
+    if (mw_look(p, ref, i)) { for (; i < 256; i++) ref[i] = p[i]; return 256 << 16; }      // T392: the change list has the colours: nothing here
+    u32 lo = 256, hi = 0;
+    u32 qw[4] = { 256, 256, 256, 256 }, nw = 0;             // T200: a changed word in each quarter; T201: how many (not word 0: the backdrop has its own way)
+    for (; i < 256; i++) if (p[i] != ref[i]) { if (lo == 256) lo = i; hi = i + 1; ref[i] = p[i]; if (i) { nw++; qw[i >> 6] = i; } }     // the next line: changes from here on
+    // T201: at least 16 words really changed. T200 took the distance: Driver 2 (backdrop per line and one far entry) paid the copies for nothing (-16 % on the DSi).
+    if (nw >= 16 && hi - lo > PW_W && (!(gba_pw & PS_ON) || ps_age)) {  // a whole palette: bands, from the next frame on
+        for (u32 k = 0; k < 4; k++) ps_w[k] = (u8)(qw[k] < 256 ? qw[k] : hi - 1);
+        gba_pw |= PS_ON; ps_ok = 0; ps_age = 0;
+    }
+    return lo | hi << 16;
+}
+#endif
 GBA_NWT3 __attribute__((optimize("Os"))) static void pw_check(gba_t *g, u32 cyc)            // before the event moves the line: a change belongs to the lines after this one
 {
 #if defined(ARM9) && !defined(ODSI_DEV)
-    __asm__ volatile("b 1f\n .space 1040\n1:");       // T218: the size it had: the functions behind it keep their addresses
+    __asm__ volatile("b 1f\n .space 960\n1:");       // T218: the size it had: the functions behind it keep their addresses
 #endif
+#ifdef __NDS__
+    if (gba_pw & MW_ON && (g->line_cycle + cyc >= CYC_HDRAW)) mw_step(g, cyc);      // T378
+#endif
+    if (!(IO16(g, 4) & 2) && g->line_cycle + cyc < CYC_LINE) return;
     const u32a *p = (const u32a *)(g->pal + 2 * gba_pw_lo);
-    if (gba_pw & PS_ON) ps_step(g, cyc);                    // T200
+    if (gba_pw & PS_ON) ps_step(g, cyc);                    // T200 
     u32 n = (gba_pw & 0xFF) >> 1, d = 0, v = g->vcount;
     if (v >= 160) { for (u32 i = 0; i < n; i++) pw_cur[i] = p[i]; return; }      // T156: VBlank: only the start values for line 0
     for (u32 i = 0; i < n; i++) d |= (p[i] != pw_cur[i]) << i;
@@ -912,9 +1113,9 @@ GBA_COLD u32 gba_pw_end(gba_t *g)                           // frame callback (l
     if (n) {
         if (h) for (u32 *r = gba_pw_rows + pw_line * n; pw_line < 160; pw_line++) for (u32 i = 0; i < n; i++) *r++ = pw_cur[i];
         pw_age = h ? 0 : pw_age + 1;
-        if (pw_age > 240) gba_pw &= PS_ON;
+        if (pw_age > 240) gba_pw &= PS_ON | 0x200;
     }
-    if (gba_pw_new) { gba_pw_lo = gba_pw_new & 0xFFFF; gba_pw = (gba_pw & PS_ON) | gba_pw_new >> 16; gba_pw_new = pw_age = 0; }
+    if (gba_pw_new) { gba_pw_lo = gba_pw_new & 0xFFFF; gba_pw = (gba_pw & (PS_ON | 0x200)) | gba_pw_new >> 16; gba_pw_new = pw_age = 0; }
     if (!gba_pw) pw_lo = pw_hi = pw_st = 0;                 // T219
     n = (gba_pw & 0xFF) >> 1; pw_line = pw_hit = 0;
     const u32a *p = (const u32a *)(g->pal + 2 * gba_pw_lo);
@@ -936,6 +1137,10 @@ GBA_COLD void gba_ln_snap(gba_t *g)
     gba_lnsnap[0] = io[0]; gba_lnsnap[1] = gba_lnsnap[2] = gba_lnsnap[3] = 0;
     for (u32 i = 4; i < 0x2C; i++) gba_lnsnap[i] = io[i];
 }
+#if defined(ARM9) && defined(__NDS__)
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os")))
+#endif
+void gba_ps_reset(void) { ps_seen = ps_idle = 0; mw_reset(); }              // T357: each game
 #endif
 #ifdef __NDS__
 __attribute__((noinline, long_call, section(".padcode")))   // in a filler: the linker's jump stubs do not move (Magi Nation +11 %)
@@ -944,11 +1149,12 @@ static void ps_look(gba_t *g)                               // T220: every 32 li
 {
     u32 v = g->vcount, d = 0;
 #ifdef __NDS__
+    gba_mw_poll(g);                                         // T378
     if (!v) gba_ln_snap(g);                                 // T211
 #endif
     if (!v) {
-        if ((gba_pw & PS_ON) && !ps_age) ps_seen = 1;       // the last picture had a band
-        if (ps_age > (ps_seen ? 3600u : 60u)) { gba_pw &= ~PS_ON; ps_idle = 1; }
+        if ((gba_pw & PS_ON) && !ps_age && ps_seen < 60) ps_seen++;       // the last picture had a band; T341: counted
+        if (ps_age > (ps_seen >= 60 ? 3600u : 60u)) { gba_pw &= ~PS_ON; ps_idle = 1; }
     }
     if (!ps_idle || v > 160 || (gba_pw & PS_ON)) return;
     const u32a *q = (const u32a *)g->pal;
@@ -993,7 +1199,10 @@ GBA_NWT3 void gba_tick(gba_t *g, u32 cyc) { u32 o = g->tm_owed; g->tm_owed = 0; 
 GBA_HOT static void line_tick(gba_t *g, u32 cyc)              // T126: the part of the video lines
 {
     u16 *stat = &IO16(g, 0x004);
-    if (__builtin_expect(gba_pw, 0) && ((*stat & 2) || g->line_cycle + cyc >= CYC_LINE)) pw_check(g, cyc);     // T153; T156: at the line end only
+    if (__builtin_expect(gba_pw, 0)) pw_check(g, cyc);      // T153; T156: at the line end only (T378: the test is there)
+#ifdef __NDS__
+    __asm__ volatile("b 1f\n .space 44\n1:");         // the size it had
+#endif
     g->line_cycle += cyc;
     // Each line in the span: HBlank start, then line end (a span can cover
     // many lines when events are skipped, see gba_event_dist).
@@ -1150,9 +1359,9 @@ u32 gba_hb_allines;                     // A/B: 1 = HBlank DMA only scenes stop 
 // (line ends, sound, timers) does not move when an HBlank event passes, so
 // gba_event_dist recomputes only this part after one (ev_split).
 u64 ev_oabs GBA_DTCMB;                  // T213: xl_io_ctl clears it. v150h: DTCM                     // absolute time of the next event other than HBlank
-static u64 ev_tabs GBA_DTCMB;           // T213: absolute time of the next event of the timers, the sound and the serial port (valid with ev_ok and ev_split)
-static u8 ev_sndoff GBA_DTCMB;          // T213: bit n: sound DMA n is off now, but the kept times count it as on (an early event: one extra sync)
-static u8 ev_split GBA_DTCMB, ev_hb GBA_DTCMB;   // v150g: DTCM;              // ev_oabs valid (with ev_ok); HBlank part active
+u64 ev_tabs GBA_DTCMB;           // T213: absolute time of the next event of the timers, the sound and the serial port (valid with ev_ok and ev_split)
+u8 ev_sndoff GBA_DTCMB;          // T213: bit n: sound DMA n is off now, but the kept times count it as on (an early event: one extra sync)
+u8 ev_split GBA_DTCMB, ev_hb GBA_DTCMB;   // v150g: DTCM;              // ev_oabs valid (with ev_ok); HBlank part active
 GBA_HOTD static inline u32 hb_dist(gba_t *g, u16 stat)
 {
     if ((stat & 2) && (gba_hb_lineend || gba_sync_all)) return CYC_LINE - g->line_cycle;
@@ -1251,6 +1460,7 @@ GBA_THUMB(".itcm.text.gbarel") static u32 ev_lines(gba_t *g, u64 t)
     bool hb = (stat & 0x10) || gba_sync_all;
     for (u32 n = 0; n < 4; n++) hb |= (IO16(g, 0xBA + 12 * n) & 0xB000) == 0xA000;
     u32 d = line_dist(g, stat), k = (u32)(ev_tabs - t);
+    evs.lin = (u32)(t - evs.base) + d;                       // T327
     if (k < d) d = k;
     ev_oabs = t + d;
     ev_hb = hb;
@@ -1259,7 +1469,10 @@ GBA_THUMB(".itcm.text.gbarel") static u32 ev_lines(gba_t *g, u64 t)
     return d;
 }
 static u32 ev_tdist GBA_DTCMB;                       // T213: event_dist_full's result without the line part
-GBA_HOTREL GBA_SMALL static u32 event_dist_full(gba_t *g, u32 *other)   // ~60 calls per frame: ITCM in release
+#ifdef __NDS__
+__attribute__((section(".twl.text"), noinline, long_call, target("arm"), optimize("Os")))   // T325: rare now (ev_fast)
+#endif
+static u32 event_dist_full(gba_t *g, u32 *other)   // ~60 calls per frame: ITCM in release
 {
     gba_tm_flush(g);
     u16 stat = IO16(g, 0x004);
@@ -1281,11 +1494,11 @@ GBA_HOTREL GBA_SMALL static u32 event_dist_full(gba_t *g, u32 *other)   // ~60 c
     u32 snd_k[2] = { 0, 0 };                            // per timer: overflows to the first refill (0: none)
     bool snd_all = false;
     if (!gba_snd_lazy && (IO16(g, 0x84) & 0x80)) {
-        // FIFO A/B fed by DMA1/DMA2 in sound mode (enabled, start = 3, dst = FIFO)
+        // FIFO A/B fed by DMA1/DMA2 in sound mode (enabled, start = 3)
         u32 fed = 0;                                    // bit 0: FIFO A, bit 1: FIFO B
         u16 c1 = IO16(g, 0xC6), c2 = IO16(g, 0xD2);
-        if ((c1 & 0xB000) == 0xB000) { u32 a = g->dma_dst[1] & ~3u; fed |= (a == 0x040000A0u) | (a == 0x040000A4u) << 1; }
-        if ((c2 & 0xB000) == 0xB000) { u32 a = g->dma_dst[2] & ~3u; fed |= (a == 0x040000A0u) | (a == 0x040000A4u) << 1; }
+        if ((c1 & 0xB000) == 0xB000) fed |= SND_FED(1, g->dma_dst[1] & ~3u);
+        if ((c2 & 0xB000) == 0xB000) fed |= SND_FED(2, g->dma_dst[2] & ~3u);
         if (fed) {
             u16 h = IO16(g, 0x82);
             for (u32 ch = 0; ch < 2; ch++) {
@@ -1357,6 +1570,69 @@ u32 gba_evcache_off GBA_DTCMB, gba_evcache_check GBA_DTCMB, gba_evcache_bad, gba
 #if defined(ARM9) && !defined(ODSI_DEV)
 #define gba_evcache_check 0
 #endif
+// T325: event_dist_full in one pass: the same result. Only a serial transfer, sound from a timer that counts another one and a changed prescaler take the full one.
+// T327: and the parts of it (evs).
+evs_t evs GBA_DTCMB;
+#ifdef __NDS__
+__attribute__((naked, used, noinline, section(".twl.text"), target("arm"))) static void ev_fast_place(void) { __asm__ volatile(".space 1236"); }      // T351: the old place
+__attribute__((section(".nwx"), long_call, target("arm")))
+#endif
+__attribute__((noinline, optimize("Os"))) static u32 ev_fast(gba_t *g, u32 *other)
+{
+    gba_tm_flush(g);
+    const u8 *io = g->io;
+#define EV_H(o) ((u32)*(const u16a *)(io + (o)))
+    u32 c1 = EV_H(0x106), stat = EV_H(4), lazy = g->irq_lazy, a1 = EV_H(0xC6), a2 = EV_H(0xD2), d = 0x7FFFFFFF, fed = 0, h = 0, sv = 0;
+    if (__builtin_expect(g->sio_on || gba_snd_lazy, 0)) goto full;
+    if (!(stat & 2) && g->line_cycle >= CYC_HDRAW) { *other = 0; return 1; }
+    ev_hb = (stat & 0x10) || (a1 & 0xB000) == 0xA000 || (a2 & 0xB000) == 0xA000 || (EV_H(0xBA) & 0xB000) == 0xA000 || (EV_H(0xDE) & 0xB000) == 0xA000 || gba_sync_all;
+    if (EV_H(0x84) & 0x80) {
+        h = EV_H(0x82);
+        if ((a1 & 0xB000) == 0xB000) fed |= SND_FED(1, g->dma_dst[1] & ~3u);
+        if ((a2 & 0xB000) == 0xB000) fed |= SND_FED(2, g->dma_dst[2] & ~3u);
+        // fed: bit 0, 1: FIFO A, B from timer 0; bit 4, 5: from timer 1
+        fed = (h & 0x400 ? (fed & 1) << 4 : fed & 1) | (h & 0x4000 ? (fed & 2) << 4 : fed & 2);
+        if (__builtin_expect((fed >> 4) && (c1 & 4), 0)) goto full;
+    }
+    evs.so[0] = evs.so[1] = 0x7FFFFFFF;
+    // Timer 3..0. up: control of the next one when that counts this one's overflows (0: it does not): each overflow is an event, with the next one's interrupt
+    // only the overflow that makes the next one overflow, when nothing counts that one (jth in event_dist_full).
+    for (u32 n = 4, up = 0; n--; ) {
+        u32 c = EV_H(0x102 + 4 * n), kk = 0, was = up, f = n > 1 ? 0 : (fed >> (4 * n)) & 3;
+        up = (c & 0x84) == 0x84 ? c | (was ? 0x10000u : 0) : 0;
+        if (!(c & 0x80) || (n && (c & 4))) continue;
+        u32 sh = (0xA860u >> ((c & 3) * 4)) & 15, last = *(const u32a *)&g->tm_last[n];
+        if (__builtin_expect(last >> sh, 0)) goto full;
+        if ((c & 0x40) && !((lazy >> n) & 1)) kk = 1;
+        else if (was) kk = (was & 0x10040u) == 0x40 && !((lazy >> (n + 1)) & 1) && !gba_casc_old ? 0x10000u - g->tm_counter[n + 1] : 1;
+        if (!(kk | f)) continue;
+        u32 x = ((0x10000u - g->tm_counter[n]) << sh) - last + g->tm_delay[n], per = (0x10000u - g->tm_reload[n]) << sh;
+        if (kk) { u64 y = (u64)(kk - 1) * per + x; if (y < d) d = (u32)y; }
+        for (u32 ch = 0; f; ch++, f >>= 1) if (f & 1) { u32 m = g->snd_n[ch]; evs.so[ch] = x + (m > 17 ? m - 17 : 0) * per; evs.per[ch] = per; sv |= 1u << ch; }
+    }
+    evs.oth = d; evs.sv = (u8)sv; evs.base = g->cycles - g->tick_pending;
+    for (u32 ch = 0; ch < 2; ch++) if (evs.so[ch] < d) d = evs.so[ch];
+    d = d ? d : 1;
+    ev_tdist = d;
+    { u32 dl = line_dist(g, stat); evs.lin = dl; if (dl < d) d = dl; }
+    *other = d;
+    if (ev_hb) { u32 dh = hb_dist(g, (u16)stat); if (dh < d) d = dh; }
+    return d;
+full:
+    evs.sv = 0;
+    return event_dist_full(g, other);
+#undef EV_H
+}
+#ifdef EV_CHECK
+unsigned long long gba_evf_n, gba_evf_bad;
+static u32 ev_chk(gba_t *g, u32 *other)
+{
+    u32 a, b, d = event_dist_full(g, &a), t = ev_tdist; u8 h = ev_hb; u32 e = ev_fast(g, &b);
+    gba_evf_n++; if (d != e || a != b || (a && (t != ev_tdist || h != ev_hb))) gba_evf_bad++;
+    *other = a; ev_tdist = t; ev_hb = h; return d;
+}
+#define ev_fast ev_chk
+#endif
 GBA_HOT u32 gba_event_dist(gba_t *g)
 {
     u64 t = g->cycles - g->tick_pending;
@@ -1400,7 +1676,7 @@ GBA_HOT u32 gba_event_dist(gba_t *g)
 #ifdef GBA_CACHESIM
     { extern unsigned long long gba_csim_evfull; gba_csim_evfull++; }
 #endif
-    u32 o, d = event_dist_full(g, &o);
+    u32 o, d = ev_fast(g, &o);
     ev_tabs = t + ev_tdist;
     ev_sndoff = 0;
     g->ev_abs = t + d;
@@ -1423,7 +1699,8 @@ __attribute__((noinline, cold)) u32 gba_ev_probe_dmac(gba_t *g, int n, u16 v)
     u8 hb0 = ev_hb, hl0 = g->hbl_lazy;
     *c = v;
     g->dma_dst[n] = *(const u32a *)&g->io[0xB4 + 12 * n] & (n == 3 ? 0x0FFFFFFF : 0x07FFFFFF);
-    u32 d = event_dist_full(g, &o);
+    u32 d = ev_fast(g, &o);
+    evs.sv = 0;                                         // (trial values)
     *c = c0; g->dma_dst[n] = d0; ev_hb = hb0; g->hbl_lazy = hl0;
     return d;
 }
@@ -1436,7 +1713,7 @@ __attribute__((noinline, cold)) u32 gba_ev_probe_dmac(gba_t *g, int n, u16 v)
 // (odsi_xl_dma, rs_sth) has seen: no event due, no lazy state, no prefetch. As io_write16 and dma_control_write do it, without
 // a sync: the time not yet ticked has no event (it ends before next_event, and the new event is not earlier).
 // Returns the store's cycles; 0: not this case, nothing changed.
-GBA_THUMB(".itcm.text.gbarel") __attribute__((used)) u32 xl_hbdma(gba_t *g, u32 a, u32 val)
+GBA_THUMB(".nwpad") __attribute__((used, aligned(32))) u32 xl_hbdma(gba_t *g, u32 a, u32 val)
 {
     u8 *io = &g->io[(a & 0x3FC) - 8];                               // SAD of the channel
     u32 w = !(a & 2), old = *(u16a *)(io + 10), v = w ? val >> 16 : val & 0xFFFF, n = (a >> 2) & 3;   // CNT_L of 0..3: 0xB8, 0xC4, 0xD0, 0xDC
@@ -1714,7 +1991,7 @@ GBA_NWS(io_read_cpu) GBA_ARMFN __attribute__((noinline)) static u16 io_read_cpu(
     case 0x07C: return v & 0x40FF;                                   // SOUND4CNT_H
     case 0x080: return v & 0xFF77;                                   // SOUNDCNT_L
     case 0x082: return v & 0x770F;                                   // SOUNDCNT_H (FIFO resets write-only)
-    case 0x084: return v & 0x0080;                                   // SOUNDCNT_X (channel flags: 0)
+    case 0x084: return v & 0x008F;                                   // SOUNDCNT_X (T382: with the voices that are on: psg_flags)
     case 0x066: case 0x06A: case 0x06E: case 0x076: case 0x07A: case 0x07E:
     case 0x086: case 0x08A: case 0x136: case 0x142: case 0x15A: case 0x206: case 0x20A: case 0x302:
         return 0;                                                    // unused, inside a readable block
@@ -1776,17 +2053,20 @@ GBA_NWS(lnlog_dma) __attribute__((noinline)) static void lnlog_dma(gba_t *g, u32
 // its slot: off >= 0x10 -> the core; else io_write16_ctl (main RAM: rare) logs the change.
 static void io_write16_core(gba_t *g, u32 off, u16 v) __asm__("io_write16_core") __attribute__((noinline));
 void io_write16(gba_t *g, u32 off, u16 v);
-__attribute__((noinline, long_call, used, section(".nwtail2"), target("arm")))
+__attribute__((noinline, long_call, used, section(".nwtail2"), target("thumb"), optimize("Os")))
 void io_write16_ctl(gba_t *g, u32 off, u16 v)
 {
     u32 o = off & 0x3FE;
     u16 old = IO16(g, o);
+    u32 ln = gba_lnlog_n;                // T374: every display register comes here (rare: the first run of a store, the interpreter). o: keep the mask 0x3FE, the compiler takes it for all callers of the core
     io_write16_core(g, o, v);            // o (even, < 0x400): as all callers (GCC's bit-CP facts for the core stay)
-    if ((o == 0 || o >= 8) && gba_lnlog && g->vcount < 160 && gba_lnlog_n + 2 <= gba_lnlog_max && IO16(g, o) != old) {
+    if ((o == 0 || o - 8 < 8) && gba_lnlog && g->vcount < 160 && gba_lnlog_n + 2 <= gba_lnlog_max && IO16(g, o) != old) {
         u32 *p = gba_lnlog + gba_lnlog_n;
         LNPUT(p, (u32)g->vcount << 24 | o << 16 | IO16(g, o), old);
         gba_lnlog_n += LNW;
     }
+    if (gba_lnlog_n != ln && !(g->line_cycle >> 9)) gba_lnlog[ln] -= 1u << 24;       // T374: before cycle 512 of a line: this line (line 0: mark 255)
+    __asm__ volatile("b 1f\n .space 6\n1:");       // the code behind keeps its address
 }
 __asm__(
     "    .section .nwram.text.io_write16_e, \"ax\", %progbits\n"
@@ -1795,10 +2075,10 @@ __asm__(
     "    .global io_write16\n"
     "    .type io_write16, %function\n"
     "io_write16:\n"
-    "    cmp r1, #0x10\n"
+    "    cmp r1, #0x58\n"
     "    bhs io_write16_core\n"
     "    ldr pc, 1f\n"
-    "1:  .word io_write16_ctl\n"
+    "1:  .word gba_pg_write\n"                    // T389 (gba_run.c): DISPCNT page changes, then io_write16_ctl
     "    .size io_write16, . - io_write16\n"
     "    .text\n");
 #define io_write16 io_write16_core
@@ -3149,7 +3429,7 @@ __attribute__((section(T79_SEC), naked, used, target("arm"))) void xl_dmago(void
         "    push    {r12, lr}\n"               // T124: the next time this site goes to rs_sth / rs_stw
         "    mov     r0, lr\n"
         "    mov     lr, pc\n"
-        "    ldr     pc, =rs_patch\n"
+        "    ldr     pc, =gba_pg_patch\n"          // T389
         "    pop     {r12, lr}\n"
         "    ldr     r11, =xl_sink\n"
         "    pop     {r1-r5}\n"

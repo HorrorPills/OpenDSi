@@ -7,7 +7,7 @@
 //
 // Level: each PSG channel at full volume spans a quarter of a Direct Sound
 // channel at 100 % (GBATEK SOUNDBIAS). Direct Sound plays at DS volume 127,
-// centred; a PSG channel at full volume, both sides: 32, centred.
+// centred; a PSG channel at full volume, both sides: 32, centred. T322: in quarters (0..127, the DS divides by 4).
 #include "psg.h"
 
 #define SEQ_CYC 32768u                      // 16.78 MHz / 512
@@ -39,6 +39,12 @@ static bool dac_on(const uint8_t *io, int c)
     return (reg(io, ENV_REG[c]) & 0xF800) != 0;
 }
 
+static int sweep_next(const psg_t *s, const uint8_t *io)
+{
+    int d = s->freq1 >> (io[0x60] & 7);
+    return io[0x60] & 8 ? s->freq1 - d : s->freq1 + d;
+}
+
 static void trigger(psg_t *s, const uint8_t *io, int c)
 {
     uint16_t e = reg(io, ENV_REG[c]);
@@ -49,6 +55,7 @@ static void trigger(psg_t *s, const uint8_t *io, int c)
     if (c == 0) {
         s->freq1 = reg(io, CTL_REG[0]) & 0x7FF;
         s->sweep_t = 0;
+        if ((io[0x60] & 7) && sweep_next(s, io) > 2047) s->on[0] = false;     // T381 (GBATEK: checked at the start too)
     }
 }
 
@@ -64,9 +71,9 @@ static void step_sweep(psg_t *s, const uint8_t *io)
     unsigned r = io[0x60], t = (r >> 4) & 7, n = r & 7;
     if (!s->on[0] || !t || ++s->sweep_t < t) return;
     s->sweep_t = 0;
-    int d = s->freq1 >> n, f = (r & 8) ? s->freq1 - d : s->freq1 + d;
+    int f = sweep_next(s, io);
+    if (n && f >= 0 && f <= 2047) { s->freq1 = (uint16_t)f; f = sweep_next(s, io); }      // T381: and once more after the step
     if (f > 2047) s->on[0] = false;
-    else if (n && f >= 0) s->freq1 = (uint16_t)f;
 }
 
 static void step_envelope(psg_t *s, const uint8_t *io)
@@ -116,9 +123,9 @@ void psg_frame(psg_t *s, const uint8_t *io, const uint8_t trig[4], psg_out_t out
         } else
             level = s->vol[c] * 4u;
         unsigned left = (l & (0x1000u << c)) ? vl : 0, right = (l & (0x0100u << c)) ? vr : 0;
-        // vol = 16 * level * ratio * (left + right) / 8, rounded.
-        unsigned num = 16u * level * ratio * (left + right), den = 60u * 4u * 8u;
-        o->vol = (uint8_t)((num + den / 2) / den);
+        // vol = 4 * 16 * level * ratio * (left + right) / 8, rounded.
+        unsigned num = 16u * level * ratio * (left + right), den = 60u * 8u, vol = (num + den / 2) / den;
+        o->vol = (uint8_t)(vol > 127 ? 127 : vol);
         o->pan = left + right ? (uint8_t)((127u * right + (left + right) / 2) / (left + right)) : 64;
         o->on = master && s->on[c] && dac_on(io, c) && o->vol;
         uint16_t ctl = reg(io, CTL_REG[c]);

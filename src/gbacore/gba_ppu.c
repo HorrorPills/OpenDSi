@@ -86,7 +86,6 @@ static void affine_line(const gba_t *g, int bg, int y, u16 *line, u8 *prio, int 
     int o = bg == 2 ? 0x20 : 0x30;
     s16 pa = (s16)IO16(g, o), pb = (s16)IO16(g, o + 2), pc = (s16)IO16(g, o + 4), pd = (s16)IO16(g, o + 6);
 #ifndef __NDS__
-    if (!(pa | pb | pc | pd)) pa = pd = 0x100;   // T67 host: never-set matrix = 0100h after the BIOS (as the DS path; Rocket Power)
 #endif
     s32 rx = (s32)((*(const u32a *)&g->io[o + 8]) << 4) >> 4;
     s32 ry = (s32)((*(const u32a *)&g->io[o + 12]) << 4) >> 4;
@@ -225,7 +224,6 @@ static void bitmap_affine_line(const gba_t *g, int mode, u16 dc, int y, u16 *lin
     s16 pa = (s16)IO16(g, 0x20), pb = (s16)IO16(g, 0x22), pc = (s16)IO16(g, 0x24), pd = (s16)IO16(g, 0x26);
     s32 rx = (s32)((*(const u32a *)&g->io[0x28]) << 4) >> 4;
     s32 ry = (s32)((*(const u32a *)&g->io[0x2C]) << 4) >> 4;
-    if (!(pa | pb | pc | pd)) pa = pd = 0x100;   // never-set matrix: 0100h after the BIOS (the DS bitmap path does the same; Racing Gears)
     int bw = mode == 5 ? 160 : W, bh = mode == 5 ? 128 : 160;
     u32 page = (mode != 3 && (dc & 0x10)) ? 0xA000 : 0;
     s32 sx = rx + pb * y, sy = ry + pd * y;

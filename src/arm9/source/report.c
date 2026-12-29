@@ -116,6 +116,23 @@ COLD static size_t words(char *o, size_t at, size_t n, const char *key, const ch
     b[k] = 0;
     return put(o, at, n, key, b);
 }
+// T363: the time; for a DS game also "card": pictures of the ARM9, card requests (last, in work), SD errors
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) static size_t secs(char *o, size_t at, size_t n, const char *l, const char *t, char *b)
+{
+    static const char f[4][5] = { "vbl9", "req", "cur", "errs" }; char a[48], *q = a;
+    unsigned long ms = l[0] == 'T' && l[1] == '=' ? strtoul(l + 2, NULL, 10) : 0;
+    if (!val(t, "ran", b, 7)) snprintf(b, 50, "%lu", ms / 1000 % 1000000);
+    at = put(o, at, n, "secs", b);
+    if (!nds || !val(t, "errs", b, 11)) return at;
+    for (int i = 0; i < 4; i++) q += snprintf(q, 12, "%s%s", i ? " " : "", val(t, f[i], b, 11) ? b : "0");
+    return put(o, at, n, "card", a);
+}
+// T365: a crash of OpenDSi itself (no game): 8 words of its own program around the crash
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) static size_t text(char *o, size_t at, size_t n, const char *t, const char *rom)
+{
+    const char *p = rom[0] == '-' && !strncmp(t, "CODE ", 5) ? strstr(t, "words=") : NULL;
+    return p ? words(o, at, n, "text", p + 6, false) : at;
+}
 COLD static size_t one(char *o, size_t n, char *rec, const char *ver, const char *rom)  // rec: the lines from EXCEPTION or HANG on
 {
     char a[96], b[50], w[50]; size_t at = 0, k = 0; bool hang = false, fail = false;
@@ -137,8 +154,8 @@ COLD static size_t one(char *o, size_t n, char *rec, const char *ver, const char
             w[k] = 0;
             at = put(o, at, n, "why", w);
             at = put(o, at, n, "pc", val(t, "pc", b, 9) ? b : "");
-            unsigned long ms = l[0] == 'T' && l[1] == '=' ? strtoul(l + 2, NULL, 10) : 0;
-            if (!val(t, "ran", b, 7)) snprintf(b, sizeof(b), "%lu", ms / 1000 % 1000000); at = put(o, at, n, "secs", b);
+            at = secs(o, at, n, l, t, b);
+            __asm__ volatile(".space 72");
         } else if (!strncmp(t, "REGS ", 5)) {
             static const char *const r[16] = { "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr", "r15" };
             char s[16 * 9 + 1]; k = 0; s[0] = 0;
@@ -147,6 +164,7 @@ COLD static size_t one(char *o, size_t n, char *rec, const char *ver, const char
             if (val(t, "lr", b, 9) && strlen(b) == 8) at = put(o, at, n, "lr", b);
         } else if (!strncmp(t, "STACK ", 6)) { const char *p = strstr(t, "words="); if (p) at = words(o, at, n, "stack", p + 6, true); }
         else if (!strncmp(t, "GBA_HANG ", 9) && val(t, "pc", b, 9) && strlen(b) == 8) at = put(o, at, n, "gpc", b);
+        else at = text(o, at, n, t, rom);
     }
     return at;
 }

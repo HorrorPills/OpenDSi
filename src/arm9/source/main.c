@@ -449,6 +449,7 @@ GBA_COLD static void batch_all(uint32_t frames, const char *list)
         if (st) { *st++ = 0; ef = strchr(st, '\t'); if (ef) { *ef++ = 0; ks = strchr(ef, '\t'); if (ks) { *ks++ = 0; ms = strchr(ks, '\t'); if (ms) *ms++ = 0; } } }
         static uint32_t mdef; static bool mdef_set;
         if (!mdef_set) { mdef = gba_measure_from; mdef_set = true; }
+        if (ms) batch_play = strchr(ms, 'P') != NULL;           // T329: "1200P": this item in play mode (native speed)
         gba_measure_from = ms && *ms ? (uint32_t)atoi(ms) : mdef;
 #ifdef ODSI_IPROF
         { extern uint32_t gba_iprof_auto; if (gba_iprof_auto) { gba_iprof_lo = gba_measure_from; gba_iprof_hi = ef ? (uint32_t)atoi(ef) : frames; } }   // IPROF AUTO: this ROM's window

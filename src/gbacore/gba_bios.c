@@ -63,7 +63,7 @@ static void cpu_set(gba_t *g, u32 src, u32 dst, u32 ctl, bool fast)
 
 // Output writer: WRAM gets bytes, VRAM needs 16-bit units.
 typedef struct { gba_t *g; u32 dst; bool vram; u16 hold; int have; } out_t;
-static void out_byte(out_t *o, u8 b)
+static inline __attribute__((always_inline)) void out_byte(out_t *o, u8 b)
 {
     if (!o->vram) { gba_write8(o->g, o->dst++, b); return; }
     if (!o->have) { o->hold = b; o->have = 1; return; }
@@ -82,11 +82,121 @@ u8 *gba_out_span(gba_t *g, u32 a, u32 bytes, bool half);
 void gba_out_done(gba_t *g, u32 a, u32 bytes, u32 writes);
 const u8 *gba_in_seg(gba_t *g, u32 a, u32 *left);
 
-// T160: LZ77 straight into the target memory (lz77 below went through the bus for every byte). Same bytes, marks, write count and
-// scratch window as lz77. false: nothing changed (target not in one plain piece, or the source can lie in the target).
-static bool lz77_direct(gba_t *g, u32 src, u32 dst, u32 size, bool vram)
+// T350: LZ77 straight into the target memory. A work area (LZ_AREA bytes) holds the last LZ_N bytes and the next LZ_N; full
+// parts go to the target in blocks. Same bytes, marks and write count as the loop in lz77_all. A copy that starts before the first
+// byte reads the memory before the target, as the BIOS does. false: nothing changed (target not in one plain piece, or the source
+// can lie in the target).
+#ifdef __NDS__
+#define LZ_HOT __attribute__((section(".twlz.text"), noinline, target("arm"), optimize("O2")))
+#define LZ_COLD __attribute__((section(".twlz.text"), noinline, target("thumb"), optimize("Os")))
+// n bytes, upwards; d and s have the same place in a word
+__attribute__((naked, used, noinline, section(".twlz.text"), target("arm"))) static void lz_move(u8 *d, const u8 *s, u32 n)
 {
-    u8 *const dh = gba_out_span(g, dst, size, vram), *win = g->scratch;
+    __asm__ volatile(
+        "1: tst r0, #3\n beq 2f\n subs r2, r2, #1\n ldrcsb r3, [r1], #1\n strcsb r3, [r0], #1\n bhi 1b\n bxls lr\n"
+        "2: subs r2, r2, #32\n bcc 4f\n stmfd sp!, {r4-r9, lr}\n"
+        "3: ldmia r1!, {r3-r9, r12}\n subs r2, r2, #32\n stmia r0!, {r3-r9, r12}\n bcs 3b\n ldmfd sp!, {r4-r9, lr}\n"
+        "4: adds r2, r2, #28\n bcc 6f\n"
+        "5: ldr r3, [r1], #4\n subs r2, r2, #4\n str r3, [r0], #4\n bcs 5b\n"
+        "6: adds r2, r2, #4\n bxeq lr\n"
+        "7: ldrb r3, [r1], #1\n subs r2, r2, #1\n strb r3, [r0], #1\n bne 7b\n bx lr\n");
+}
+#else
+#define LZ_HOT __attribute__((noinline))
+#define LZ_COLD __attribute__((noinline))
+static void lz_move(u8 *d, const u8 *s, u32 n) { while (n--) *d++ = *s++; }
+#endif
+#define LZ_N 960u
+#define LZ_AREA (2 * LZ_N + 224)          // place of the target in a cache line (31), a group writes at most 8 * 18 bytes, + 3 of the last copy
+_Static_assert(LZ_AREA + 31 <= GBA_SCRATCH_SIZE, "work area");
+#ifdef __NDS__
+__attribute__((section(".twl.bss"))) u8 *gba_lz_buf;      // fast memory for it (xlate.c nwx_init), or NULL: the scratch buffer
+#else
+u8 *gba_lz_buf;
+#endif
+static inline __attribute__((always_inline)) u8 *lz_area(gba_t *g, const u8 *dh) { return (u8 *)(((uintptr_t)(gba_lz_buf ? gba_lz_buf : g->scratch) + 31) & ~(uintptr_t)31) + ((uintptr_t)dh & 31); }
+typedef struct { u8 *stop; const u8 *lo; uintptr_t far; u8 *dh, *n0; u32 done, dst; gba_t *g; } lz_t;       // (lz_run knows the order)
+__attribute__((used)) LZ_COLD static u8 *lz_early(const lz_t *z, u8 *d, u32 disp, u32 len)       // a copy that starts before the first byte
+{
+    for (; len; len--, d++) {
+        s32 o = (s32)(z->done + (u32)(d - z->n0)) - (s32)disp;
+        *d = o < 0 ? gba_read8(z->g, z->dst + (u32)o) : d - disp >= z->lo ? d[-(s32)disp] : z->dh[o];
+    }
+    return d;
+}
+// Groups from *p on until p >= pe or the work area is full (d >= stop); the last one may write more than asked for: into the work area only.
+#ifdef __NDS__
+__attribute__((naked, used, noinline, section(".twlz.text"), target("arm"), aligned(32))) static const u8 *lz_run(const u8 *p, const u8 *pe, u8 **dp, const lz_t *z)
+{   // r0 p, r1 pe, r2 d, r3 stop, r4 the flags (a 1 behind the last one), r5 lo, r6 far, lr dh
+    __asm__ volatile(
+        " stmfd sp!, {r2-r11, lr}\n ldr r2, [r2]\n ldmia r3, {r3, r5, r6, lr}\n"
+        "1: ldrb r4, [r0], #1\n movs r4, r4, lsl #24\n beq 8f\n orr r4, r4, #0x800000\n"
+        "2: movs r4, r4, lsl #1\n ldrccb r7, [r0], #1\n strccb r7, [r2], #1\n bcc 2b\n beq 9f\n"                    // single bytes
+        "3: ldrb r7, [r0], #1\n ldrb r8, [r0], #1\n and r9, r7, #15\n add r10, r2, r7, lsr #4\n orr r9, r8, r9, lsl #8\n add r10, r10, #3\n"   // r9 distance - 1, r10 the end
+        " sub r7, r2, r9\n cmp r7, r5\n bls 6f\n cmp r9, #3\n bcc 5f\n"                                               // r7 = q + 1
+        "4: ldrb r8, [r7, #-1]\n ldrb r9, [r7]\n ldrb r11, [r7, #1]\n ldrb r12, [r7, #2]\n add r7, r7, #4\n"
+        " strb r8, [r2]\n strb r9, [r2, #1]\n strb r11, [r2, #2]\n strb r12, [r2, #3]\n add r2, r2, #4\n cmp r2, r10\n bcc 4b\n"
+        "44: mov r2, r10\n movs r4, r4, lsl #1\n ldrccb r7, [r0], #1\n strccb r7, [r2], #1\n bcc 2b\n bne 3b\n"
+        "9: cmp r0, r1\n cmpcc r2, r3\n bcc 1b\n ldr r1, [sp]\n str r2, [r1]\n ldmfd sp!, {r2-r11, pc}\n"
+        "5: ldrb r8, [r7, #-1]!\n cmp r9, #2\n ldrneb r11, [r7, r9]\n beq 55f\n"                                      // distance 1, 2
+        "54: strb r8, [r2]\n strb r11, [r2, #1]\n strb r8, [r2, #2]\n strb r11, [r2, #3]\n add r2, r2, #4\n cmp r2, r10\n bcc 54b\n b 44b\n"
+        "55: ldrb r11, [r7, #1]\n ldrb r12, [r7, #2]\n"                                                               // distance 3
+        "56: strb r8, [r2], #1\n strb r11, [r2], #1\n strb r12, [r2], #1\n cmp r2, r10\n bcc 56b\n b 44b\n"
+        "6: add r7, r7, r6\n cmp r7, lr\n bhi 4b\n"                                                                   // older than the work area: from the target
+        " stmfd sp!, {r0, r1, r3, lr}\n mov r1, r2\n add r2, r9, #1\n sub r3, r10, r1\n ldr r0, [sp, #20]\n ldr r12, 7f\n mov lr, pc\n bx r12\n"
+        " ldmfd sp!, {r0, r1, r3, lr}\n b 44b\n"
+        "7: .word lz_early\n"
+        "8: ldrb r7, [r0]\n ldrb r8, [r0, #1]\n ldrb r9, [r0, #2]\n ldrb r10, [r0, #3]\n strb r7, [r2]\n strb r8, [r2, #1]\n strb r9, [r2, #2]\n strb r10, [r2, #3]\n"
+        " ldrb r7, [r0, #4]\n ldrb r8, [r0, #5]\n ldrb r9, [r0, #6]\n ldrb r10, [r0, #7]\n strb r7, [r2, #4]\n strb r8, [r2, #5]\n strb r9, [r2, #6]\n strb r10, [r2, #7]\n"
+        " add r0, r0, #8\n add r2, r2, #8\n b 9b\n");
+}
+#else
+static const u8 *lz_run(const u8 *p, const u8 *pe, u8 **dp, const lz_t *z)
+{
+    u8 *d = *dp;
+            do {                // groups; the last one may write more than asked for: into the work area only
+        u32 f = *p++;
+        if (!f) {
+            u32 a = p[0], b = p[1], c = p[2], e = p[3];
+            d[0] = (u8)a; d[1] = (u8)b; d[2] = (u8)c; d[3] = (u8)e;
+            a = p[4]; b = p[5]; c = p[6]; e = p[7];
+            d[4] = (u8)a; d[5] = (u8)b; d[6] = (u8)c; d[7] = (u8)e;
+            d += 8; p += 8;
+            continue;
+        }
+        f = f << 24 | 0x800000u;
+        do {
+            if (!(f & 0x80000000u)) { *d++ = *p++; continue; }
+            u32 b1 = p[0], b2 = p[1], len = (b1 >> 4) + 3, disp = ((b1 & 15) << 8 | b2) + 1;
+            const u8 *q = d - disp;
+            u8 *const e = d + len;
+            p += 2;
+            if (q < z->lo) {
+        q = (const u8 *)((uintptr_t)q + z->far);
+        if (__builtin_expect(disp > z->done + (u32)(d - z->n0), 0)) { d = lz_early(z, d, disp, len); continue; }
+            } else if (disp < 4) {
+        u32 a = q[0], b = q[disp >> 1];
+        if (disp == 3) { u32 c = q[2]; do { d[0] = (u8)a; d[1] = (u8)b; d[2] = (u8)c; d += 3; } while (d < e); }
+        else do { d[0] = (u8)a; d[1] = (u8)b; d[2] = (u8)a; d[3] = (u8)b; d += 4; } while (d < e);
+        d = e;
+        continue;
+            }
+            do {
+        u32 a = q[0], b = q[1], c = q[2], w = q[3];
+        q += 4;
+        d[0] = (u8)a; d[1] = (u8)b; d[2] = (u8)c; d[3] = (u8)w;
+        d += 4;
+            } while (d < e);
+            d = e;
+        } while ((f <<= 1) != 0x80000000u);
+    } while (p < pe && d < z->stop);
+    *dp = d;
+    return p;
+}
+#endif
+LZ_HOT static bool lz77_fast(gba_t *g, u32 src, u32 dst, u32 size, bool vram)
+{
+    u8 *const dh = gba_out_span(g, dst, size, vram);
     if (!dh || !size) return false;
     u32 sr = src >> 24, left = 0, beat = 0;
     if (sr != 2 && sr != 3 && (sr < 8 || sr > 0xC)) return false;
@@ -96,50 +206,42 @@ static bool lz77_direct(gba_t *g, u32 src, u32 dst, u32 size, bool vram)
         if (most > left || (s < dh + size && dh < s + most)) return false;
         left = 0;
     }
-    u8 *d = dh, *const end = dh + size, last = end[-1];
+    u8 *const n0 = lz_area(g, dh) + LZ_N, *d = n0;
+    lz_t z = { n0, n0, 0, dh, n0, 0, dst, g };
     const u8 *sp = NULL;
-    while (d < end) {
-        LONG_BEAT(beat);
-        u8 tmp[17];
-        const u8 *p;
-        if (left < 17) sp = gba_in_seg(g, src, &left);
-        bool edge = left < 17;                                  // one group (at most 17 bytes) can cross the end of the piece
-        if (edge) {
-            u32 f = tmp[0] = gba_read8(g, src), n = 8;
-            for (; f; f &= f - 1) n++;
-            for (u32 i = 1; i <= n; i++) tmp[i] = gba_read8(g, src + i);
-            p = tmp;
-        } else p = sp;
-        const u8 *const p0 = p;
-        u32 flags = (u32)*p++ << 24;
-        if (!flags && end - d >= 8) {
-            d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = p[3]; d[4] = p[4]; d[5] = p[5]; d[6] = p[6]; d[7] = p[7];
-            d += 8; p += 8;
-        } else for (int i = 0; i < 8 && d < end; i++, flags <<= 1) {
-            if (!(flags & 0x80000000u)) { *d++ = *p++; continue; }
-            u32 b1 = p[0], len = (b1 >> 4) + 3, disp = (((b1 & 15) << 8) | p[1]) + 1;
-            p += 2;
-            if (len > (u32)(end - d)) len = (u32)(end - d);
-            while (len && disp > (u32)(d - dh)) { *d = win[((u32)(d - dh) - disp) & 0xFFF]; d++; len--; }     // before the start: the old window
-            const u8 *q = d - disp;
-            for (; len; len--) *d++ = *q++;
+    for (;;) {
+        const u32 rest = size - z.done;
+        u8 *const stop = n0 + (rest < LZ_N ? rest : LZ_N);
+        z.stop = stop; z.far = (uintptr_t)dh + z.done - (uintptr_t)n0;       // far: work area -> target
+        while (d < stop) {
+            u8 tmp[17];
+            const u8 *p, *pe;
+            if (left < 17) sp = gba_in_seg(g, src, &left);
+            const bool edge = left < 17;                        // one group (at most 17 bytes) can cross the end of the piece
+            if (edge) {
+                u32 f = tmp[0] = gba_read8(g, src), n = 8;
+                for (; f; f &= f - 1) n++;
+                for (u32 i = 1; i <= n; i++) tmp[i] = gba_read8(g, src + i);
+                p = tmp; pe = tmp + 1;
+            } else { p = sp; pe = sp + left - 16; }
+            const u8 *const p0 = p;
+            p = lz_run(p, pe, &d, &z);
+            u32 used = (u32)(p - p0);
+            src += used;
+            if (edge) left = 0;
+            else { sp += used; left -= used; }
         }
-        u32 used = (u32)(p - p0);
-        src += used;
-        if (edge) left = 0;
-        else { sp += used; left -= used; }
+        if (rest <= LZ_N) { lz_move(dh + z.done, n0, vram ? rest - (size & 1) : rest); break; }     // 16-bit writes: an odd last byte is never written
+        lz_move(dh + z.done, n0, LZ_N);
+        lz_move(n0 - LZ_N, n0, (u32)(d - n0));
+        d -= LZ_N; z.done += LZ_N; z.lo = n0 - LZ_N;
+        if (gba_long_beat && !(++beat & 63)) gba_long_beat();
     }
-    for (u32 o = size > 4096 ? size - 4096 : 0; o < size; ) {       // the window as lz77 leaves it
-        u32 w = o & 0xFFF, n = 4096 - w < size - o ? 4096 - w : size - o;
-        memcpy(win + w, dh + o, n);
-        o += n;
-    }
-    if (vram && (size & 1)) { end[-1] = last; size--; }             // 16-bit writes: an odd last byte is never written
+    if (vram) size &= ~1u;
     gba_out_done(g, dst, size, vram ? size >> 1 : size);
     return true;
 }
-
-static void lz77(gba_t *g, u32 src, u32 dst, bool vram)
+LZ_COLD static void lz77_all(gba_t *g, u32 src, u32 dst, bool vram)
 {
     u32 beat = 0;
     u32 hdr = gba_read32(g, src);
@@ -149,7 +251,7 @@ static void lz77(gba_t *g, u32 src, u32 dst, bool vram)
     // Keep a copy of output for back-references (VRAM writes are 16-bit).
     // GBA LZ77: displacement <= 4096, so a 4 KB ring is enough (was 256 KB
     // of static memory); it lives in the shared GBA scratch buffer.
-    if (lz77_direct(g, src, dst, size, vram)) { GBA_CYC(g, size * 3); return; }
+    if (lz77_fast(g, src, dst, size, vram)) { GBA_CYC(g, size * 3); return; }
     u8 *win = g->scratch;
     while (done < size) {
         LONG_BEAT(beat);
@@ -173,6 +275,13 @@ static void lz77(gba_t *g, u32 src, u32 dst, bool vram)
     }
     GBA_CYC(g, size * 3);
 }
+static __attribute__((noinline)) void lz77(gba_t *g, u32 src, u32 dst, bool vram)
+{
+    lz77_all(g, src, dst, vram);
+#ifdef __NDS__
+    __asm__ volatile("b 1f\n .space 2046\n 1:");                       // T350: the old place and size
+#endif
+}
 
 // T243: RLE, difference filters and Huffman straight into the target memory, as lz77_direct (they went through the bus for every
 // unit). Same bytes, marks and write counts. false: nothing done, the loops below do it.
@@ -191,7 +300,7 @@ static inline u8 in_byte(in_t *s)
     return *s->p++;
 }
 // Source of at most `most` bytes: Game Pak, or RAM in one piece that the target does not touch.
-static bool in_plain(gba_t *g, u32 src, u32 most, const u8 *dh, u32 size)
+static inline __attribute__((always_inline)) bool in_plain(gba_t *g, u32 src, u32 most, const u8 *dh, u32 size)
 {
     u32 r = src >> 24, left;
     if (r - 8 <= 4) return true;
@@ -199,32 +308,53 @@ static bool in_plain(gba_t *g, u32 src, u32 most, const u8 *dh, u32 size)
     const u8 *s = gba_in_seg(g, src, &left);
     return most <= left && !(s < dh + size && dh < s + most);
 }
-BIOS_COLD static bool rle_direct(gba_t *g, u32 src, u32 dst, bool vram)
+LZ_HOT static bool rle_fast(gba_t *g, u32 src, u32 dst, bool vram)          // T350: as lz77_fast
 {
     u32 size = gba_read32(g, src) >> 8;
     src += 4;
     u8 *const dh = gba_out_span(g, dst, size, vram);
     if (!dh || !size || !in_plain(g, src, 2 * size + 2, dh, size)) return false;
-    in_t s = { g, NULL, 0, src };
-    u8 *d = dh, *const end = dh + size, last = end[-1];
-    u32 beat = 0;
-    while (d < end) {
-        LONG_BEAT(beat);
-        u32 f = in_byte(&s), len = (f & 0x7F) + 1;
-        if (f & 0x80) {
-            u8 v = in_byte(&s);
-            len += 2;
-            if (len > (u32)(end - d)) len = (u32)(end - d);
-            for (; len; len--) *d++ = v;
-        } else {
-            if (len > (u32)(end - d)) len = (u32)(end - d);
-            for (; len; len--) *d++ = in_byte(&s);
+    u8 *const n0 = lz_area(g, dh), *d = n0;                     // a block writes at most 130 bytes, + 3
+    const u8 *p = NULL;
+    u32 beat = 0, left = 0;
+    for (u32 done = 0;; done += LZ_N) {
+        const u32 rest = size - done;
+        u8 *const stop = n0 + (rest < LZ_N ? rest : LZ_N);
+        while (d < stop) {
+            u8 tmp[132];
+            if (left < 132) p = gba_in_seg(g, src, &left);
+            const u8 *s = p;
+            const bool edge = left < 132;                       // one block can cross the end of the piece
+            u32 f = edge ? gba_read8(g, src) : *p, len = (f & 0x7F) + 1, used = f & 0x80 ? 2 : len + 1;
+            if (edge) { for (u32 i = 1; i < used; i++) tmp[i] = gba_read8(g, src + i); s = tmp; }
+            src += used;
+            if (edge) left = 0; else { p += used; left -= used; }
+            s++;
+            u8 *const e = d + len + (f & 0x80 ? 2 : 0);
+            if (f & 0x80) {
+                u32 v = *s;
+                do { d[0] = (u8)v; d[1] = (u8)v; d[2] = (u8)v; d[3] = (u8)v; d += 4; } while (d < e);
+            } else do {
+                u32 a = s[0], b = s[1], c = s[2], w = s[3];
+                s += 4;
+                d[0] = (u8)a; d[1] = (u8)b; d[2] = (u8)c; d[3] = (u8)w;
+                d += 4;
+            } while (d < e);
+            d = e;
         }
+        if (rest <= LZ_N) { lz_move(dh + done, n0, vram ? rest - (size & 1) : rest); break; }      // 16-bit writes: an odd last byte is never written
+        lz_move(dh + done, n0, LZ_N);
+        lz_move(n0, n0 + LZ_N, (u32)(d - n0) - LZ_N);
+        d -= LZ_N;
+        if (gba_long_beat && !(++beat & 63)) gba_long_beat();
     }
-    if (vram && (size & 1)) { end[-1] = last; size--; }             // 16-bit writes: an odd last byte is never written
+    if (vram) size &= ~1u;
     gba_out_done(g, dst, size, vram ? size >> 1 : size);
     return true;
 }
+#ifdef __NDS__
+__attribute__((naked, used, noinline, section(".latez"), target("arm"))) static void rle_place(void) { __asm__ volatile(".space 1016"); }      // T350: the place of the old unpacker (nothing behind it moves)
+#endif
 BIOS_COLD static bool diff_direct(gba_t *g, u32 src, u32 dst, int unit, bool vram)
 {
     u32 size = gba_read32(g, src) >> 8;
@@ -523,6 +653,166 @@ static void swi_stop(gba_t *g)
     }
     g->halted = true;
 }
+// T316: the BIOS sound driver. Interface: GBATEK. The mixing is our own. All state is in the game's work area (so it is in a savestate too).
+// Header (+04h-+13h are "user access prohibited", used here as below), channels at +50h (40h each), buffers at +350h (right) and +980h (left).
+#ifdef __NDS__
+#define SND_FN __attribute__((section(".twl.text"), noinline, long_call, target("arm"), optimize("O2")))
+#define SND_RO __attribute__((section(".twl.rodata")))
+#else
+#define SND_FN __attribute__((noinline))
+#define SND_RO
+#endif
+#define SA_PTR   0x03007FF0u            // GBATEK: the BIOS keeps the address of the work area here
+#define SA_ID    0x4F444E53u            // ours: a work area made by snd_init (a game's own library has another word: not touched)
+#define SA_CNT   0x04u                  // u8 periods until the DMAs start again; u8 +5 reverb
+#define SA_CH    0x06u                  // u8 channels, u8 +7 master volume (0-15)
+#define SA_SPF   0x08u                  // u16 samples per picture, u16 +0Ah periods in the buffer
+#define SA_VCH   0x50u
+#define SA_PCM   0x350u
+#define SA_BUF   0x630u
+#define SA_END   0xFB0u
+SND_RO static const u16 snd_spf[12] = { 96, 132, 176, 224, 264, 304, 352, 448, 528, 608, 672, 704 };     // 5734 ... 42048 Hz: 280896 cycles / these = whole cycles
+SND_FN static void snd_dma(gba_t *g, u32 sa, bool on)
+{
+    for (u32 k = 0; k < 2; k++) {
+        u32 r = 0x040000BC + 12 * k;
+        gba_write16(g, r + 10, 0);
+        if (!on) continue;
+        gba_write32(g, r, sa + SA_PCM + k * SA_BUF);
+        gba_write32(g, r + 4, 0x040000A0 + 4 * k);
+        gba_write16(g, r + 8, 4);
+        gba_write16(g, r + 10, 0xB600);                       // sound FIFO, 32 bit, repeat
+    }
+}
+SND_FN static void snd_zero(gba_t *g, u32 a, u32 n) { for (u32 i = 0; i < n; i += 4) gba_write32(g, a + i, 0); }
+SND_FN static void snd_rate(gba_t *g, u32 sa, u32 k)          // k 1-12
+{
+    u32 n = snd_spf[k - 1];
+    gba_write16(g, 0x04000102, 0);
+    snd_dma(g, sa, false);
+    snd_zero(g, sa + SA_PCM, 2 * SA_BUF);
+    gba_write16(g, sa + SA_SPF, (u16)n);
+    gba_write16(g, sa + SA_SPF + 2, (u16)(SA_BUF / n));
+    gba_write8(g, sa + SA_CNT, (u8)(SA_BUF / n));
+    snd_dma(g, sa, true);
+    gba_write16(g, 0x04000100, (u16)(0x10000 - 280896 / n));
+    gba_write16(g, 0x04000102, 0x80);
+}
+SND_FN static void snd_mode(gba_t *g, u32 sa, u32 m)
+{
+    if (m & 0x80) gba_write8(g, sa + SA_CNT + 1, (u8)(m & 0x7F));
+    u32 c = m >> 8 & 15, v = m >> 12 & 15, f = m >> 16 & 15, b = m >> 20 & 15;
+    if (c) {
+        gba_write8(g, sa + SA_CH, (u8)(c > 12 ? 12 : c));
+        for (u32 i = 0; i < 12; i++) gba_write8(g, sa + SA_VCH + 0x40 * i, 0);
+    }
+    if (v) gba_write8(g, sa + SA_CH + 1, (u8)v);
+    if (b >= 8 && b <= 11) gba_write16(g, 0x04000088, (u16)((gba_read16(g, 0x04000088) & 0x3FFF) | (b - 8) << 14));
+    if (f >= 1 && f <= 12) snd_rate(g, sa, f);
+}
+// One call per picture: the envelopes, then the next period of the buffer (the one after the period that plays now).
+SND_FN static void snd_main(gba_t *g, u32 sa)
+{
+    u32 spf = gba_read16(g, sa + SA_SPF), np = gba_read16(g, sa + SA_SPF + 2), cnt = gba_read8(g, sa + SA_CNT);
+    if (spf < 96 || spf > 704 || !np || np > 16) return;
+    u32 at = np - (cnt > np ? np : cnt) + 1, out = sa + SA_PCM + (at >= np ? 0 : at * spf);
+    u32 rev = gba_read8(g, sa + SA_CNT + 1) & 0x7F, nc = gba_read8(g, sa + SA_CH), mv = (gba_read8(g, sa + SA_CH + 1) & 15) + 1, per = 280896 / spf, live = 0;
+    struct { u32 c, data, pos, frac, step, size, loop, cw, w; s32 vr, vl; } ch[12];
+    if (nc > 12) nc = 12;
+    for (u32 i = 0; i < nc; i++) {
+        u32 c = sa + SA_VCH + 0x40 * i, h = gba_read32(g, c), sf = h & 0xFF, ad = gba_read32(g, c + 4), env = gba_read8(g, c + 9);
+        if (!(sf & 0xC7)) continue;
+        u32 wp = gba_read32(g, c + 0x24), size = 0, stat = 0;
+        if (wp >= 0x02000000 && wp < 0x0E000000) { stat = gba_read16(g, wp + 2); size = gba_read32(g, wp + 12); }
+        if (!size || size > 0x02000000 || (sf & 0xC0) == 0xC0) { gba_write8(g, c, 0); continue; }    // nothing to play, or stopped before it began
+        if (sf & 0x80) { env = 0; sf = 3; gba_write32(g, c + 0x18, 0); gba_write32(g, c + 0x1C, 0); }
+        if (sf & 0x40) { env = env * (ad >> 24) >> 8; if (!env) sf = 0; }
+        else if ((sf & 3) == 3) { env += ad & 0xFF; if (env >= 255) { env = 255; sf = 2; } }
+        else if ((sf & 3) == 2) { u32 su = ad >> 16 & 0xFF; env = env * (ad >> 8 & 0xFF) >> 8; if (env <= su) { env = su; sf = 1; } if (!env) sf = 0; }
+        gba_write8(g, c, (u8)sf); gba_write8(g, c + 9, (u8)env);
+        if (!sf) continue;
+        ch[live].c = c; ch[live].data = wp + 16; ch[live].size = size;
+        ch[live].loop = gba_read32(g, wp + 8); if (!(stat & 0x4000) || ch[live].loop >= size) ch[live].loop = ~0u;
+        ch[live].pos = gba_read32(g, c + 0x18); ch[live].frac = gba_read32(g, c + 0x1C) & 0xFFFF;
+        // step 16.16 = fr / (2^24 / per). Bit 3 of byte 1: one sample per output sample (Rampage: fr is not a frequency there)
+        ch[live].step = h & 0x800 ? 0x10000 : (u32)((unsigned long long)gba_read32(g, c + 0x20) * per >> 8);
+        ch[live].vr = (s32)((h >> 16 & 0xFF) * env * mv >> 12); ch[live].vl = (s32)((h >> 24) * env * mv >> 12);
+        ch[live].cw = ~0u; ch[live].w = 0;
+        live++;
+    }
+    for (u32 o = 0; o < spf; o += 4) {
+        s32 r[4] = { 0, 0, 0, 0 }, l[4] = { 0, 0, 0, 0 };
+        if (rev) {                                            // what is still in the buffer from the last round comes back, on both sides
+            u32 a = gba_read32(g, out + o), b = gba_read32(g, out + SA_BUF + o);
+            for (u32 k = 0; k < 4; k++) l[k] = r[k] = ((s32)(s8)(a >> 8 * k) + (s8)(b >> 8 * k)) * (s32)rev;
+        }
+        for (u32 i = 0; i < live; i++) {
+            if (!ch[i].data) continue;
+            u32 pos = ch[i].pos, fr = ch[i].frac;
+            for (u32 k = 0; k < 4; k++) {
+                if (pos >= ch[i].size) {
+                    if (ch[i].loop == ~0u) { gba_write8(g, ch[i].c, 0); ch[i].data = 0; break; }
+                    pos = ch[i].loop + (pos - ch[i].size) % (ch[i].size - ch[i].loop);
+                }
+                u32 a = ch[i].data + pos;
+                if ((a & ~3u) != ch[i].cw) { ch[i].cw = a & ~3u; ch[i].w = gba_read32(g, a & ~3u); }
+                s32 x = (s8)(ch[i].w >> 8 * (a & 3));
+                if (fr) {
+                    a++;
+                    if ((a & ~3u) != ch[i].cw) { ch[i].cw = a & ~3u; ch[i].w = gba_read32(g, a & ~3u); }
+                    x = x * 256 + (((s8)(ch[i].w >> 8 * (a & 3)) - x) * (s32)(fr >> 8));
+                } else x *= 256;
+                r[k] += x * ch[i].vr >> 8; l[k] += x * ch[i].vl >> 8;
+                fr += ch[i].step & 0xFFFF; pos += (ch[i].step >> 16) + (fr >> 16); fr &= 0xFFFF;
+            }
+            ch[i].pos = pos; ch[i].frac = fr;
+        }
+        u32 a = 0, b = 0;
+        for (u32 k = 0; k < 4; k++) {
+            s32 x = r[k] >> 8, y = l[k] >> 8;
+            x = x > 127 ? 127 : x < -128 ? -128 : x; y = y > 127 ? 127 : y < -128 ? -128 : y;
+            a |= (u32)(x & 0xFF) << 8 * k; b |= (u32)(y & 0xFF) << 8 * k;
+        }
+        gba_write32(g, out + o, a); gba_write32(g, out + SA_BUF + o, b);
+    }
+    for (u32 i = 0; i < live; i++) if (ch[i].data) { gba_write32(g, ch[i].c + 0x18, ch[i].pos); gba_write32(g, ch[i].c + 0x1C, ch[i].frac); }
+}
+// The time of these calls is not counted (as before: the calls did nothing). A real console needs time for the mixing, but an interrupt can come in
+// between there; here the call is one step, and a long one would hold back the game's HBlank interrupts.
+SND_FN static void snd_swi(gba_t *g, u32 n)
+{
+    u32 sa = n == 0x1A ? g->r[0] : gba_read32(g, SA_PTR);
+    if ((sa & 3) || ((sa >> 24) != 2 && (sa >> 24) != 3) || (n != 0x1A && gba_read32(g, sa) != SA_ID)) return;
+    switch (n) {
+    case 0x1A:                                                // SoundDriverInit
+        snd_zero(g, sa, SA_PCM);
+        gba_write32(g, SA_PTR, sa);
+        gba_write32(g, sa, SA_ID);
+        gba_write16(g, 0x04000084, 0x80);
+        gba_write16(g, 0x04000082, (u16)((gba_read16(g, 0x04000082) & 3) | 0xA90C));    // A: right, B: left, full volume, timer 0, both FIFOs empty
+        snd_mode(g, sa, 0x94F800);                            // 8 channels, volume 15, 13379 Hz, 8 bits
+        break;
+    case 0x1B: snd_mode(g, sa, g->r[0]); break;               // SoundDriverMode
+    case 0x1C: snd_main(g, sa); break;                        // SoundDriverMain
+    case 0x1D: {                                              // SoundDriverVSync
+        u32 c = gba_read8(g, sa + SA_CNT);
+        if (!c) break;                                        // stopped (28h)
+        if (!--c) { c = gba_read16(g, sa + SA_SPF + 2); snd_dma(g, sa, true); }
+        gba_write8(g, sa + SA_CNT, (u8)c);
+        break;
+    }
+    case 0x1E:                                                // SoundChannelClear
+        for (u32 i = 0; i < 12; i++) gba_write8(g, sa + SA_VCH + 0x40 * i, 0);
+        snd_zero(g, sa + SA_PCM, 2 * SA_BUF);
+        break;
+    case 0x28:                                                // SoundDriverVSyncOff
+        snd_dma(g, sa, false);
+        gba_write8(g, sa + SA_CNT, 0);
+        snd_zero(g, sa + SA_PCM, 2 * SA_BUF);
+        break;
+    case 0x29: gba_write8(g, sa + SA_CNT, 1); break;          // SoundDriverVSyncOn: the next 1Dh starts the DMAs
+    }
+}
 bool gba_hle_swi(gba_t *g, u32 n)
 {
     u32 *r = g->r;
@@ -654,12 +944,13 @@ bool gba_hle_swi(gba_t *g, u32 n)
     case 0x11: lz77(g, r[0], r[1], false); return true;
     case 0x12: lz77(g, r[0], r[1], true); return true;
     case 0x13: huff(g, r[0], r[1]); return true;
-    case 0x14: case 0x15: if (!rle_direct(g, r[0], r[1], n & 1)) rle(g, r[0], r[1], n & 1); return true;
+    case 0x14: case 0x15: if (!rle_fast(g, r[0], r[1], n & 1)) rle(g, r[0], r[1], n & 1); return true;
     case 0x16: case 0x17: case 0x18: if (!diff_direct(g, r[0], r[1], n == 0x18 ? 2 : 1, n == 0x17)) diff_unfilter(g, r[0], r[1], n == 0x18 ? 2 : 1, n == 0x17); return true;
     case 0x27: if (r[2] & 0x80) swi_stop(g); else g->halted = true; return true;   // CustomHalt (Halt or Stop)
-    case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E:    // BIOS sound driver: not
-    case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:    // implemented. These only
-    case 0x28: case 0x29: case 0x2A:                          // make sound: the game goes on.
+    case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E:    // BIOS sound driver (T316)
+    case 0x28: case 0x29: snd_swi(g, n); return true;
+    case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:    // not implemented (not documented): these only
+    case 0x2A:                                                // make sound: the game goes on.
         return true;
     case 0x19: return true;                                 // SoundBias: no audio yet
     case 0x1F: {                                            // MidiKey2Freq

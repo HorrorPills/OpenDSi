@@ -210,6 +210,7 @@ typedef struct gba_s {
     u8 snd_r[2], snd_n[2];
     void (*on_sample)(void *ctx, int ch, s8 v);   // frontend audio (NULL = none)     // 1 KB VRAM blocks written since the frontend copied them (96 bits)         // set on every save-chip write (frontend writes the .sav, clears it)
     bool flash_id_mode;
+    u8 snd_z[2];           // T361: silence of FIFO channel A / B in the output ring (gba_audio.c; not saved; in a hole of the struct)
     int flash_bank;
     int flash_cmd;
 
@@ -395,6 +396,33 @@ void gba_spin_late_reset(gba_t *g);
 void gba_tm_settle(gba_t *g);
 // T125: before any use of tm_counter / tm_last / tm_delay, a reload, or the sound FIFOs outside gba_tick
 static inline __attribute__((always_inline)) void gba_tm_flush(gba_t *g) { if (__builtin_expect(g->tm_owed, 0)) gba_tm_settle(g); }
+// T327: what the next event of the timers and the sound was made of, in cycles from 'base': the overflow at which each FIFO asks for data (so; valid: bit in sv),
+// all other timer events (oth), the lines (lin). Right as long as ev_ok is set.
+typedef struct { u64 base; u32 so[2], per[2], oth, lin; u8 sv; } evs_t;       // per (T331): cycles per sample; a new timer setting clears ev_ok
+extern evs_t evs;
+extern u64 ev_oabs, ev_tabs;
+extern u8 ev_split, ev_hb, ev_sndoff;
+// FIFO ch asks dk samples later than before. false: not known, ev_ok cleared (a new search).
+static inline __attribute__((always_inline)) bool ev_sfix(gba_t *g, u32 ch, u32 dk)
+{
+    if (g->ev_ok && ev_split && ((evs.sv >> ch) & 1)) {
+        u32 x = evs.so[ch] + dk * evs.per[ch];
+        if (!(x >> 30)) {
+            evs.so[ch] = x;
+            if (evs.so[ch ^ 1] < x) x = evs.so[ch ^ 1];
+            if (evs.oth < x) x = evs.oth;
+            ev_tabs = evs.base + x;
+            return true;
+        }
+    }
+    g->ev_ok = 0;
+    return false;
+}
+#ifdef __NDS__
+__attribute__((long_call))
+#endif
+void ev_sfix_c(gba_t *g, u32 ch, u32 dk);
+#define GBAA_RING 8192u                      // T360: bytes of an output ring (gba_audio.c)
 void *gba_atan_state(u32 i, u32 *n);
 void gba_rtc_write(gba_t *g, u32 a, u16 v);  // port write (0x080000C4-C9)
 void gba_rtc_patch(gba_t *g, u8 *page0);     // port values into a (re)loaded ROM page 0

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.8
+
+- Fixed missing text and graphics in some GBA games.
+- Improved GBA sound accuracy and volume.
+- Improved GBA graphics accuracy.
+
 ## 0.5.7
 
 - Fixed Mario & Luigi: Bowser's Inside Story.

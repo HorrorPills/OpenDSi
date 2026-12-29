@@ -128,7 +128,7 @@ odsi_xl_dma:
     mov     r0, lr
     mov     r1, r11             @ T212: a store: the host address of the register
     mov     lr, pc
-    ldr     pc, =rs_patch
+    ldr     pc, =gba_pg_patch
     pop     {r12, lr}
     b       .Ldone2
 
@@ -197,7 +197,7 @@ xl_unm:
     push    {r12, lr}
     mov     r0, lr
     mov     lr, pc
-    ldr     pc, =rs_patch
+    ldr     pc, =gba_pg_patch
     pop     {r12, lr}
 1:  pop     {r1-r5}
     ldr     pc, =odsi_xl_io

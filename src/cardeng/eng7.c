@@ -41,8 +41,9 @@ static void sd_step(void)
     uint32_t s = st();
     if ((J.st == ST_DATA || J.st == ST_END) && (s & ERRS)) {           // stop, a pause, the same piece again
         SH->errs++;
-        if (!J.wr) SH->prog -= J.k - J.left;
-        R16(SD + 0x08) = 1; J.t = 2000; J.st = ST_PAUSE;
+        // T363: go on at the sector that failed: the ones before it are given out already, nothing may write there again
+        if (!J.wr) { uint32_t g = J.k - J.left; J.p += g * 512; J.sector += g; J.n -= g; }
+        sd_stop(); J.t = 2000; J.st = ST_PAUSE;                        // T363: also empties the buffer (else the next command gets no answer)
         return;
     }
     switch (J.st) {
@@ -74,7 +75,9 @@ static void sd_step(void)
             sec_out((const uint32_t *)(void *)J.q);
         } else {
             if (lost || !(R16(SD + 0x100) & 0x100)) return;
-            sec_in((uint32_t *)(void *)J.q); SH->prog++;
+            sec_in((uint32_t *)(void *)J.q);
+            if (st() & ERRS) return;                                   // T363: its checksum was wrong (known only after the data): the next call reads the piece again
+            SH->prog++;
         }
         J.q += 512;
         if (!--J.left) J.st = ST_END;
@@ -371,7 +374,7 @@ void irq_tick(const uint32_t *bios)
     if ((J.st != ST_DATA && J.st != ST_END) || J.sector != ls || J.left != ll) { ls = J.sector; ll = J.left; if (J.st == ST_NONE || J.st == ST_READY || J.left != J.k) busy = 0; }
     else if (++busy == (SH->test == 908 ? 360u : 600u)) box(BOX_CARD, SH->p0[2]);
     else if (busy % 120 == 30) for (uint32_t i = 0; i < 64; i++) step();     // (perhaps only the game never lets the ARM7 rest)
-    else if (busy % 120 == 119) { SH->errs++; if (!J.wr) SH->prog -= J.k - J.left; sd_stop(); J.t = 2000; J.st = ST_PAUSE; if (SH->test == 907) lost = 0; }
+    else if (busy % 120 == 119) { SH->errs++; if (!J.wr) { uint32_t g = J.k - J.left; J.p += g * 512; J.sector += g; J.n -= g; } sd_stop(); J.t = 2000; J.st = ST_PAUSE; if (SH->test == 907) lost = 0; }
     if ((SH->test == 907 || SH->test == 908) && SH->vbl7 == 300) lost = 1;
     held = R16(0x04000130) & 0x30C ? 0 : held + 1;
     if (held >= 60 && !want) { want = 1; if (still >= 120) box(BOX_STILL, SH->p0[2]); }      // the player leaves a frozen game

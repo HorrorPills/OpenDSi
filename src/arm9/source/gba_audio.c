@@ -24,23 +24,24 @@ int odsi_memcmp(const void *a, const void *b, size_t n);   // T109 (nwcode.c)
 #define memcmp odsi_memcmp
 #endif
 
+_Static_assert(8192 == GBAA_RING, "gba_mem.c copies into the ring (T360)");
 #define RING 8192                       // samples per channel (power of 2)
-static s8 *ring GBA_DTCMB;               // v150g: DTCM                        // [2][RING]
+s8 *ring __asm__("gbaa_ring") GBA_DTCMB;               // v150g: DTCM                        // [2][RING]
 void *gbaa_bufs(int i);                 // v148q: ring / psg_buf address (GBA_HEAP log)
 static gba_t *ag;
-static u32 wpos[2] GBA_DTCMB;            // v150h: DTCM                     // samples written (absolute)
+u32 wpos[2] __asm__("gbaa_wpos") GBA_DTCMB;            // v150h: DTCM                     // samples written (absolute)
 static u32 last_t;
 static bool ref_time(u32 *stamp, u8 *ch); static bool ref_due(u32 stamp, u32 ch);   // T199: PSG in step with the streams
 #define COLD9 __attribute__((noinline, long_call, section(".late9x")))
 
 // PSG channels 1-4 (psg.c), updated once per frame.
 static psg_t psg;
-static s8 *psg_buf;                     // wave (32), 7-bit noise (508), 15-bit noise (32764)
+static s8 *psg_buf;                     // wave (64), 7-bit noise (508), 15-bit noise (32764)
 static psg_out_t psg_sent[4];
 static u32 psg_notes, psg_cmds;
 #define PSG_BUF_WAVE   0
-#define PSG_BUF_NOISE7 32
-#define PSG_BUF_NOISE  (32 + PSG_NOISE7_LEN + 4)            // word aligned
+#define PSG_BUF_NOISE7 64
+#define PSG_BUF_NOISE  (64 + PSG_NOISE7_LEN + 4)            // word aligned
 #define PSG_BUF_SIZE   (PSG_BUF_NOISE + PSG_NOISE15_LEN)
 
 GBA_NWS(psg_send) static void psg_send(const psg_out_t out[4])
@@ -62,17 +63,18 @@ GBA_NWS(psg_send) static void psg_send(const psg_out_t out[4])
 // T199: the PSG channels are heard at once, the FIFO streams ~110 ms later: music that uses both was out of step. The settings of
 // each frame wait until the player of the FIFO stream reaches that frame.
 #define PQ 16
-static struct { psg_out_t o[4]; s8 w[32]; u32 stamp; u8 ch, timed; } pq[PQ] __attribute__((section(".late9x.d")));
+static struct { psg_out_t o[4]; s8 w[64]; u32 stamp; u8 ch, timed; } pq[PQ] __attribute__((section(".twl.bss")));
+static u8 pq_pad[0x480] __attribute__((used, aligned(4), section(".late9x.d")));       // T322: its old place: the code and data behind stay
 static u8 pq_h, pq_t;
 static void psg_apply(psg_out_t out[4], const s8 *w)
 {
-    if (memcmp(w, psg_buf + PSG_BUF_WAVE, 32)) {
-        memcpy(psg_buf + PSG_BUF_WAVE, w, 32);
-        DC_FlushRange(psg_buf + PSG_BUF_WAVE, 32);
+    if (memcmp(w, psg_buf + PSG_BUF_WAVE, 64)) {
+        memcpy(psg_buf + PSG_BUF_WAVE, w, 64);
+        DC_FlushRange(psg_buf + PSG_BUF_WAVE, 64);
     }
     bool change = false;
     for (int c = 0; c < 4; c++) {
-        if (c == 3 && out[c].duty != psg_sent[c].duty) out[c].restart = 1;   // other noise table
+        if (c >= 2 && out[c].duty != psg_sent[c].duty) out[c].restart = 1;   // other noise table; T322: 32 or 64 digits
         if (out[c].on && out[c].restart) psg_notes++;
         if (out[c].on != psg_sent[c].on || (out[c].on && (out[c].restart || out[c].duty != psg_sent[c].duty
                 || out[c].vol != psg_sent[c].vol || out[c].pan != psg_sent[c].pan || out[c].period != psg_sent[c].period)))
@@ -85,13 +87,14 @@ static void psg_apply(psg_out_t out[4], const s8 *w)
 }
 
 COLD9 static void rec_frame(void);
-COLD9 static void psg_update(void)
+__attribute__((used, naked, noinline, target("arm"), section(".late9x"))) static void psg_pad(void) { __asm__(".space 344"); }     // T322: as pq_pad
+__attribute__((noinline, long_call, section(".twl.text"))) static void psg_update(void)
 {
     rec_frame();
     if (!psg_buf) return;
     u32 h = pq_h & (PQ - 1);
     psg_frame(&psg, ag->io, ag->psg_trig, pq[h].o);
-    psg_wave(pq[h].w, &ag->io[0x90]);
+    psg_wave(pq[h].w, &ag->io[0xE0]); psg_wave(pq[h].w + 32, &ag->io[ag->io[0x70] & 0x20 ? 0x90 : 0xE0]);     // T322: the selected bank, then the other one
     pq[h].timed = ref_time(&pq[h].stamp, &pq[h].ch);
     pq_h++;
     psg_out_t out[4]; const s8 *w = NULL; u8 rs = 0;
@@ -114,7 +117,7 @@ void gbaa_prealloc(void)
     if (!psg_buf) {
         psg_buf = aligned_alloc(32, (PSG_BUF_SIZE + 31) & ~31);
         if (!psg_buf) return;
-        memset(psg_buf, 0, PSG_BUF_WAVE + 32);
+        memset(psg_buf, 0, PSG_BUF_WAVE + 64);
         psg_noise(psg_buf + PSG_BUF_NOISE7, PSG_NOISE7_LEN, true);
         psg_noise(psg_buf + PSG_BUF_NOISE, PSG_NOISE15_LEN, false);
         DC_FlushRange(psg_buf, PSG_BUF_SIZE);
@@ -184,6 +187,7 @@ typedef struct {
     u32 w0, z;                          // write position at the last frame; cleared up to here
     s32 lat, lead;                      // wanted / present samples ahead of the player
     u32 rate;
+    s32 avg;                            // T379: the distance, smoothed over ~16 frames (x 16)
     u64 played;                         // samples played, 16.16
     sev_t key, q[8];                    // last queued settings; queue
 } sst_t;
@@ -200,17 +204,20 @@ GBA_NWS(gbaa_sample) void gbaa_sample(void *ctx, int ch, s8 v)
 }
 
 // T174: n bytes of a FIFO (32-byte ring, from position q on), then z zeros. By words when both sides have the same alignment.
-typedef u32 __attribute__((may_alias)) u32r;
-GBA_NWT3 __attribute__((noinline, optimize("O2"))) void gbaa_run(u32 ch, const u8 *fifo, u32 q, u32 n, u32 z)
+// T361: k samples of a FIFO that no DMA feeds: the rest of its bytes, then silence. A ring full of zeros needs no more of them.
+GBA_NWT3 __attribute__((noinline, optimize("O2"))) void gbaa_run(gba_t *g, u32 ch, u32 k)
 {
-    s8 *d = ring + ch * RING; u32 w = wpos[ch];
-    wpos[ch] = w + n + z;
-    if (!((q ^ w) & 3)) {
-        for (; n && (w & 3); n--) d[w++ & (RING - 1)] = (s8)fifo[q++ & 31];
-        for (; n >= 4; n -= 4, w += 4, q += 4) *(u32r *)(d + (w & (RING - 1))) = *(const u32r *)(fifo + (q & 31));
-    }
-    for (; n; n--) d[w++ & (RING - 1)] = (s8)fifo[q++ & 31];
-    for (; z; z--) d[w++ & (RING - 1)] = 0;
+    u32 m = g->snd_n[ch], w = wpos[ch];
+    if (!m && g->snd_z[ch] == 255) { wpos[ch] = w + k; return; }
+    u32 q = g->snd_r[ch], d = m < k ? m : k;
+    g->snd_r[ch] = (u8)((q + d) & 31); g->snd_n[ch] = (u8)(m - d);
+    if (!g->on_sample) return;
+    s8 *o = ring + ch * RING;
+    wpos[ch] = w + k; k -= d;
+    if (d) g->snd_z[ch] = 0;
+    for (; d; d--) o[w++ & (RING - 1)] = (s8)g->snd_fifo[ch][q++ & 31];
+    for (; k; k--) o[w++ & (RING - 1)] = 0;
+    if (__builtin_expect(ch > 1, 0)) __asm__ volatile(".space 20");          // never: the code behind keeps its address
 }
 
 COLD9 static void snd_reset(void)
@@ -229,6 +236,7 @@ void gbaa_begin(gba_t *g)
     last_t = cpuGetTiming();
     g->on_sample = ring ? gbaa_sample : NULL;
     psg_begin();
+    __asm__ volatile("nop\n nop");                         // (keeps the size)
     rec_begin();
 }
 
@@ -287,9 +295,24 @@ COLD9 static void use(sst_t *s, const sev_t *e)
         s->nom = (u32)((u64)e->per * 16756991u / 16777216u);
         s->rate = 16777216u / e->per;
         s32 l = (s32)(s->rate * 11 / 100);
-        s->lat = l < 1000 ? 1000 : l > WINIT ? WINIT : l;
+        s->lat = l < 600 ? 600 : l > WINIT ? WINIT : l;
     }
     s->vol = e->vol; s->pan = e->pan;
+}
+
+// T380: a stream that starts again with another rate after a silence (Thunderbirds: 4 kHz since the start of the game, then 8 kHz): only the held value
+// waits in the ring, and it was played at the old rate first (240 ms late). The n new samples go to the wanted distance and the new rate counts at once.
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) static u32 snd_again(sst_t *s, s8 *r, u32 p, u32 n, const sev_t *e)
+{
+    u32 from = s->w0, to; s8 v = r[(from - 1) & (RING - 1)];
+    sev_t now = *e; now.vol = s->vol; now.pan = s->pan;          // T381: the rate counts now, the volume with the first new sample
+    use(s, &now); s->key = *e; s->qt = s->qh; snd_events++;
+    s32 d = s->lat - (s32)n;                                  // with them the distance is the wanted one
+    to = p + (u32)(d < 64 ? 64 : d); s->q[s->qh & 7] = *e; s->q[s->qh++ & 7].pos = to;
+    if ((s32)(to - from) > 0) { for (u32 i = n; i--;) r[(to + i) & (RING - 1)] = r[(from + i) & (RING - 1)]; for (u32 a = from; a != to; a++) r[a & (RING - 1)] = v; }
+    else for (u32 i = 0; i < n; i++) r[(to + i) & (RING - 1)] = r[(from + i) & (RING - 1)];
+    s->w0 = to; s->avg = (s32)(to + n - p) * 16;
+    return (s32)(to - from) > 0 ? from : to;                  // changed from here on
 }
 
 // Once per GBA frame: start, settings, distance between writer and player.
@@ -306,16 +329,24 @@ COLD9 static void snd_frame(void)
             if (!n) continue;
             if (e.per < 256 || e.per >= 0x2000 || n > 2000) { wpos[ch] = s->w0 = WINIT; continue; }
             use(s, &e); s->key = e; s->now = s->nom;
-            u32 at = (u32)s->lat;                             // the player starts at 0: silence up to lat, then these samples
+            u32 at = (u32)s->lat > n ? (u32)s->lat - n : 0;   // the player starts at 0: silence, then these samples; T381: together lat (was lat + n: 1 % too fast for 2 s)
             if (at != WINIT) { memmove(r + at, r + WINIT, n); memset(r + at + n, 0, WINIT - at); }
             s->played = 0; s->w0 = at; wpos[ch] = at + n; s->z = 0; s->on = 1; act[ch] = 1; snd_starts++;
             DC_FlushRange(r, RING);
-            s->lead = (s32)wpos[ch]; s->w0 = wpos[ch]; s->last = r[(wpos[ch] - 1) & (RING - 1)];
+            s->lead = (s32)wpos[ch]; s->avg = s->lead * 16; s->w0 = wpos[ch]; s->last = r[(wpos[ch] - 1) & (RING - 1)];
             continue;
         }
         s->played += ((u64)dt << 16) / (2u * s->now);
         u32 p = pos_now(s), w = wpos[ch], dirty = s->w0; s32 lead = (s32)(w - p);
-        s->idle = !n || e.per < 256 || e.per >= 0x2000;       // stopped, or a timer that is no sound rate (V-Rally 3: 1 Hz)
+        u32 was = s->idle;
+        s->idle = !n || e.per < 256 || e.per >= 0x2000 ? was < 255 ? was + 1 : 255 : 0;       // stopped, or a timer that is no sound rate (V-Rally 3: 1 Hz); T380: for how many pictures
+        if (e.per != s->key.per && !s->idle && was * s->rate > 64u * (u32)s->lat && n <= 2000) { dirty = snd_again(s, r, p, n, &e); w = s->w0 + n; lead = (s32)(w - p); }
+        if (s->idle) e.per = s->key.per;                      // T373: volume and side also while it is stopped
+        if (e.per != s->key.per || e.vol != s->key.vol || e.pan != s->key.pan) {
+            e.pos = s->w0; s->key = e; snd_events++;
+            if ((u8)(s->qh - s->qt) == 8) use(s, &s->q[s->qt++ & 7]);
+            s->q[s->qh++ & 7] = e;
+        }
         if (s->idle) {                                        // the GBA plays nothing new: hold the last value (off: 0)
             snd_idle++; w = s->w0; lead = (s32)(w - p);
             if (lead < s->lat) {
@@ -323,11 +354,6 @@ COLD9 static void snd_frame(void)
                 fill(r, w, p + (u32)s->lat, mon ? s->last : 0); w = p + (u32)s->lat;
             }
         } else {
-            if (e.per != s->key.per || e.vol != s->key.vol || e.pan != s->key.pan) {
-                e.pos = s->w0; s->key = e; snd_events++;
-                if ((u8)(s->qh - s->qt) == 8) use(s, &s->q[s->qt++ & 7]);
-                s->q[s->qh++ & 7] = e;
-            }
             if (lead < 32 || lead > RING - HEAD) {            // dry (a long stop) or too far ahead (no speed limit)
                 u32 to = p + (u32)s->lat, k = n > (u32)s->lat ? (u32)s->lat : n;
                 if (lead < 32) {                              // the new samples after a silence
@@ -355,11 +381,14 @@ COLD9 static void snd_frame(void)
         s->lead = lead = (s32)(w - p);
         u32 z1 = p - 64;                                      // behind the player: silence (a stop of the console is no loop of sound)
         if ((s32)(z1 - s->z) > 0) { if (z1 - s->z > RING - HEAD) s->z = z1 - 1024; fill(r, s->z, z1, 0); flush_span(r, s->z, z1); s->z = z1; }
-        // Settings the player has reached; 1 % faster while far ahead (the DS screen is 0.17 % faster than the GBA's).
+        // Settings the player has reached. T379: the DS screen is 0.17 % faster than the GBA's, so the sound would come later and later. The more
+        // the distance is over the wanted one, the faster the player: 1/32 of the part that is too much (0.17 % at 5 % too much), 1 % at most.
         u32 v0 = s->vol, a0 = s->pan;
         while (s->qt != s->qh && (s32)(p - s->q[s->qt & 7].pos) >= 0) use(s, &s->q[s->qt++ & 7]);
-        s->fast = s->fast ? lead > s->lat * 9 / 8 : lead > s->lat * 3 / 2;
-        u32 now = s->fast ? s->nom * 99 / 100 : s->nom;
+        s->avg += lead - s->avg / 16;
+        s32 far = s->avg / 16 - s->lat; u32 cut = far <= 0 ? 0 : s->nom * (u32)far / ((u32)s->lat * 32); if (cut > s->nom / 100) cut = s->nom / 100;
+        u32 now = s->nom - cut; s->fast = cut > s->nom / 200;
+        if (now + 1 == s->now || now == s->now + 1) now = s->now;       // one step (0.08 %) is no reason for a message
         if (now != s->now || v0 != s->vol || a0 != s->pan) { s->now = now; act[ch] = 2; }
     }
     snd_frames++;
@@ -372,6 +401,7 @@ COLD9 static void snd_frame(void)
     m->snd_words = RING / 4;
     m->snd_master = gbaa_volume_pct >= 100 ? 0 : (u8)(gbaa_volume_pct * 127 / 100 ? gbaa_volume_pct * 127 / 100 : 1);
     bool st = act[0] == 1 || act[1] == 1;
+    if (st) __asm__ volatile("b 1f\n .space 22\n1:");       // T373: the code behind keeps its address
     if (st) DC_FlushRange(m, sizeof(*m)); else DC_FlushRange(m->ds, 32);
     fifoSendValue32(ODSI_FIFO, ODSI_CMD_SND_SET);
     if (st)
@@ -388,7 +418,7 @@ COLD9 static void rec_frame(void)
     q[2] = (u16)ss[0].lead | (u32)(u16)ss[1].lead << 16;
     q[3] = rec_smp[0] | (u32)rec_smp[1] << 16;
     q[4] = ((snd_splices - p[0]) & 255) | ((snd_resyncs - p[1]) & 255) << 8 | ((snd_events - p[2]) & 255) << 16
-         | (u32)(ss[0].on | ss[0].idle << 1 | ss[0].fast << 2 | ss[1].on << 4 | ss[1].idle << 5 | ss[1].fast << 6) << 24;
+         | (u32)(ss[0].on | (ss[0].idle != 0) << 1 | ss[0].fast << 2 | ss[1].on << 4 | (ss[1].idle != 0) << 5 | ss[1].fast << 6) << 24;
     q[5] = *(const u16 *)&ag->io[0x82] | (u32)ag->io[0x84] << 16 | ((psg_cmds - p[3]) & 255) << 24;
     q[7] = (u16)ss[0].rate | ss[1].rate << 16;
     p[0] = snd_splices; p[1] = snd_resyncs; p[2] = snd_events; p[3] = psg_cmds;
@@ -402,9 +432,21 @@ COLD9 static bool ref_time(u32 *stamp, u8 *ch)
 }
 COLD9 static bool ref_due(u32 stamp, u32 ch) { return (s32)(pos_now(&ss[ch]) - stamp) >= 0; }
 
+// T361: after the upkeep of the rings: how long is each channel silent already? A jump of the position or a held value starts the count again.
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) static void snd_frame2(void)
+{
+    u32 w[2] = { wpos[0], wpos[1] }, s[2] = { ss[0].w0, ss[1].w0 };
+    snd_frame();
+    for (u32 c = 0; ag && c < 2; c++) {
+        u32 z = ag->snd_z[c];
+        if (z == 255 ? ss[c].last != 0 : !z || wpos[c] != w[c]) z = 1;
+        else if (z != 255 && (z += (w[c] - s[c]) >> 6) > 1 + RING / 64 + 1) z = 255;
+        ag->snd_z[c] = (u8)z;
+    }
+}
 void gbaa_frame(void)
 {
-    snd_frame();
+    snd_frame2();
     if (ag) psg_update();
 }
 

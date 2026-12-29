@@ -57,6 +57,7 @@ __dldi_log2_size = LOG2CEIL(__dldi_size + 1) - 1;
 PHDRS {
     main    PT_LOAD FLAGS(7);
     nwram   PT_LOAD FLAGS(7);   /* OpenDSi: segments in load-address order (ndstool) */
+    nwx      PT_LOAD FLAGS(7);
     dtcm    PT_LOAD FLAGS(7);
     itcm    PT_LOAD FLAGS(7);
     twl     PT_LOAD FLAGS(0x100007); /* (DSi flag for ndstool | 7) */
@@ -436,7 +437,7 @@ SECTIONS
         /* NW_BEGIN (src/tools/hotlayout.py: do not edit by hand) */
         . = ALIGN(32); __nw_0 = .; *(.nwram.text.odsi_xl_io) . = MAX(., __nw_0 + 0xc0);
         . = ALIGN(32); __nw_1 = .; *(.nwram.text.psg_send) . = MAX(., __nw_1 + 0xc0);
-        . = ALIGN(32); __nw_2 = .; *(.nwram.text.gbaa_sample) . = MAX(., __nw_2 + 0x280);
+        . = ALIGN(32); __nw_2 = .; *(.nwram.text.gbaa_sample) *(.nwpad2) ASSERT(. <= __nw_2 + 0x280, ".nwpad2 is too large"); . = MAX(., __nw_2 + 0x280);   /* T340 */
         . = ALIGN(32); __nw_3 = .; *(.nwram.text.on_io) . = MAX(., __nw_3 + 0xc0);
         . = ALIGN(32); __nw_4 = .; *(.nwram.text.on_frame) . = MAX(., __nw_4 + 0x80);
         . = ALIGN(32); __nw_5 = .; *(.nwram.text.stage_tiles) . = MAX(., __nw_5 + 0x340);
@@ -493,8 +494,13 @@ SECTIONS
         . = ALIGN(32); __nw_51 = .; *(.nwram.text.sub_flags) . = MAX(., __nw_51 + 0x80);
         . = ALIGN(32); __nw_52 = .; *(.nwram.text.gba_m4a_at) . = MAX(., __nw_52 + 0x280);
         /* NW_END */
+        *(EXCLUDE_FILE(*gbacore/gba_cpu.c.o *gbacore/gba_m4a.c.o) .nwram EXCLUDE_FILE(*gbacore/gba_cpu.c.o *gbacore/gba_m4a.c.o) .nwram.*)
+        *gbacore/gba_cpu.c.o(.nwram.text.bios_irq_hle)
+        *(.nwpad)                   /* T330: 1,228 bytes that only held an address (irq_hle_pad) */
+        ASSERT(. <= __nw_52 + 0x138c, ".nwpad is too large");
+        . = MAX(., __nw_52 + 0x138c);
         *(.nwram .nwram.*)
-        . = . + 0x58;               /* T245: one more long jump; T236: 12 fewer long jumps behind this section: .nwtail and the tier keep their addresses */
+        . = . + 0x50;               /* T245: one more long jump; T236: 12 fewer long jumps behind this section: .nwtail and the tier keep their addresses */
         . = ALIGN(32);              /* .nwtail (32-byte aligned) starts here: same distance in both copies */
     } >nwram AT>ewram :nwram = 0xff
     /* v144: new or grown cold NWRAM code after .nwram and its call stubs:
@@ -560,8 +566,18 @@ SECTIONS
         *(.nwz)                     /* T239: after all: nothing moves */
         . = ALIGN(32);
         __nwbss_end = ABSOLUTE(.);
-        __nwfree = ABSOLUTE(.);
     } >nwram :NONE
+    /* T345: code behind the tables: nothing before it moves. nwx_init (xlate.c) copies it. The tier starts at the next 2 KB (a cache way). */
+    .nwx :
+    {
+        . = ALIGN(32);
+        __nwx_start = ABSOLUTE(.);
+        *(.nwx)
+        . = ALIGN(32);
+        __nwx_end = ABSOLUTE(.);
+        __nwfree = ABSOLUTE(.);
+    } >nwram AT>ewram :nwx = 0xff
+    __nwx_lma = LOADADDR(.nwx);
     __nwram_lma = LOADADDR(.nwram);
     ASSERT(LOADADDR(.nwtail) - LOADADDR(.nwram) == ADDR(.nwtail) - ADDR(.nwram), "OpenDSi: .nwtail load copy not contiguous with .nwram")
 
@@ -668,6 +684,8 @@ SECTIONS
         *(.twl.text .twl.text.*)
         *(.twl.rodata .twl.rodata.*)
         *(.twl.data .twl.data.*)
+        . = ALIGN(32);
+        *(.twlz.text)      /* T350: later code, behind everything that has a place */
         *.twl*(.text .stub .text.* .gnu.linkonce.t.*)
         *.twl*(.rodata)
         *.twl*(.roda)

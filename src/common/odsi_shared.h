@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #ifndef ODSI_VERSION
-#define ODSI_VERSION "0.5.7"
+#define ODSI_VERSION "0.5.8"
 #endif
 
 // FIFO channel for OpenDSi commands (ARM9 -> ARM7).

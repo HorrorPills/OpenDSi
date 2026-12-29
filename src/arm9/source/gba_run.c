@@ -151,16 +151,18 @@ typedef struct { void *ctx; u32 arg; u8 *ret; } cb_args_t;
 // T97: 8 MB on a 4 MB boundary. aligned_alloc wants 12 MB in one block: fill up to the boundary instead.
 // T203: the filler can land in another hole of the heap (after a ROM over 8 MB the gap was only 24 KB: all later games of the session ran
 // without the ROM window, -5 %, up to -16 %). Such a filler stays as a plug until the end, so the next one goes to the large block.
-__attribute__((noinline)) static u8 *rom_reserve(void)
+#define ROM_PAGES 155                                   // T355: 02400000 .. 02DB0000, the EWRAM copy at 02DC0000
+#define ROM_FN __attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os")))
+ROM_FN static u8 *rom_reserve(u32 size)
 {
     u8 *plug[17], *got = NULL; u32 n = 0, k = 0;
     while (!got && k < 4) {
-        u8 *at = malloc(8u << 20);
+        u8 *at = malloc(size);
         free(at);
         if (!at) break;
         u32 pad = -(u32)(uintptr_t)at & 0x3FFFFF;
         if (pad && pad < 64) pad += 1u << 22;
-        u8 *fill = pad ? malloc(pad - 8 * k) : NULL, *p = malloc(8u << 20);
+        u8 *fill = pad ? malloc(pad - 8 * k) : NULL, *p = malloc(size);
         asm volatile("" :: "r"(fill), "r"(at));         // GCC drops an unused malloc / free pair
         if (p && !((uintptr_t)p & 0x3FFFFF)) got = p;
         else free(p);
@@ -168,15 +170,39 @@ __attribute__((noinline)) static u8 *rom_reserve(void)
         else { free(fill); k++; }
     }
     extern u8 *gba_ew_pool;
-    if (got && !gba_ew_pool) gba_ew_pool = aligned_alloc(256 * 1024, 256 * 1024);   // T97: EWRAM copy above the ROM
+    if (got && !gba_ew_pool) {
+        u8 *e = aligned_alloc(256 * 1024, 256 * 1024);  // T97: EWRAM copy above the ROM
+        if (size > 8u << 20) {                          // room for the translator (2 MB, only below the store; the same request as in jita_alloc) and the rest of the run (0.7 MB) + 512 KB?
+            while (n) free(plug[--n]);
+            void *volatile a = aligned_alloc(4096, (2u << 20) + 4096), *volatile b = malloc(1200 * 1024);
+            bool ok = a && b && (uintptr_t)e >= 0x02C00000 && (uintptr_t)e < 0x02E00000;
+            free(b); free(a);
+            if (!ok) { free(e); free(got); return NULL; }
+            gba_ew_pool = e;
+            jita_alloc();                               // it takes its place at once: SRAM (gba_mem_alloc) went into the gap first, and there was no translator (T355)
+        }
+        else gba_ew_pool = e;
+    }
     while (n) free(plug[--n]);
     return got;
+}
+// The store for this ROM: *pool, or NULL (then gba_run_rom makes one of pages). kind: -1 no game yet, 0 pages, 1 on a 4 MB boundary (it stays). Result: the ROM is loaded whole
+ROM_FN __attribute__((noipa)) static int rom_store(u8 **pool, u8 **raw, int *slots, int *kind, int whole)
+{
+    if (*kind == 1) return whole;
+    if (*kind < 0 && gba_jita_on && isDSiMode()) {
+        if ((*pool = rom_reserve(ROM_PAGES * PAGE))) *slots = ROM_PAGES;
+    } else if (whole && *pool) { free(*raw); *pool = NULL; }
+    if (!*pool && (whole || (*kind < 0 && gba_jita_on && isDSiMode())) && (*pool = rom_reserve(8u << 20))) *slots = 128;
+    if (*pool && (*kind < 0 || whole)) { *raw = *pool; *kind = 1; return whole; }
+    *kind = 0;
+    return 0;
 }
 
 #define PAGE_FN __attribute__((noinline, long_call, section(".latez"), target("thumb"), optimize("Os")))
 PAGE_FN static u8 *page_miss_body(void *ctx, u32 o);
 static void page_miss_aux(void *a) {
-    __asm__ volatile(".pushsection .text.page_miss_aux,1,\"ax\",%progbits\n .space 340\n .popsection");   // (keeps its size)
+    __asm__ volatile(".pushsection .text.page_miss_aux,1,\"ax\",%progbits\n .space 576\n .popsection");   // (keeps its size)
     cb_args_t *c = a; c->ret = page_miss_body(c->ctx, c->arg); }
 static u8 *page_miss(void *ctx, u32 o)
 {
@@ -208,10 +234,17 @@ __attribute__((long_call, noinline, section(".late9x"), target("thumb"), optimiz
     pre_id = odsi_crc32(odsi_crc32(size, page0, 4096), b, strlen(b));
     snprintf(nm, n, "/OpenDSi/xl/%08lx.bin", (unsigned long)pre_id);
 }
-static int pf_find(run_t *r, u32 page)
+static u8 pf_last[512] __attribute__((section(".twl.bss")));      // T324: page: its last place (checked each time)
+__attribute__((used, noinline, section(".twl.text"), target("arm"))) int pf_find2(run_t *r, u32 page)
 {
-    for (int s = 0; s < r->slots; s++) if (r->slot_page[s] == (int)page) return s;
+    u8 *l = &pf_last[page & 511];
+    if (*l < r->slots && r->slot_page[*l] == (int)page) return *l;
+    for (int s = 0; s < r->slots; s++) if (r->slot_page[s] == (int)page) { *l = (u8)s; return s; }
     return -1;
+}
+__attribute__((naked, noinline, target("thumb"))) static int pf_find(run_t *r, u32 page)     // the old size: the code behind keeps its address
+{
+    __asm__("0: ldr r2, 1f\n bx r2\n .align 2\n1: .word pf_find2\n .space 36 - (. - 0b)\n");
 }
 static int pf_slot(run_t *r, u32 keep)                  // an empty slot, else one never used (not of the pages keep-4 .. keep+4), else -1
 {
@@ -622,7 +655,7 @@ static u32 script_keys(u32 frame)
 #define PRE_FN __attribute__((long_call, noinline, section(".late9x"), target("thumb"), optimize("Os")))
 typedef struct { u32 k, r0, r1; } pre_t;
 extern pre_t *gba_pre; extern u32 gba_pre_n;
-bool jita_pre_alloc(void); bool jita_pre_add(u32 k, u32 r0, u32 r1); bool jita_pre_step(gba_t *g, u32 left); extern u32 *gba_prm, gba_prm_n; void jita_pre_log(void);
+bool jita_pre_alloc(void); bool jita_pre_add(u32 k, u32 r0, u32 r1); bool jita_pre_step(gba_t *g, u32 left); extern u32 *gba_prm, gba_prm_n; void jita_pre_log(void); bool jita_pre_heat(void);
 #define PRE_MAGIC 0x33584C4Fu                           // "OLX3": T180: then the RAM records; T308: regions of the accesses
 #define PRM_AT (16 + 12 * GBA_PRE_LOW)
 #define PRX_AT (PG_AT + 80)                             // T256: blocks from GBA_PRE_LOW on (25 s of a fight in a large romhack: 3,400 blocks)
@@ -630,6 +663,7 @@ bool jita_pre_alloc(void); bool jita_pre_add(u32 k, u32 r0, u32 r1); bool jita_p
 #define PRE_KEEP 8448u                                  // blocks kept when the list is nearly full
 static int pre_fd = -1;
 static u32 pre_saved, prm_saved, pre_frame;
+static u32 ht_at __attribute__((section(".twl.bss"))), ht_next __attribute__((section(".twl.bss")));   // T338: heat levels: next block to write, next time
 static u8 *page_miss(void *ctx, u32 o);
 PAGE_FN const u8 *gba_rom_src(gba_t *g, u32 o, u32 n)    // T271: n bytes of code (one page) from a page in use that is there in part; NULL: no such page
 {
@@ -660,7 +694,7 @@ PRE_FN static bool blk_put(u32 i, u32 n)                // blocks i.. of the lis
     if (a > n) a = n;
     return (!a || pre_put(blk_at(i), gba_pre + i, 12 * a)) && (a == n || pre_put(blk_at(i + a), gba_pre + i + a, 12 * (n - a)));
 }
-__asm__(".section .late9x,\"ax\",%progbits\n .space 672\n .previous");   // T258: the data behind keeps its address
+__asm__(".section .late9x,\"ax\",%progbits\n .space 616\n .previous");   // T258: the data behind keeps its address
 PRE_FN static void pg_write(void)
 {
     if (!pg_new) return;
@@ -728,10 +762,23 @@ __attribute__((long_call, noinline, section(".latez"), target("thumb"), optimize
 PRE_FN static void pre_close(void)
 {
     if (pre_fd >= 0 && gba_pre && (gba_pre_n > pre_saved || gba_prm_n > prm_saved || pg_new)) pre_write(2 * GBA_PRE_MAX);
+    if (pre_fd >= 0 && gba_pre && jita_pre_heat()) blk_put(0, pre_saved);     // T337
     if (pre_fd >= 0) close(pre_fd);
     pre_fd = -1;
-    jita_pre_log();
+    jita_pre_log(); ht_at = ht_next = 0;
     gba_pre = NULL;
+}
+__attribute__((long_call, noinline, section(".twl.text"), target("thumb"), optimize("Os"))) static void pre_heat_idle(u32 frame)   // T338: the heat levels, 170 blocks per call
+{
+    if (frame < 3600 || (s32)(frame - ht_next) < 0) return;
+    if (!ht_at && !jita_pre_heat()) { ht_next = frame + 14400; return; }
+    u32 n = pre_saved - ht_at;
+    if (n > 170) n = 170;
+    tm_fs_busy = true;
+    bool ok = blk_put(ht_at, n); ht_at += n;
+    if (ht_at >= pre_saved) { fsync(pre_fd); ht_at = 0; ht_next = frame + 14400; }
+    tm_fs_busy = false;
+    if (!ok) { close(pre_fd); pre_fd = -1; }
 }
 // The idle time of a frame: blocks of the list; every 30 s the new entries (2 KB per frame, only with half a frame left).
 PRE_FN static void pre_idle(run_t *r, u32 frame)
@@ -743,7 +790,7 @@ PRE_FN static void pre_idle(run_t *r, u32 frame)
             if (pre_fd >= 0 && left > 130 && !r->save_quiet && gba_pre_n + gba_prm_n > pre_saved + prm_saved && (gba_pre_n - pre_saved + (gba_prm_n - prm_saved) / 16 >= 32 || frame - pre_frame >= 7200) && frame - pre_frame >= 1800) {
                 pre_write(170);
                 if (gba_pre_n == pre_saved && gba_prm_n == prm_saved) pre_frame = frame;
-            }
+            } else if (pre_fd >= 0 && left > 130 && !r->save_quiet) pre_heat_idle(frame);
             return;
         }
     }
@@ -824,6 +871,115 @@ u32 gba_heap_info[12];                  // ewram, vram, arena, cache, slots, hea
 u32 gba_heapoff[3];                     // v148l: arena, block table, ROM cache: offset in a 4 KB page (autorun HEAPOFF a,t,c)
 static u8 *cache_raw;
 
+// The rare part of a frame (every 60th): the slowest window, the wait loops
+extern void gba_spin_again(gba_t *g) __attribute__((long_call));
+// T369: the picture with the DISPCNT of its last visible line. A write in line 159 shows on no line (Mother 3: the layer of the letter goes off there
+// in each picture); the log is in the order of the lines, so only its end is read. The register has its real value again after the call.
+// T371: bitmap modes 4 and 5 with a band of lines from the other page (DISPCNT bit 4 changes and comes back, or it is set back in each VBlank). T388: the copy
+// for the DS (stage_bitmap_hw) takes the rows of the band from the other page. One change to a new page that
+// stays is a page flip without VBlank wait: the whole new page is shown, as before. dc: DISPCNT of the last visible line.
+static u8 pg_last __attribute__((section(".twl.bss"))), pg_band __attribute__((section(".twl.bss")));
+// T389: rows of the picture that is on the screen now, saved when the game leaves their page (it may draw into it at once). Valid for one picture.
+u8 gba_pg_buf[320 * 128] __attribute__((section(".twl.bss"), aligned(32))); u32 gba_pg_sv[5] __attribute__((section(".twl.bss"))), gba_pg_dv[5] __attribute__((section(".twl.bss"))), gba_pg_stat[2] __attribute__((section(".twl.bss")));   // stat: pictures with saved rows, with a band without them
+static u32 pg_fr __attribute__((section(".twl.bss"))); static u8 pg_done __attribute__((section(".twl.bss")));
+static inline __attribute__((always_inline)) s32 pg_row(gba_t *g, s32 y)
+{
+    s32 pd = (s16)IO16(g, 0x26), ry = (s32)(*(const u32 *)(const void *)&g->io[0x2C] << 4) >> 4;
+    return (ry + pd * y) >> 8;
+}
+__attribute__((noinline, long_call, used, section(".twlz.text"), target("thumb"), optimize("Os"))) void gba_pg_write(gba_t *g, u32 off, u16 v)      // from io_write16: a write below 0x58
+{
+    extern void io_write16_ctl(gba_t *g, u32 off, u16 v) __attribute__((long_call));
+    u32 old = IO16(g, 0), m = old & 7;
+    if (!(off & 0x3FE) && ((old ^ v) & 0x10) && m - 4 < 2 && g->vcount < 160) {
+        u32 l = g->vcount + (g->line_cycle >> 9 ? 1 : 0), w = m == 4 ? 240 : 320, h = m == 4 ? 160 : 128;       // the first line of the new page, as io_write16_ctl (T374)
+        if (pg_fr != g->frames + 1) { pg_fr = g->frames + 1; pg_done = 0; memset(gba_pg_sv, 0, sizeof gba_pg_sv); memset(gba_pg_dv, 0, sizeof gba_pg_dv); }
+        extern u8 *gbav_pg_hidden(void) __attribute__((long_call)); extern u32 gbav_bm_mosaic(gba_t *g) __attribute__((long_call)); u8 *hd = m == 4 && !gbav_bm_mosaic(g) ? gbav_pg_hidden() : NULL;      // T390
+        for (u32 y = pg_done; y < l; y++) {
+            u32 r = (u32)pg_row(g, (s32)y);
+            if (r >= h || ((gba_pg_sv[r >> 5] | gba_pg_dv[r >> 5]) >> (r & 31) & 1)) continue;
+            (hd ? gba_pg_dv : gba_pg_sv)[r >> 5] |= 1u << (r & 31);
+            memcpy(hd ? hd + r * 256 : gba_pg_buf + r * w, g->vram + (old & 0x10 ? 0xA000 : 0) + r * w, w);
+        }
+        if (l > pg_done) pg_done = (u8)l;
+    }
+    io_write16_ctl(g, off, v);
+}
+__attribute__((noinline, long_call, used, section(".twlz.text"), target("thumb"), optimize("Os"))) void gba_pg_patch(u32 *miss, u32 a)              // rs_patch, but not for a store to DISPCNT in modes 4 and 5
+{
+    extern void rs_patch(u32 *miss, u32 a) __attribute__((long_call));
+    if ((a == 0x04000000 || a == (u32)(uintptr_t)&IO16(&gba_core, 0)) && (IO16(&gba_core, 0) & 7) - 4u < 2) return;
+    rs_patch(miss, a);
+}
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) static bool page_band(gba_t *g, u16 dc)
+{
+    extern u32 gbav_pgrows[5];                                // T388: rows that come from the other page
+    extern u32 *gba_lnlog, gba_lnlog_n, gba_lnlog_max; extern u16 gba_lnsnap[];
+    static u32 ln[5] __attribute__((section(".twl.bss")));
+    u32 m = dc & 7, h = m == 4 ? 160 : 128;
+    bool sv = pg_fr == g->frames && pg_done && (m == 4 || m == 5); u32 any_sv = 0;
+    for (u32 i = 0; i < 5; i++) { gbav_pgrows[i] = 0; if (!sv) gba_pg_sv[i] = gba_pg_dv[i] = 0; any_sv |= gba_pg_sv[i] | gba_pg_dv[i]; }
+    pg_done = 0;
+    {
+        u32 n = gba_lnlog_n, c = gba_lnsnap[0], ch = 0, y = 0, any = 0, old = pg_last; const u32 *b = gba_lnlog;
+        pg_last = (u8)(IO16(g, 0) >> 4 & 1);
+        ln[0] = ln[1] = ln[2] = ln[3] = ln[4] = 0;
+        if ((m != 4 && m != 5) || !b || n >= gba_lnlog_max) return false;
+        for (u32 i = 0; i <= n; i++) {
+            u32 e = i < n ? b[i] : 159u << 24, end = (e >> 24) + 1;    // a write in line y counts from line y + 1
+            if (i < n && ((e >> 16) & 0xFF)) continue;
+            if (end > 160) end = 160;
+            for (; y < end; y++) if ((c ^ dc) & 0x10) { ln[y >> 5] |= 1u << (y & 31); any = 1; }
+            if (i < n && y < 160) { if ((c ^ e) & 0x10) ch++; c = (u16)e; }
+        }
+        if (any_sv) gba_pg_stat[0]++; else if (any) gba_pg_stat[1]++;
+        if (!any_sv && (!any || (ch == 1 && old == (gba_lnsnap[0] >> 4 & 1)))) return false;
+    }
+    for (u32 y = 0; y < 160; y++) if (ln[y >> 5] >> (y & 31) & 1) {
+        s32 r = pg_row(g, (s32)y);
+        if (r < 0 || r >= (s32)h) continue;
+        gbav_pgrows[r >> 5] |= 1u << (r & 31);
+    }
+    return true;
+}
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) static void present_vis(gba_t *g)
+{
+    extern u32 *gba_lnlog, gba_lnlog_n, gba_lnlog_max; extern u16 gba_lnsnap[];
+    if (gba_lnlog && gba_lnlog_n && gba_lnlog[0] >> 24 == 255) {          // T374: written at the start of line 0: start values of the picture
+        u32 k = 0, m = gba_lnlog_n;
+        for (; k < m && gba_lnlog[k] >> 24 == 255; k++) gba_lnsnap[gba_lnlog[k] >> 17 & 0x7F] = (u16)gba_lnlog[k];
+        memmove(gba_lnlog, gba_lnlog + k, (m - k) * 4); gba_lnlog_n = m - k;
+    }
+    u32 n = gba_lnlog_n; u16 now = IO16(g, 0); const u32 *b = gba_lnlog, *e = b + n;
+    if (b && n && n < gba_lnlog_max) {
+        bool hit = false;
+        while (e != b && (e[-1] >> 24) >= 159) if (!((*--e >> 16) & 0xFF)) hit = true;
+        if (hit) {
+            u16 v = gba_lnsnap[0];
+            while (e != b) if (!((*--e >> 16) & 0xFF)) { v = (u16)*e; break; }
+            IO16(g, 0) = v;
+        }
+    }
+    u16 dc = IO16(g, 0);
+    IO16(g, 0) = now; bool band = page_band(g, dc); IO16(g, 0) = dc;
+    if (band || pg_band) { g->vram_dirty[0] = g->vram_dirty[1] = ~0u; g->vram_dirty[2] |= 0xFFFF; }   // the page is copied with the band, and once more after the last one
+    pg_band = band;
+    { extern void gba_mw_fold(gba_t *g) __attribute__((long_call)); gba_mw_fold(g); }     // T378
+    gbav_present(g);
+    IO16(g, 0) = now;
+}
+__attribute__((noinline, long_call, section(".twlz.text"), target("thumb"), optimize("Os"))) static u32 frame60(run_t *r, u32 frame)
+{
+    u32 ms = tm_ms() - r->t0;
+    if (frame >= r->f0 + 120 && ms > r->win_ms) {
+        u32 w = 600000u / (ms - r->win_ms);
+        if (!r->min_x10 || w < r->min_x10) r->min_x10 = w;
+    }
+    r->win_ms = ms;
+    gba_spin_again(r->g);
+    return ms;
+}
+
 static void on_frame_body(void *ctx, u32 frame);
 static void on_frame_aux(void *a) { cb_args_t *c = a; on_frame_body(c->ctx, c->arg); }
 GBA_NWS(on_frame) static void on_frame(void *ctx, u32 frame)
@@ -866,7 +1022,7 @@ static void on_frame_body(void *ctx, u32 frame)
     u32 t_cb = tm_ms();
     {                                                   // picture: DS 2D engine (gba_video.c)
         u32 t_r = tm_ms();
-        gbav_present(g);
+        present_vis(g);                                 // T369
         r->render_ms += tm_ms() - t_r;
     }
     gbaa_frame();
@@ -957,12 +1113,8 @@ static void on_frame_body(void *ctx, u32 frame)
 #endif
     if (frame % 60 == 0) {
         if (__builtin_expect(frame == gba_measure_from, 0)) measure_restart(r);   // after the warm-up: time from here
-        u32 ms = tm_ms() - r->t0;
-        if (frame >= r->f0 + 120 && ms > r->win_ms) {
-            u32 w = 600000u / (ms - r->win_ms);
-            if (!r->min_x10 || w < r->min_x10) r->min_x10 = w;
-        }
-        r->win_ms = ms;
+        u32 ms = frame60(r, frame);                      // T353
+        if (__builtin_expect(ms == 0xFFFFFFFFu, 0)) __asm__ volatile(".space 36");   // (keeps the size; zeros do nothing)
         if (frame <= 1800 || frame % 300 == 0)          // T190
         TRAPLOG("GBA_FRAME", "frame=%lu real_ms=%lu fps_x10=%lu dispcnt=%04x bldcnt=%04x bldy=%02x "
                 "pc=%08lx instructions=%llu spin_skipped=%llu page_misses=%lu miss_ms=%lu "
@@ -1102,10 +1254,8 @@ static bool run_common(const char *path, u32 max_frames, int save_type, bool pla
     static u8 *cache_pool;
     static int cache_slots, cache_kind = -1;
     int whole = gba_jita_on && !gba_romslots && isDSiMode() && size <= 8u << 20;
-    if (cache_pool && cache_kind != whole) { free(cache_raw); cache_pool = NULL; }
-    if (!cache_pool && whole) whole = (cache_raw = cache_pool = rom_reserve()) != NULL;
-    if (whole) cache_slots = 128;
-    cache_kind = whole;
+    { extern void gba_ps_reset(void) __attribute__((long_call)); gba_ps_reset(); }
+    whole = rom_store(&cache_pool, &cache_raw, &cache_slots, &cache_kind, whole);          // T355
     if (gba_jita_on && isDSiMode()) { extern void jita_mem_early(void); jita_mem_early(); }   // T195
     r.g = gba_mem_alloc(&gba_core) ? &gba_core : NULL;
     // ROM cache: allocated first and once per session (no fragmentation).

@@ -13,7 +13,7 @@ typedef struct {
     uint8_t on;          // 0: silent
     uint8_t restart;     // start the channel again
     uint8_t duty;        // square: DS duty (0..5); wave: 64-digit mode; noise: 7-bit
-    uint8_t vol, pan;    // DS volume 0..127, pan 0..127
+    uint8_t vol, pan;    // DS volume 0..127 (T322: with the divider 4), pan 0..127
     uint16_t period;     // DS timer period (16.756991 MHz ticks per sample)
 } psg_out_t;
 

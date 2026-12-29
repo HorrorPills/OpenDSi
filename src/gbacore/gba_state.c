@@ -11,6 +11,9 @@
 // change no results, only speed). A new or changed item: bump the version.
 #include "gba.h"
 #include <string.h>
+#ifdef __NDS__
+#include <nds.h>
+#endif
 #ifdef __NDS__                  // T211: a save or load of a state is rare: main RAM (their NWRAM: dma_line_full)
 #define GBA_STFN __attribute__((section(".late9x"), noinline, long_call))
 #else
@@ -149,3 +152,119 @@ GBA_STFN int gba_state_load(gba_t *g, const u8 *in, u32 n)
     mem_rd_t m = { in, n, 0 };
     return gba_state_load_fn(g, mem_rd, &m);
 }
+
+extern void (*const gba_dma_run_p)(gba_t *g, int n);
+// T325: dma_run for a sound DMA whose source and target are nowhere (00000000h-01FFFFFFh): only its time, its interrupt and the counts.
+#ifdef __NDS__
+__attribute__((section(".nwpad"), noinline, target("thumb"), optimize("Os")))
+#endif
+void gba_snd_void(gba_t *g, int n)                             // n: channel | FIFO << 8
+{
+    u32 ch = (u32)n >> 8; n &= 3;
+    u32 cnt = IO16(g, 0xBA + 12 * n), s = g->dma_src[n], d = g->dma_dst[n];
+    if (d >= 0x02000000 || s >= 0x01FFFFF0 || (cnt & 0x180) == 0x80 || !(cnt & 0x200) || g->in_dma) { gba_dma_run_p(g, n); return; }
+    if (!(cnt & 0x180)) g->dma_src[n] = s + 16;
+    u32 sr = s >> 24, dr = d >> 24, c = g->tn32[sr] + g->tn32[dr] + 3 * (g->ts32[sr] + g->ts32[dr]) + 2;
+    g->mem_writes += 12;
+    g->cycles += c;
+    g->tick_pending += c;
+    if (cnt & (1 << 14)) { IO16(g, 0x202) |= (u16)(0x100u << n); g->epoch++; }
+    g->dma_cnt[n] = IO16(g, 0xB8 + 12 * n) & 0x3FFF;
+    if (ev_sfix(g, ch, 1) && !ev_hb && !ev_sndoff) {              // T331: the next event at once (as gba_snd_fast)
+        u32 a = (u32)(ev_tabs - evs.base); if (evs.lin < a) a = evs.lin;
+        g->ev_abs = ev_oabs = evs.base + a;
+    }
+    //                                           // T327: nothing came: asks again at the next sample
+}
+#ifdef __NDS__
+// T325: xl_ne_cut the other way: the event moved from old to g->next_event, which is later. Only when the old event was the end of the budget.
+extern u32 xl_avail, xl_avcut, xl_shift;
+#define SND_CAP 30000                  // CAP of xlate.c
+#ifndef ODSI_DEV
+void rs_patch(u32 *miss, u32 a);
+extern const u32 rs_stx[1];
+#endif
+__attribute__((section(".twl.text"), noinline, target("arm"), optimize("O2"))) int xl_snd_put(gba_t *g, u32 os, u32 val, const u32 *saved, const u32 *site)   // as xl_io_last
+{
+    extern bool gba_snd_put(gba_t *g, u32 off, u32 v) __attribute__((long_call));
+    u32 off = os & 0x00FFFFFF, old = g->next_event;
+    if (os >> 24 != 2 || g->in_dma || g->hbl_lazy || !(IO16(g, 0x84) & 0x80) || !gba_snd_put(g, off, val)) return 0;
+    g->ev_ok = 0;
+    g->epoch++;
+    g->mem_writes += 2;
+#ifndef ODSI_DEV
+    // T327: the next time from the site to rs_snd (as rs_patch does it)
+    extern const u32 rs_snd[1];
+    u32 *miss = (u32 *)(uintptr_t)site;
+    if (miss && !((u32)(uintptr_t)miss & 3) && (miss[-1] >> 24) == 0xEB && (miss[1] & 0xFFFF0FFF) == 0xE1CB00B0 && ((miss[1] >> 12) & 15) <= 9 && g->tn16[4] == 1) {
+        s32 d = (s32)(rs_snd - (miss + 1)); u32 w = 0xEB000000 | ((u32)d & 0xFFFFFF);
+        if (d >= -0x800000 && d < 0x800000 && miss[-1] != w) { miss[-1] = w; DC_FlushRange(miss - 1, 4); IC_InvalidateRange(miss - 1, 4); }
+    }
+#endif
+#if XL_BIAS
+    if (g->snd_n[(off >> 2) & 1] < 19) return 2;                  // the other half of the word comes
+    u32 cnt = XL_CNT(saved[9]), ne = gba_event_dist(g);
+    s32 pos = (s32)(g->xl_used + cnt), rem = (s32)(old - g->tick_pending - g->ins_pending) - pos, rav = (s32)(xl_avail - xl_avcut) - pos;
+    g->next_event = ne;
+    if (__builtin_expect(ne < old, 0)) {                          // (cannot be; as xl_ne_cut)
+        s32 r = (s32)(ne - g->tick_pending - g->ins_pending) - pos;
+        if (r < rav) { xl_avcut += (u32)(rav - r); s32 l = (s32)cnt + r - 1; if (l < -1) { u32 e = (u32)(-1 - l); g->xl_used -= e; xl_shift += e; } }
+    } else if (ne - old >= 32 && ne - old < 0x100000 && rem == rav && rem > 0) {
+        u32 e = ne - old;
+        xl_avcut -= e;                                            // (negative: added to avail)
+        s32 r = rem + (s32)e < (s32)SND_CAP ? (s32)e : (s32)SND_CAP - rem;     // r10 holds up to CAP cycles
+        if (rem + (s32)cnt == 0 && r >= 32) { g->xl_used += (u32)r; xl_shift -= (u32)r; }
+    }
+#endif
+    return 2;
+}
+#ifndef ODSI_DEV
+// T327: STRH into a FIFO that a sound DMA feeds, from its site: xl_snd_put without the way there. o: 0-7, r10: the running code's cycles. The time; 0: rs_stx.
+// No event is due up to here (rs_snd). Samples in the cycles not yet ticked leave 17 bytes or more, so the push moves the next request the same.
+__attribute__((section(".itcm.text.gbarel"), used, noinline, target("thumb"), optimize("Os"))) u32 gba_snd_fast(gba_t *g, u32 o, u32 v, u32 r10)
+{
+    u32 ch = o >> 2, n = g->snd_n[ch];
+    if (!g->ev_ok || !ev_split || !((evs.sv >> ch) & 1) || (ev_sndoff | g->in_dma) || n > 30) return 0;
+    u8 *f = g->snd_fifo[ch]; u32 w = (g->snd_r[ch] + n) & 31;
+    if (!(w & 1)) *(u16a *)(f + w) = (u16)v; else { f[w] = (u8)v; f[(w + 1) & 31] = (u8)(v >> 8); }
+    g->snd_n[ch] = (u8)(n + 2);
+    g->epoch++;
+    g->mem_writes += 2;
+    u32 cost = g->tn16[4];
+    if (n > 15 && ev_sfix(g, ch, n == 16 ? 1 : 2) && n > 16) {    // (n = 16: the other half of the word comes; the old end stays: an early event)
+        u32 old = g->next_event, ne, cnt = XL_CNT(r10), tp = g->tick_pending;
+        if (ev_hb) { g->ev_abs = ev_oabs = 0; ne = gba_event_dist(g); }
+        else {
+            u32 a = (u32)ev_tabs - (u32)evs.base; if (evs.lin < a) a = evs.lin;       // (the differences fit in 32 bits)
+            g->ev_abs = ev_oabs = evs.base + a;
+            ne = (u32)evs.base + a - ((u32)g->cycles - tp);
+        }
+        u32 q = tp + g->ins_pending + g->xl_used;
+        s32 rem = (s32)(old - q - cnt), rav = (s32)(xl_avail - xl_avcut - g->xl_used - cnt);
+        u32 e = ne - old;
+        if (e - 32 < 0x100000 - 32 && rem == rav && rem > 0) {    // as xl_snd_put
+            g->next_event = ne;
+            xl_avcut -= e;
+            s32 r = rem + (s32)e < (s32)SND_CAP ? (s32)e : (s32)SND_CAP - rem;
+            if (rem + (s32)cnt == 0 && r >= 32) { g->xl_used += (u32)r; q += (u32)r; cost -= (u32)r; }
+            s32 l = (s32)(ne - q);                                // evl_set
+            if (ne >= 0x40000000u || l > 0x7FFF) l = 0x7FFF;
+            if (l < -0x7FFF || (g->hbl_lazy | g->pf_live)) l = (s32)0x80000000; else { l = (s32)((u32)l << 16); if (g->irq_lazy) l--; }
+            g->xl_evl = (u32)l;
+        }
+    }
+    return cost;
+}
+__asm__(".pushsection .nwpad, \"ax\", %progbits\n .arm\n .balign 32\n .global rs_snd\n"
+    "rs_snd:\n str r0, [sp, #-4]!\n push {r1-r9}\n mrs r9, cpsr\n ldr r2, [r12, #0x9c]\n sub r1, r11, #0x04000000\n sub r1, r1, #0xa0\n subs r2, r2, r10\n ble 8f\n"
+    "    cmp r1, #8\n bhs 8f\n tst r1, #1\n bne 8f\n ldr r5, [lr, #4]\n and r4, r5, #0xf000\n subs r4, r4, #0x1000\n movmi r4, #0x9000\n ldr r2, [sp, r4, lsr #10]\n"
+    "    push {r12, lr}\n str lr, [sp, #-4]!\n mov r0, r12\n mov r3, r10\n bl gba_snd_fast\n add sp, sp, #4\n pop {r12, lr}\n"
+    "    cmp r0, #0\n beq 8f\n add r10, r10, r0, lsl #16\n msr cpsr_f, r9\n pop {r1-r9}\n ldr r0, [sp], #4\n add pc, lr, #8\n"
+    "8:  msr cpsr_f, r9\n pop {r1-r9}\n ldr r0, [sp], #4\n ldr pc, =rs_stx\n .ltorg\n .popsection\n");
+#endif
+#endif
+
+#ifdef __NDS__
+__attribute__((section(".itcm.text.gbarel"), noinline, target("thumb"), optimize("Os")))
+#endif
+void ev_sfix_c(gba_t *g, u32 ch, u32 dk) { ev_sfix(g, ch, dk); }

@@ -187,24 +187,32 @@ static void odsi_fifo_cmd(u32 value)
         odsi_mbox_t *m = ODSI_MBOX;
         if (!sound_on) { enableSound(); sound_on = true; }
         master_volume();
-        u32 cr[2] = { 0, 0 };
+        // T373: a GBA gives each side the full level of a stream. A DS channel with pan 64 gives half of it to each side, so every stream has
+        // two channels with the same samples: channel ch for the left side (or the only side), channel ch + 4 for the right side.
+        u32 cr[6]; cr[0] = cr[1] = 0;
         for (int ch = 0; ch < 2; ch++) {
             if (!m->ds[ch].act) continue;
-            cr[ch] = SCHANNEL_ENABLE | SOUND_REPEAT | SOUND_FORMAT_8BIT | SOUND_VOL(m->ds[ch].vol) | SOUND_PAN(m->ds[ch].pan);
-            if (m->ds[ch].act == 1) {
-                SCHANNEL_CR(ch) = 0;
-                SCHANNEL_SOURCE(ch) = m->snd_src[ch];
-                SCHANNEL_REPEAT_POINT(ch) = 0;
-                SCHANNEL_LENGTH(ch) = m->snd_words;
+            u32 both = m->ds[ch].pan == 64;
+            cr[ch] = SCHANNEL_ENABLE | SOUND_REPEAT | SOUND_FORMAT_8BIT | SOUND_VOL(m->ds[ch].vol) | SOUND_PAN(both ? 0 : m->ds[ch].pan);
+            cr[ch + 4] = SCHANNEL_ENABLE | SOUND_REPEAT | SOUND_FORMAT_8BIT | SOUND_VOL(both ? m->ds[ch].vol : 0) | SOUND_PAN(127);
+            for (int c = ch; c < 6; c += 4) {
+                if (m->ds[ch].act == 1) {
+                    SCHANNEL_CR(c) = 0;
+                    SCHANNEL_SOURCE(c) = m->snd_src[ch];
+                    SCHANNEL_REPEAT_POINT(c) = 0;
+                    SCHANNEL_LENGTH(c) = m->snd_words;
+                }
+                SCHANNEL_TIMER(c) = m->ds[ch].timer;
             }
-            SCHANNEL_TIMER(ch) = m->ds[ch].timer;
         }
-        for (int ch = 0; ch < 2; ch++) if (cr[ch]) SCHANNEL_CR(ch) = cr[ch];   // still on: no restart, only volume and side
+        for (int ch = 0; ch < 2; ch++) if (cr[ch]) { SCHANNEL_CR(ch) = cr[ch]; SCHANNEL_CR(ch + 4) = cr[ch + 4]; }   // still on: no restart, only volume and side
         break;
     }
     case ODSI_CMD_SND_STOP:
         SCHANNEL_CR(0) = 0;
         SCHANNEL_CR(1) = 0;
+        SCHANNEL_CR(4) = 0;                        // T373
+        SCHANNEL_CR(5) = 0;
         break;
     case ODSI_CMD_PSG: {                           // GBA PSG channels (arm9 psg.c)
         odsi_mbox_t *m = ODSI_MBOX;
@@ -213,7 +221,7 @@ static void odsi_fifo_cmd(u32 value)
         for (int c = 0; c < 4; c++) {
             int ch = chan[c];
             if (!m->psg[c].on) { SCHANNEL_CR(ch) = 0; continue; }
-            u32 cr = SCHANNEL_ENABLE | SOUND_VOL(m->psg[c].vol) | SOUND_PAN(m->psg[c].pan);
+            u32 cr = SCHANNEL_ENABLE | SOUND_VOL(m->psg[c].vol) | (1u << 8) | SOUND_PAN(m->psg[c].pan);      // T322: a divider, T373: 2 (was 4)
             if (c < 2) cr |= (3u << 29) | ((u32)m->psg[c].duty << 24);          // PSG square, duty
             else cr |= SOUND_REPEAT | SOUND_FORMAT_8BIT;
             if (m->psg[c].restart || !(SCHANNEL_CR(ch) & SCHANNEL_ENABLE)) {
@@ -221,7 +229,7 @@ static void odsi_fifo_cmd(u32 value)
                 if (c >= 2) {
                     SCHANNEL_SOURCE(ch) = c == 2 ? m->psg_wave_src : m->psg_noise_src[m->psg[c].duty & 1];
                     SCHANNEL_REPEAT_POINT(ch) = 0;
-                    SCHANNEL_LENGTH(ch) = c == 2 ? 32 / 4 : m->psg[c].duty ? 508 / 4 : 32764 / 4;
+                    SCHANNEL_LENGTH(ch) = c == 2 ? (m->psg[c].duty ? 64 / 4 : 32 / 4) : m->psg[c].duty ? 508 / 4 : 32764 / 4;
                 }
             }
             SCHANNEL_TIMER(ch) = m->psg[c].timer;
